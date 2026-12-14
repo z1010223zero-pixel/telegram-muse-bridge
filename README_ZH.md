@@ -32,7 +32,7 @@
 
 详细单机/多机（如 A1 + GCP）部署步骤、真实 socket 路径检查与 4 步验收清单见 [`gadget-gateway/DEPLOY.md`](gadget-gateway/DEPLOY.md)。
 
-云端 VM 完全关闭时，可按账号启用 [Web Wake](gadget-gateway/DEPLOY.md#可选-web-wake)。默认关闭，需单独配置 Muse 会话凭据文件，消息仍走官方 SDK。
+云端 VM 完全关闭时，可按账号启用 [Web Wake](gadget-gateway/DEPLOY.md#可选-web-wake)。支持独立 Chrome 持久化登录或静态 Cookie，默认关闭，仅在 SDK 连接延迟时运行。
 
 - 网关脚本：`gadget-gateway/tg_muse_ondemand_gateway.py`（纯 Python 标准库，零 `pip` 依赖）
 - 配置模板：`gadget-gateway/config.template.json`（默认适配 `musegadget@<account>.service` 与 `/run/musegadget-<account>/musegadget.sock`）

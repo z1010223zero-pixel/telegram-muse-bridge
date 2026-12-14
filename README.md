@@ -38,7 +38,7 @@ Help me connect Telegram using https://github.com/z1010223zero-pixel/telegram-mu
 2. Copy `gadget-gateway/config.template.json` to `/etc/tg-muse-gateway/config.json` (`0600`), fill `allowed_user_ids`, each account's `bot_token`, `socket_path` (`/run/musegadget-<account>/musegadget.sock`), and `systemd_unit` (`musegadget@<account>.service`).
 3. Install `gadget-gateway/tg-muse-gateway.service.template` as `/etc/systemd/system/tg-muse-gateway.service` and start it. Full Chinese deployment & 4-step verification guide: [`gadget-gateway/DEPLOY.md`](gadget-gateway/DEPLOY.md).
 
-Optional [Web Wake](gadget-gateway/DEPLOY.md#可选-web-wake) can wake a suspended cloud VM if the SDK cannot reconnect. It is off by default and requires a separate Muse session cookie file per account.
+Optional [Web Wake](gadget-gateway/DEPLOY.md#可选-web-wake) runs only when SDK connection stalls. Choose an isolated, on-demand Chrome profile per account or a static cookie file. Disabled by default.
 
 ---
 

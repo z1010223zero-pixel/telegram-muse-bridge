@@ -1,6 +1,7 @@
 """Offline protocol and account lifecycle tests."""
 import asyncio
 import json
+import hashlib
 from pathlib import Path
 import sys
 import tempfile
@@ -10,6 +11,7 @@ from unittest.mock import AsyncMock, Mock, call, patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import muse_web_wake as web
+import muse_profile as profile
 import tg_muse_ondemand_gateway as gw
 
 
@@ -142,3 +144,61 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.wake.assert_awaited_once()
         self.assertFalse(self.rt.awake)
         self.assertFalse(self.rt.wake_lock.locked())
+
+    async def test_profile_alert_once_and_recover(self):
+        self.cfg.web_wake_profile = "muse-wake-example"
+        self.cfg.web_wake_vm_sha256 = "a" * 64
+        self.cfg.web_wake_admin_id = 123456789
+        self.rt.tg.send_message = AsyncMock()
+        with patch.object(gw, "wake_profile", side_effect=["needs_login", "needs_login", "done"]):
+            for _ in range(3):
+                await self.rt._web_fallback(None)
+        self.rt.tg.send_message.assert_awaited_once()
+        self.assertFalse(self.rt.web_alert_at)
+        self.wake.assert_not_called()
+
+    def test_reject_shared_profile_and_untrusted_admin(self):
+        config = json.loads((ROOT / "config.template.json").read_text())
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "test.json"
+            for item in config["accounts"]:
+                item.update(web_wake_profile="muse-wake-example", web_wake_vm_sha256="a" * 64)
+            path.write_text(json.dumps(config))
+            with self.assertRaises(ValueError):
+                gw.load_config(path)
+            config["accounts"].pop()
+            item = config["accounts"][0]
+            item["web_wake_admin_id"] = 99
+            path.write_text(json.dumps(config))
+            with self.assertRaises(ValueError):
+                gw.load_config(path)
+
+
+class ProfileTests(unittest.IsolatedAsyncioTestCase):
+    async def run_page(self, responses, check=False):
+        self.page = Mock(url="https://muse.ai/robots.txt")
+        self.page.evaluate = AsyncMock(side_effect=responses)
+        with patch.object(web.asyncio, "sleep", new_callable=AsyncMock):
+            await profile.run_session(self.page, hashlib.sha256(b"one").hexdigest(), check)
+
+    async def test_wrong_account_and_expired_session_never_post(self):
+        for response, code in [
+            ({"status": 401}, 10), ({"status": 403}, 17), ({"status": 0}, 10),
+            ({"status": 429}, 18), ({"status": 200}, 16),
+            ({"status": 200, "vm_id": "two", "vm_state": "OFF"}, 11),
+        ]:
+            with self.assertRaises(profile.ProfileFailure) as exc:
+                await self.run_page([response])
+            self.assertEqual(exc.exception.args[0], code)
+            self.page.evaluate.assert_awaited_once_with(profile.FETCH, None)
+
+    async def test_check_only(self):
+        await self.run_page([{"status": 200, "vm_id": "one", "vm_state": "OFF"}], True)
+        self.page.evaluate.assert_awaited_once_with(profile.FETCH, None)
+
+    async def test_authenticated_wake_and_handback(self):
+        await self.run_page([{"status": 200, "vm_id": "one", "vm_state": "SUSPENDED"},
+                             {"status": 204}, {"status": 200, "vm_id": "one", "vm_state": "RUNNING"}])
+        self.assertEqual(self.page.evaluate.await_args_list, [
+            call(profile.FETCH, None), call(profile.FETCH, {"vm_id": "one", "retry_count": 0}),
+            call(profile.FETCH, None)])

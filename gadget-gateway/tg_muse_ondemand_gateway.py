@@ -53,7 +53,7 @@ from muse_delivery import (
     TurnView,
 )
 from muse_turn_driver import TurnDriver
-from muse_web_wake import wake_vm
+from muse_web_wake import wake_vm, wake_profile
 
 log = logging.getLogger("tg_muse_gateway")
 
@@ -144,6 +144,9 @@ class AccountConfig:
     is_active_cmd: list[str] | None = None
     web_wake_cookie_file: str | None = None
     web_wake_after_sec: int = 15
+    web_wake_profile: str | None = None
+    web_wake_vm_sha256: str = ""
+    web_wake_admin_id: int | None = None
 
     def get_start_cmd(self) -> list[str]:
         return self.start_cmd or ["systemctl", "start", self.systemd_unit]
@@ -247,7 +250,19 @@ def load_config(path: str | Path) -> GatewayConfig:
             "configure at least one authorized Telegram user ID."
         )
     accounts: list[AccountConfig] = []
+    profiles = set()
     for item in raw.get("accounts", []):
+        profile = item.get("web_wake_profile")
+        binding = item.get("web_wake_vm_sha256", "")
+        admin = item.get("web_wake_admin_id")
+        if profile:
+            if (not re.fullmatch(r"muse-wake-[a-z0-9-]+", profile)
+                    or not re.fullmatch("[0-9a-f]{64}", binding)
+                    or profile in profiles or item.get("web_wake_cookie_file")):
+                raise ValueError("Invalid or duplicate Web Wake profile binding")
+            if admin is not None and (admin not in allowed_users or admin <= 0):
+                raise ValueError("Web Wake administrator must be an allowed private user")
+            profiles.add(profile)
         accounts.append(
             AccountConfig(
                 name=str(item["name"]),
@@ -286,6 +301,9 @@ def load_config(path: str | Path) -> GatewayConfig:
                         defaults.get("ambient_window_sec", DEFAULT_AMBIENT_WINDOW_SECS),
                     )
                 ),
+                web_wake_profile=profile,
+                web_wake_vm_sha256=binding,
+                web_wake_admin_id=admin,
                 web_wake_cookie_file=item.get("web_wake_cookie_file") or None,
                 web_wake_after_sec=max(0, int(item.get("web_wake_after_sec", 15))),
                 start_cmd=item.get("start_cmd"),
@@ -608,12 +626,31 @@ class AccountRuntime:
 
     web_waking: bool = False
 
-    async def _web_fallback(self, cookie_file: str) -> None:
+    web_alert_at: float = 0
+
+    async def _web_fallback(self, cookie_file: str | None) -> None:
         self.web_waking = True
         try:
-            await asyncio.wait_for(wake_vm(self.cfg.name, cookie_file), timeout=90)
+            if self.cfg.web_wake_profile:
+                result = await asyncio.wait_for(wake_profile(
+                    self.cfg.name, self.cfg.web_wake_profile, self.cfg.web_wake_vm_sha256
+                ), timeout=90)
+                log.info("[%s] Web Wake result: %s", self.cfg.name, result)
+                if result == "done":
+                    self.web_alert_at = 0
+                elif result in {"needs_login", "vm_mismatch", "access_denied", "invalid_session"}:
+                    if self.cfg.web_wake_admin_id and time.monotonic() >= self.web_alert_at:
+                        await self.tg.send_message(
+                            self.cfg.web_wake_admin_id,
+                            f"{self.cfg.name} 的 Web Wake 无法使用（{result}）。请检查独立浏览器登录和账号绑定。SDK 仍在重连。",
+                        )
+                        self.web_alert_at = time.monotonic() + 21600
+            elif cookie_file:
+                await asyncio.wait_for(wake_vm(self.cfg.name, cookie_file), timeout=90)
         except asyncio.TimeoutError:
             log.warning("[%s] Web Wake timed out, SDK still probing", self.cfg.name)
+        except Exception as exc:
+            log.warning("[%s] Web Wake unavailable (%s)", self.cfg.name, type(exc).__name__)
         finally:
             self.web_waking = False
 
@@ -783,7 +820,7 @@ class AccountRuntime:
                     now = time.monotonic()
                     if now >= deadline:
                         break
-                    if (self.cfg.web_wake_cookie_file and fallback is None
+                    if ((self.cfg.web_wake_profile or self.cfg.web_wake_cookie_file) and fallback is None
                             and now - started >= self.cfg.web_wake_after_sec):
                         fallback = asyncio.create_task(self._web_fallback(self.cfg.web_wake_cookie_file))
                     await asyncio.sleep(min(1.0, deadline - now))
