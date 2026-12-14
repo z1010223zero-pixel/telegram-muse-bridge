@@ -6,3 +6,6 @@ telegram-bridge/archive/
 __pycache__/
 telegram-bridge/queue/
 telegram-bridge/media/
+/dist/
+*.cookie
+/gadget-gateway/config.json

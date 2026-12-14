@@ -1,4 +1,4 @@
-# Gadget SDK 按需唤醒网关部署手册（Mode 2 · v3.0.5）
+# Gadget SDK 按需唤醒网关部署手册（Mode 2 · v3.2.0）
 
 适用于已经在 Linux VPS（单机或多机，如 Oracle A1 + GCP）上完成 [facebookincubator/muse-gadget-sdk](https://github.com/facebookincubator/muse-gadget-sdk/tree/main/linux) 配对的用户。
 
@@ -62,6 +62,8 @@ sudo systemctl disable --now musegadget@<account1>.service musegadget@<account2>
 ---
 
 ## 2. 安装仓库与配置
+
+以下步骤用于首次安装。升级时请保留现有配置、会话目录、状态文件和 SQLite 数据库，按文末升级步骤替换程序文件。先执行 `sha256sum -c SHA256SUMS --ignore-missing` 校验下载包，确认所选文件显示 OK。
 
 ```bash
 sudo mkdir -p /opt/telegram-muse-bridge /etc/tg-muse-gateway /var/lib/tg-muse-gateway
@@ -154,7 +156,7 @@ Muse 侧可用的原生命令（见 SDK `executor.py`）：
 
 ---
 
-## v3.1.2：ACK + 常驻订阅的应答通道
+## v3.2.0 升级与应答通道
 
 v3.0.x 的 `send_and_wait(wait=N)` 把「发送」和「等回复」绑在一次 RPC 里：deadline 一到，SDK 会 `task.cancel()` 掉订阅任务，之后所有 delta 无人接收；服务端还有 `MAX_WAIT_S=600` 的硬上限，调大 `reply_timeout_sec` 会让消息直接发不出去。
 
@@ -183,16 +185,6 @@ v3.1 起拆成两段：发送只等 ACK（约 1 秒），回复由网关自己�
 
 ### 升级步骤
 
-```bash
-sudo install -m 644 tg_muse_ondemand_gateway.py /opt/telegram-muse-bridge/gadget-gateway/
-sudo install -m 644 muse_profile.py             /opt/telegram-muse-bridge/gadget-gateway/
-sudo install -m 644 muse_web_wake.py            /opt/telegram-muse-bridge/gadget-gateway/
-sudo install -m 644 muse_delivery.py            /opt/telegram-muse-bridge/gadget-gateway/
-sudo install -m 644 muse_turn_driver.py         /opt/telegram-muse-bridge/gadget-gateway/
-sudo systemctl restart tg-muse-gateway
-sudo journalctl -u tg-muse-gateway -n 5 --no-pager   # 应看到 Gateway v3.1.2 starting
-```
-
 重启前建议确认没有在跑的 turn：
 
 ```bash
@@ -201,6 +193,18 @@ import sqlite3
 c = sqlite3.connect('/var/lib/tg-muse-gateway/turns.sqlite3')
 print(c.execute("select turn_id,account,status from turns where status in ('submitting','submitted','resumed')").fetchall())
 PY
+```
+
+确认没有正在运行的任务后，先备份安装目录、配置和数据库。进入新版本解压目录下的 `gadget-gateway/` 后运行以下命令。
+
+```bash
+sudo install -m 644 tg_muse_ondemand_gateway.py /opt/telegram-muse-bridge/gadget-gateway/
+sudo install -m 644 muse_profile.py             /opt/telegram-muse-bridge/gadget-gateway/
+sudo install -m 644 muse_web_wake.py            /opt/telegram-muse-bridge/gadget-gateway/
+sudo install -m 644 muse_delivery.py            /opt/telegram-muse-bridge/gadget-gateway/
+sudo install -m 644 muse_turn_driver.py         /opt/telegram-muse-bridge/gadget-gateway/
+sudo systemctl restart tg-muse-gateway
+sudo journalctl -u tg-muse-gateway -n 5 --no-pager   # 应看到 Gateway v3.2.0 starting
 ```
 
 ### 验收

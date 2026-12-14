@@ -1,17 +1,18 @@
-# Telegram Muse Bridge Plus (v2.1.0)
+# Telegram Muse Bridge Plus (v3.2.0)
 
-> **English** | [简体中文](README_ZH.md) | [Architecture & Ops Runbook](docs/ARCHITECTURE_AND_OPS.md)
+## [v3.2.0 · SDK-first Web Wake](https://github.com/z1010223zero-pixel/telegram-muse-bridge/releases/tag/v3.2.0)
 
-**Production-grade Telegram remote control for your Meta Muse AI agent — zero webhook, no public server, `flock` + `fsync` durable state machine, 0-token multi-bot group routing, continuous typing & approval stall watchdog, hardened media pipeline, and tamper-proof approvals.**
+[Linux tar.gz](https://github.com/z1010223zero-pixel/telegram-muse-bridge/releases/download/v3.2.0/telegram-muse-bridge-v3.2.0-clean.tar.gz) · [ZIP](https://github.com/z1010223zero-pixel/telegram-muse-bridge/releases/download/v3.2.0/telegram-muse-bridge-v3.2.0-clean.zip) · [SHA-256](https://github.com/z1010223zero-pixel/telegram-muse-bridge/releases/download/v3.2.0/SHA256SUMS) · [Release notes](CHANGELOG.md)
 
-[![CI](https://github.com/z1010223zero-pixel/telegram-muse-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/z1010223zero-pixel/telegram-muse-bridge/actions/workflows/ci.yml)
-![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)
-![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-green.svg)
-![Zero Public Server](https://img.shields.io/badge/Deploy-No%20Public%20Server-orange.svg)
+Mode 2 tries the official Gadget SDK first. After 15 seconds without a connection, an opted-in account can start Chrome briefly to request a wake. The gateway checks that the Web session matches the paired VM and waits for SDK registration before forwarding messages. Chrome exits after the attempt. There is no periodic keepalive.
 
-> This repository shares a **complete, self-contained connector, hook poller, queue state machine, router, and companion toolkit** for bridging [Meta Muse](https://muse.ai) to Telegram. Create your own bot via `@BotFather`, store the token strictly in Muse's Secure Vault connector, and run everything inside Muse's workspace — no VPS, tunnel, or public HTTPS domain required.
+Existing configurations keep SDK-only behavior. The persistent profile option requires Google Chrome, an isolated Linux user and Playwright in a separate Python environment. Complete the guided login once and wait for `PERSISTENCE_VERIFIED`. Sign in again if the session expires. See [setup and rollback](gadget-gateway/DEPLOY.md#可选-web-wake).
 
----
+[Full English setup and test guide](README.md) · [简体中文](README_ZH.md)
+
+## Mode 1 reference (v2.1.0)
+
+The following reference covers the in-VM bridge only. For the Gadget SDK gateway, use the [Mode 2 guide](gadget-gateway/DEPLOY.md).
 
 ## One-Sentence Deploy in Meta Muse
 
@@ -57,7 +58,7 @@ Muse reads [`AGENTS.md`](AGENTS.md) and sets up the scripts, `0700`/`0600` permi
 ├── README_ZH.md                               # 简体中文完整文档
 ├── AGENTS.md                                  # One-sentence auto-deploy runbook for Meta Muse
 ├── docs/ARCHITECTURE_AND_OPS.md               # Architecture, deployment, recovery & rollback runbook
-├── .github/workflows/ci.yml                   # Automated CI (28 unittest cases)
+├── .github/workflows/ci.yml                   # Automated CI (95 offline tests)
 ├── custom-connectors/custom.telegram-bot/
 │   ├── CONNECTOR.md                           # Bot API helper docs
 │   ├── connector.yaml
@@ -83,7 +84,7 @@ Muse reads [`AGENTS.md`](AGENTS.md) and sets up the scripts, `0700`/`0600` permi
 │       ├── metrics.py                         # End-to-end latency recorder & P50/P95 reporter
 │       ├── progress-draft.py                  # Editable progress checklist helper
 │       ├── doctor.sh / prune-media.sh / watchdog.sh
-└── tests/                                     # 28 automated tests covering all 5 phases + v2.1.0
+└── tests/                                     # 39 bridge tests plus 56 under gadget-gateway/tests
 ```
 
 ---
@@ -96,10 +97,11 @@ Muse reads [`AGENTS.md`](AGENTS.md) and sets up the scripts, `0700`/`0600` permi
 
 ## Verification & Rollback
 
-Run the full test suite locally (zero external dependencies):
+Run both offline suites on Linux with Python 3.11 and Bash.
 
 ```bash
-python3 -m unittest discover -s tests -v
+python3 -m unittest discover -s gadget-gateway/tests -v
+PYTHONPATH=gadget-gateway python3 -m unittest discover -s tests -v
 ```
 
 See [`docs/ARCHITECTURE_AND_OPS.md`](docs/ARCHITECTURE_AND_OPS.md) for safe upgrade backup steps, `HATCH_HOOK_DRY_RUN=1` verification, failure recovery (`dead_letter.jsonl`, `UNKNOWN` send ledger, `bridge.stop`), and the 30-second rollback procedure.

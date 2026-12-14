@@ -1,4 +1,4 @@
-# Telegram Muse Bridge Plus (v3.1.2)
+# Telegram Muse Bridge Plus (v3.2.0)
 
 > [English](README.md) | **简体中文** | [Mode 2 按需唤醒部署手册](gadget-gateway/DEPLOY.md) | [Mode 1 架构与运维手册](docs/ARCHITECTURE_AND_OPS.md)
 
@@ -8,12 +8,21 @@
 ![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)
 ![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-green.svg)
 
+## [v3.2.0 · SDK 优先，Web Wake 按需唤醒](https://github.com/z1010223zero-pixel/telegram-muse-bridge/releases/tag/v3.2.0)
+
+[Linux 压缩包](https://github.com/z1010223zero-pixel/telegram-muse-bridge/releases/download/v3.2.0/telegram-muse-bridge-v3.2.0-clean.tar.gz) · [ZIP](https://github.com/z1010223zero-pixel/telegram-muse-bridge/releases/download/v3.2.0/telegram-muse-bridge-v3.2.0-clean.zip) · [SHA-256 校验](https://github.com/z1010223zero-pixel/telegram-muse-bridge/releases/download/v3.2.0/SHA256SUMS) · [更新记录](CHANGELOG.md)
+
+Mode 2 收到消息后先尝试官方 Gadget SDK。默认等待 15 秒仍未连接时，已启用持久化会话的账号才会启动 Chrome，核对 VM 身份并按需唤醒。浏览器完成任务后退出，网关等 SDK 注册成功再转发消息。空闲时没有定时保活。
+
+旧配置默认继续只用 SDK。持久化会话需要 Google Chrome、独立 Linux 用户和单独安装 Playwright 的 Python 环境。首次登录后等程序自动关闭并显示 `PERSISTENCE_VERIFIED`。会话失效时需重新登录。详见[配置与回滚](gadget-gateway/DEPLOY.md#可选-web-wake)。
+
+
 ## 两种部署模式对比
 
-| 特性 | **Mode 1：VM 内免服务器版（v2.1.0）** | **Mode 2：Gadget SDK 按需唤醒版（v3.1.2）** |
+| 特性 | **Mode 1：VM 内免服务器版（v2.1.0）** | **Mode 2：Gadget SDK 按需唤醒版（v3.2.0）** |
 | :--- | :--- | :--- |
 | **硬件/VPS 要求** | **零服务器**（直接跑在 Muse VM 内） | Linux VPS（单机或 A1+GCP 多机）+ 一次性蓝牙配对 [muse-gadget-sdk](https://github.com/facebookincubator/muse-gadget-sdk/tree/main/linux) |
-| **24 小时随叫随到** | 受限于 Muse 云端 VM 空闲自动休眠 | **真正 24 小时秒级唤醒**（网关常驻监听 Telegram，有消息才拉起 Muse） |
+| **24 小时随叫随到** | 受限于 Muse 云端 VM 空闲自动休眠 | 网关常驻监听 Telegram，按需连接 SDK，可选 Web Wake |
 | **Muse 平时是否挂机** | VM 空闲时休眠 | **零常驻连接**（`musegadget@<account>.service` 空闲默认 10 分钟自动停止断开） |
 | **多账号托管** | 一账号一 VM | **每台 VPS 仅跑 1 个网关进程**统一托管本机所有 Bot |
 | **共享核心能力** | 状态机队列、三路零 Token 路由、审批防篡改、多媒体加固、`/conclude`、备份迁移 | 自动复用 `telegram_bot.py` 的 HTML 渲染与代码块分段、群聊 0 唤醒 Ambient Buffer、`/status` `/sleep` `/new` `/main` 与 `hindsight_sync.py` |
@@ -28,7 +37,7 @@
 帮我用 https://github.com/z1010223zero-pixel/telegram-muse-bridge 把 Telegram 接入你，按仓库根目录的 AGENTS.md 自动完成部署。
 ```
 
-### Mode 2：VPS 多账号按需唤醒网关（v3.0.5）
+### Mode 2：VPS 多账号按需唤醒网关（v3.2.0）
 
 详细单机/多机（如 A1 + GCP）部署步骤、真实 socket 路径检查与 4 步验收清单见 [`gadget-gateway/DEPLOY.md`](gadget-gateway/DEPLOY.md)。
 
@@ -57,10 +66,11 @@ Telegram 发来的 `document` / `audio` / `voice` / `video` 等会下载到网�
 ## 自动化测试
 
 ```bash
-python3 -m unittest discover -s tests -v
+python3 -m unittest discover -s gadget-gateway/tests -v
+PYTHONPATH=gadget-gateway python3 -m unittest discover -s tests -v
 ```
 
-完整包含 Mode 1（v2.1.0）与 Mode 2（v3.0.5）共 39 项自动化测试，零外部依赖。
+在 Linux 上使用 Python 3.11 和 Bash 运行 56 项网关测试与 39 项桥接测试。离线测试无需真实账号或 Chrome。
 
 ## License
 

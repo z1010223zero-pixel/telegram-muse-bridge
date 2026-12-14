@@ -60,7 +60,7 @@ def make_gateway(tmp: str) -> Gateway:
     return Gateway(cfg)
 
 
-def make_rt(name: str = "baba") -> AccountRuntime:
+def make_rt(name: str = "demo-account") -> AccountRuntime:
     acc = AccountConfig(
         name=name, bot_token="x", socket_path="/nonexistent",
         systemd_unit="none",
@@ -72,39 +72,39 @@ class OffsetConfirmationTest(unittest.TestCase):
     def test_reading_update_does_not_persist_offset(self) -> None:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             g = make_gateway(tmp)
-            g.offsets["baba"] = 101
+            g.offsets["demo-account"] = 101
             g._save_state()
             data = json.loads((Path(tmp) / "state.json").read_text())
-            self.assertNotIn("baba", data["offsets"])
+            self.assertNotIn("demo-account", data["offsets"])
 
     def test_offset_advances_after_confirmation(self) -> None:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             g = make_gateway(tmp)
-            g.offsets["baba"] = 101
-            g._inflight_updates["baba"] = {100}
-            g._confirm_update("baba", 100)
+            g.offsets["demo-account"] = 101
+            g._inflight_updates["demo-account"] = {100}
+            g._confirm_update("demo-account", 100)
             data = json.loads((Path(tmp) / "state.json").read_text())
-            self.assertEqual(data["offsets"]["baba"], 101)
+            self.assertEqual(data["offsets"]["demo-account"], 101)
 
     def test_out_of_order_completion_waits_for_gap(self) -> None:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             g = make_gateway(tmp)
-            g.offsets["baba"] = 102
-            g._inflight_updates["baba"] = {100, 101}
-            g._confirm_update("baba", 101)
-            self.assertEqual(g._confirmed.get("baba", 0), 99)
-            g._confirm_update("baba", 100)
-            self.assertEqual(g._confirmed["baba"], 101)
+            g.offsets["demo-account"] = 102
+            g._inflight_updates["demo-account"] = {100, 101}
+            g._confirm_update("demo-account", 101)
+            self.assertEqual(g._confirmed.get("demo-account", 0), 99)
+            g._confirm_update("demo-account", 100)
+            self.assertEqual(g._confirmed["demo-account"], 101)
 
     def test_restart_reloads_confirmation_watermark(self) -> None:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             g = make_gateway(tmp)
-            g.offsets["baba"] = 51
-            g._inflight_updates["baba"] = {50}
-            g._confirm_update("baba", 50)
+            g.offsets["demo-account"] = 51
+            g._inflight_updates["demo-account"] = {50}
+            g._confirm_update("demo-account", 50)
             g2 = make_gateway(tmp)
-            self.assertEqual(g2.offsets["baba"], 51)
-            self.assertEqual(g2._confirmed["baba"], 50)
+            self.assertEqual(g2.offsets["demo-account"], 51)
+            self.assertEqual(g2._confirmed["demo-account"], 50)
 
     def test_no_watermark_without_any_update(self) -> None:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
@@ -117,38 +117,38 @@ class OffsetConfirmationTest(unittest.TestCase):
         """P0-1: a completed id above the watermark must be skipped, not re-run."""
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             g = make_gateway(tmp)
-            g._inflight_updates["baba"] = {100, 101}
-            g._confirm_update("baba", 101)  # 101 done, 100 still in flight
-            self.assertIn(101, g._done_updates["baba"])
-            self.assertEqual(g._confirmed["baba"], 99)
+            g._inflight_updates["demo-account"] = {100, 101}
+            g._confirm_update("demo-account", 101)  # 101 done, 100 still in flight
+            self.assertIn(101, g._done_updates["demo-account"])
+            self.assertEqual(g._confirmed["demo-account"], 99)
             # poll skip condition: done ids are skipped even though > confirmed
-            self.assertTrue(101 in g._done_updates["baba"])
+            self.assertTrue(101 in g._done_updates["demo-account"])
 
     def test_failed_update_blocks_watermark_and_retries(self) -> None:
         """P0-2: a failing handler keeps its id as a gap; later confirms cannot pass it."""
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             g = make_gateway(tmp)
             rt = make_rt()
-            g._inflight_updates["baba"] = {100, 101}
+            g._inflight_updates["demo-account"] = {100, 101}
 
             async def boom():
                 raise RuntimeError("handler bug")
 
             asyncio.run(g._guard_update(rt, 100, {"message": {"chat": {"id": 1}}}, boom()))
             # 100 moved to retry, still blocks the watermark
-            self.assertIn(100, g._retry_updates["baba"])
-            self.assertNotIn(100, g._inflight_updates["baba"])
-            g._confirm_update("baba", 101)
-            self.assertEqual(g._confirmed.get("baba", 0), 99)  # cannot pass 100
+            self.assertIn(100, g._retry_updates["demo-account"])
+            self.assertNotIn(100, g._inflight_updates["demo-account"])
+            g._confirm_update("demo-account", 101)
+            self.assertEqual(g._confirmed.get("demo-account", 0), 99)  # cannot pass 100
 
     def test_processed_update_dedup_is_durable(self) -> None:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             g = make_gateway(tmp)
-            g._inflight_updates["baba"] = {50}
-            g._confirm_update("baba", 50)
+            g._inflight_updates["demo-account"] = {50}
+            g._confirm_update("demo-account", 50)
             g2 = make_gateway(tmp)
-            self.assertTrue(g2.store.was_processed("baba", 50))
-            self.assertFalse(g2.store.was_processed("baba", 51))
+            self.assertTrue(g2.store.was_processed("demo-account", 50))
+            self.assertFalse(g2.store.was_processed("demo-account", 51))
 
 
 class InboundDedupTest(unittest.TestCase):
@@ -156,10 +156,10 @@ class InboundDedupTest(unittest.TestCase):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             g = make_gateway(tmp)
             turn_id = g.store.create_turn(
-                account="baba", session_id=None, session_key="1",
+                account="demo-account", session_id=None, session_key="1",
                 chat_id=1, thread_id=None, user_tg_msg_id=4242,
             )
-            row = g.store.turn_by_user_msg("baba", 1, 4242)
+            row = g.store.turn_by_user_msg("demo-account", 1, 4242)
             self.assertIsNotNone(row)
             self.assertEqual(row["turn_id"], turn_id)
 
@@ -168,36 +168,36 @@ class InboundDedupTest(unittest.TestCase):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             g = make_gateway(tmp)
             g.store.create_turn(
-                account="baba", session_id=None, session_key="1",
+                account="demo-account", session_id=None, session_key="1",
                 chat_id=1, thread_id=None, user_tg_msg_id=4242,
             )
             self.assertIsNone(g.store.turn_by_user_msg("other", 1, 4242))
-            self.assertIsNone(g.store.turn_by_user_msg("baba", 2, 4242))
-            self.assertIsNone(g.store.turn_by_user_msg("baba", 1, 9999))
+            self.assertIsNone(g.store.turn_by_user_msg("demo-account", 2, 4242))
+            self.assertIsNone(g.store.turn_by_user_msg("demo-account", 1, 9999))
 
     def test_duplicate_lookup_has_no_time_window(self) -> None:
         """P0-3: a redelivery after a long outage is still recognised."""
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             g = make_gateway(tmp)
             turn_id = g.store.create_turn(
-                account="baba", session_id=None, session_key="1",
+                account="demo-account", session_id=None, session_key="1",
                 chat_id=1, thread_id=None, user_tg_msg_id=777,
             )
             g.store.update(turn_id, created_at=time.time() - 7200)
-            self.assertIsNotNone(g.store.turn_by_user_msg("baba", 1, 777))
+            self.assertIsNotNone(g.store.turn_by_user_msg("demo-account", 1, 777))
 
     def test_callback_verdict_recorded_once(self) -> None:
         """P0-2 outbox: a verdict needs delivery until it actually reaches Muse;
         only then is a redelivered tap skipped. A crash mid-submit stays pending."""
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             g = make_gateway(tmp)
-            self.assertTrue(g.store.note_callback("baba", "cq-1", "ap-1", "approve"))
+            self.assertTrue(g.store.note_callback("demo-account", "cq-1", "ap-1", "approve"))
             # recorded but not yet submitted -> still needs delivery (re-attempt)
-            self.assertTrue(g.store.note_callback("baba", "cq-1", "ap-1", "approve"))
+            self.assertTrue(g.store.note_callback("demo-account", "cq-1", "ap-1", "approve"))
             self.assertEqual(len(g.store.pending_callbacks()), 1)
-            g.store.mark_callback_submitted("baba", "cq-1")
+            g.store.mark_callback_submitted("demo-account", "cq-1")
             # now a redelivered tap is skipped, never approves twice
-            self.assertFalse(g.store.note_callback("baba", "cq-1", "ap-1", "approve"))
+            self.assertFalse(g.store.note_callback("demo-account", "cq-1", "ap-1", "approve"))
             self.assertEqual(g.store.pending_callbacks(), [])
 
 
@@ -347,20 +347,20 @@ class ReplyPersistenceTest(unittest.TestCase):
         watermark forever (Telegram will not redeliver it)."""
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             g = make_gateway(tmp)
-            rt = make_rt("baba")
-            g._inflight_updates.setdefault("baba", set()).add(5)
-            g._confirm_update("baba", 5)  # offset advances past 5
-            self.assertEqual(g._confirmed.get("baba"), 5)
+            rt = make_rt("demo-account")
+            g._inflight_updates.setdefault("demo-account", set()).add(5)
+            g._confirm_update("demo-account", 5)  # offset advances past 5
+            self.assertEqual(g._confirmed.get("demo-account"), 5)
 
             async def boom():
                 raise RuntimeError("post-confirm turn failure")
 
             asyncio.run(g._guard_update(rt, 5, {"message": {}}, boom()))
-            self.assertNotIn(5, g._retry_updates.get("baba", {}))
+            self.assertNotIn(5, g._retry_updates.get("demo-account", {}))
             # a later confirm still advances; the stale id cannot pin it
-            g._inflight_updates.setdefault("baba", set()).add(6)
-            g._confirm_update("baba", 6)
-            self.assertEqual(g._confirmed.get("baba"), 6)
+            g._inflight_updates.setdefault("demo-account", set()).add(6)
+            g._confirm_update("demo-account", 6)
+            self.assertEqual(g._confirmed.get("demo-account"), 6)
 
     def test_failure_count_is_per_account(self) -> None:
         """P1-2: the same upd_id on two accounts must not share a failure count."""

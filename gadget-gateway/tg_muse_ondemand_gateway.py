@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""On-demand multi-account Telegram gateway for Meta Muse Gadget SDK (v3.1.12).
+"""On-demand multi-account Telegram gateway for Meta Muse Gadget SDK (v3.2.0).
 
 Part of telegram-muse-bridge (Dual-Mode Architecture: In-VM Bridge + Gadget Gateway).
 
@@ -1474,7 +1474,7 @@ class Gateway:
 
         if base_cmd in ("/start", "/help"):
             help_text = (
-                f"Muse 按需唤醒网关 v3.1.12 · 账号 {rt.cfg.name}\n\n"
+                f"Muse 按需唤醒网关 v3.2.0 · 账号 {rt.cfg.name}\n\n"
                 "直接发文字、图片或文件（≤20 MiB）即可自动唤醒 Muse 并对话，空闲后自动断连休眠。\n云 VM 休眠后首次唤醒需 2–10 分钟（冷启动），等待期间我会持续更新进度。\n"
                 "文件会下载到本机 inbox，并把绝对路径交给 Muse 用 file.read / system.run 读取。\n"
                 "可用命令（不会唤醒 Muse）：\n"
@@ -2373,7 +2373,7 @@ class Gateway:
             log.exception("[%s] resumed turn %s failed", rt.cfg.name, driver.turn_id[:8])
     async def run(self) -> None:
         log.info(
-            "Gateway v3.1.12 starting (HTML renderer: %s, fence splitter: %s)",
+            "Gateway v3.2.0 starting (HTML renderer: %s, fence splitter: %s)",
             "enabled" if _MD_TO_HTML is not None else "fallback-plain",
             "enabled" if _FENCE_SPLIT_TEXT is not None else "fallback-basic",
         )
@@ -2416,7 +2416,7 @@ class Gateway:
         tasks.append(asyncio.create_task(self._callback_claim_renewal_loop()))
         tasks.append(asyncio.create_task(self._redelivery_loop()))
 
-        # 本机语音入口：voicepilot-turns -> 本 Unix Socket -> 多吉咖啡/duoji
+        # 本机语音入口：voicepilot-turns -> 本 Unix Socket -> 配置的语音账号
         try:
             import voice_entry
         except ImportError:
@@ -2448,7 +2448,7 @@ class Gateway:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="On-demand Telegram gateway for Meta Muse Gadget SDK (v3.1.12)")
+    parser = argparse.ArgumentParser(description="On-demand Telegram gateway for Meta Muse Gadget SDK (v3.2.0)")
     parser.add_argument("--config", required=True, help="Path to JSON config file")
     parser.add_argument("--verbose", "-v", action="store_true", help="Enable debug logging")
     args = parser.parse_args()
