@@ -20,15 +20,21 @@
 网关仍只依赖标准库。在 Linux 上为每个账号创建独立的非特权用户，仅登录和兜底时运行已安装的 Google Chrome。浏览器自行保存和更新会话，不导出 Cookie。服务端撤销登录或浏览器未保留会话时仍需重新登录。
 
 1. 在网关目录安装 `muse_profile.py`，保持脚本和虚拟环境由 root 管理。用 `python3 -m venv /opt/muse-web-wake/venv` 创建虚拟环境，执行 `/opt/muse-web-wake/venv/bin/pip install playwright==1.66.0`。网关以 root 启动子进程时会先切换到指定用户并清空附加组。
-2. 例如创建系统用户 `muse-wake-baba`，家目录 `/var/lib/muse-wake-baba`，权限 0700。在该用户的私有图形会话中完成下方 VM 绑定后，使用 `/opt/muse-web-wake/venv/bin/python /opt/telegram-muse-bridge/gadget-gateway/muse_profile.py login "$VM_SHA256"` 登录。保持窗口打开，等待程序校验 VM、自动关闭并重启浏览器复验。仅 PERSISTENCE_VERIFIED 表示跨重启验证通过。勿公开远程桌面或调试端口。
+2. 例如创建系统用户 `muse-wake-example`，家目录 `/var/lib/muse-wake-example`，权限 0700。在该用户的私有图形会话中完成下方 VM 绑定后，使用 `/opt/muse-web-wake/venv/bin/python /opt/telegram-muse-bridge/gadget-gateway/muse_profile.py login "$VM_SHA256"` 登录。保持窗口打开，等待程序校验 VM、自动关闭并重启浏览器复验。仅 PERSISTENCE_VERIFIED 表示跨重启验证通过。勿公开远程桌面或调试端口。
 3. 用已配对设备的官方 SDK 查询唯一目标 VM，计算其 vm_id 原始 UTF-8 字节的 SHA-256 小写十六进制摘要。在该账号中配置 `web_wake_profile` 为上述系统用户名，`web_wake_vm_sha256` 为摘要。可将 `web_wake_admin_id` 设为白名单内的管理员私聊 ID，登录失效、拒绝访问或绑定异常时提醒，连续失败最多每六小时一次。
 4. 在该用户下运行 `/opt/muse-web-wake/venv/bin/python /opt/telegram-muse-bridge/gadget-gateway/muse_profile.py check "$VM_SHA256"`。只查会话，不提交唤醒。确认 MATCHED 和 VM 状态后启用。登录窗口与唤醒任务应共用家目录内的 `.session.lock` 排他锁。重新配对后重新核对摘要。
 5. 真实验收需区分 OFF、SUSPENDED 和 UNKNOWN。检查 MATCHED、起始状态、WAKE_ACCEPTED、SDK 新注册及实际消息响应。登录和浏览器启动本身可能唤醒 VM。回滚时清空 `web_wake_profile` 并重启网关。
 
+### 休眠恢复验收记录（2026-12-14）
+
+在版本 `0b9e18f` 上，设备 API 连续两次返回 `SUSPENDED`，同一台 VM 的 Web 会话返回 `UNKNOWN`。SDK 三次连接收到 HTTP 502，随后 Web Wake 被接受，浏览器退出，SDK 完成新注册。从启动到 SDK 就绪用时 25.1 秒，约 30 秒内收到独立会话的完整随机校验回复。测试直接调用网关与 SDK，未覆盖手机 Telegram 入口、完全关机 `OFF` 或长期登录有效性。
+
+复测时先用设备 API 记录同一台 VM 的真实状态。Web 返回 `UNKNOWN` 时仅在 SDK 优先尝试后发送一次唤醒。日志中的 `WAKE_ACCEPTED` 只表示 HTTP 请求成功，还需确认新注册和实际回复。独立测试会话使用符合 RFC 4122 的 UUID，任意字符串可能被后端拒绝。正常热启动应跳过 Web Wake。
+
 ### 静态 Cookie 文件（兼容模式）
 
 1. 在网关主机为每个账号单独准备一个凭据文件，例如 `/etc/tg-muse-gateway/account1.cookie`。由服务用户持有，目录权限 `0700`，文件权限 `0600`。只在该文件中保存对应 Muse 登录会话的单行 Cookie 请求头值，格式为 `name=value; name2=value2`，省略 `Cookie:`。不要将会话值写入仓库、聊天、终端命令或配置 JSON。确认登录账号对应本地 Gadget，填错会唤醒其他 VM。
-2. 在对应的 `accounts[]` 对象中设置 `"web_wake_cookie_file": "/etc/tg-muse-gateway/account1.cookie"` 和 `"web_wake_after_sec": 15`。省略路径或设为 `null` 即关闭。按下方升级步骤安装四个 Python 文件，等当前任务结束后重启网关。
+2. 在对应的 `accounts[]` 对象中设置 `"web_wake_cookie_file": "/etc/tg-muse-gateway/account1.cookie"` 和 `"web_wake_after_sec": 15`。省略路径或设为 `null` 即关闭。按下方升级步骤安装五个 Python 文件，等当前任务结束后重启网关。
 3. 让云端 VM 自然休眠，保持网页和 App 关闭。用白名单账号发一条消息，查看网关日志。冷启动应依次看到 `Web Wake submitted`、SDK 的 `Ready` 和 Telegram 实际回复。再次发消息应直接回复。单独执行 `/sleep` 只会停止本地服务，无法证明云端已关机。
 4. 遇到 HTTP 401/403 或登录重定向时检查登录会话。更新凭据文件后，下次唤醒会重新读取。回滚时将路径设为 `null` 并重启网关。
 

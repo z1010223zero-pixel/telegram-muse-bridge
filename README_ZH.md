@@ -34,6 +34,8 @@
 
 云端 VM 完全关闭时，可按账号启用 [Web Wake](gadget-gateway/DEPLOY.md#可选-web-wake)。支持独立 Chrome 持久化登录或静态 Cookie，默认关闭，仅在 SDK 连接延迟时运行。
 
+[实测记录](gadget-gateway/DEPLOY.md#休眠恢复验收记录2026-12-14) · 云端 VM 从 `SUSPENDED` 到 SDK 就绪用时 25.1 秒，约 30 秒收到完整回复。完全关机 `OFF` 尚未验证。
+
 - 网关脚本：`gadget-gateway/tg_muse_ondemand_gateway.py`（纯 Python 标准库，零 `pip` 依赖）
 - 配置模板：`gadget-gateway/config.template.json`（默认适配 `musegadget@<account>.service` 与 `/run/musegadget-<account>/musegadget.sock`）
 - 服务模板：`gadget-gateway/tg-muse-gateway.service.template`

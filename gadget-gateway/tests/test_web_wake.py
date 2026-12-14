@@ -213,3 +213,43 @@ class ProfileTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await profile.login(ctx, page, "wrong"), 11)
             self.assertEqual(await profile.login(ctx, page, hashlib.sha256(b"one").hexdigest()), 0)
         page.goto.assert_awaited_with("about:blank")
+
+    async def test_unknown_after_accepted_wake_hands_back_to_sdk(self):
+        unknown = {"status": 200, "vm_id": "one", "vm_state": "UNKNOWN"}
+        await self.run_page([unknown, {"status": 200}, unknown])
+        self.assertEqual(self.page.evaluate.await_args_list, [
+            call(profile.FETCH, None), call(profile.FETCH, {"vm_id": "one", "retry_count": 0}),
+            call(profile.FETCH, None)])
+
+    async def test_login_marker_clears_only_after_reopened_profile_matches(self):
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            marker = home / ".login-incomplete"
+            marker.touch()
+
+            async def run(browser, path, mode, expected):
+                self.assertTrue(marker.exists())
+                self.assertEqual(path, home)
+                return 0
+
+            with patch.object(profile, "browser_session", side_effect=run) as session:
+                self.assertEqual(await profile.verify_login(None, home, "hash", marker), 0)
+                self.assertEqual(session.await_args_list, [
+                    call(None, home, "login", "hash"), call(None, home, "check", "hash")])
+            self.assertFalse(marker.exists())
+
+    async def test_failed_login_or_reopen_keeps_background_wake_disabled(self):
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            marker = home / ".login-incomplete"
+            marker.touch()
+            for results in ([11], [0, 14], [0, profile.ProfileFailure(10)]):
+                with patch.object(profile, "browser_session", side_effect=results) as session:
+                    if isinstance(results[-1], Exception):
+                        with self.assertRaises(profile.ProfileFailure):
+                            await profile.verify_login(None, home, "hash", marker)
+                    else:
+                        code = await profile.verify_login(None, home, "hash", marker)
+                        self.assertEqual(code, results[-1])
+                    self.assertEqual(session.await_count, len(results))
+                    self.assertTrue(marker.exists())

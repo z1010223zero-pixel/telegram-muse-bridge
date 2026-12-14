@@ -40,6 +40,8 @@ Help me connect Telegram using https://github.com/z1010223zero-pixel/telegram-mu
 
 Optional [Web Wake](gadget-gateway/DEPLOY.md#可选-web-wake) runs only when SDK connection stalls. Choose an isolated, on-demand Chrome profile per account or a static cookie file. Disabled by default.
 
+[Field test](gadget-gateway/DEPLOY.md#休眠恢复验收记录2026-12-14) · A suspended VM reconnected in 25.1 seconds and returned a verified SDK reply in about 30 seconds. Full power-off recovery remains unverified.
+
 ---
 
 ## What's New in v3.1.2

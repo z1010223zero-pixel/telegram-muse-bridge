@@ -14,5 +14,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+      - name: Run gateway tests (offline)
+        run: python3 -m unittest discover -s gadget-gateway/tests -v
       - name: Run bridge test suite
+        env:
+          PYTHONPATH: gadget-gateway
         run: python3 -m unittest discover -s tests -v

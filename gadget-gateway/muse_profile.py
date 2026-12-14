@@ -127,42 +127,48 @@ async def main(mode, expected):
         elif marker.exists():
             return 10
         async with async_playwright() as playwright:
-            ctx = await playwright.chromium.launch_persistent_context(
-                home / "profile", channel="chrome", chromium_sandbox=True,
-                headless=mode != "login", service_workers="block", timeout=25000,
-                args=["--restore-last-session", "--window-position=0,0", "--window-size=1280,800"],
-                no_viewport=True,
-            )
-            try:
-                page = ctx.pages[0]
-                if mode == "login":
-                    code = await login(ctx, page, expected)
-                    if code == 0:
-                        await ctx.close()
-                        marker.unlink()
-                    return code
-                response = await page.goto("https://muse.ai/robots.txt", timeout=15000)
-                if not response or not response.ok:
-                    return 14
-                await asyncio.wait_for(run_session(page, expected, mode == "check"), 60)
-                await page.goto("about:blank")
-                return 0
-            finally:
-                if ctx.pages:
-                    await ctx.close()
+            if mode == "login":
+                return await verify_login(playwright, home, expected, marker)
+            return await browser_session(playwright, home, mode, expected)
+
+
+async def verify_login(playwright, home, expected, marker):
+    """Hold the same account lock until a fresh browser confirms the binding."""
+    for mode in ("login", "check"):
+        code = await browser_session(playwright, home, mode, expected)
+        if code:
+            return code
+    marker.unlink()
+    print("PERSISTENCE_VERIFIED", flush=True)
+    return 0
+
+
+async def browser_session(playwright, home, mode, expected):
+    ctx = await playwright.chromium.launch_persistent_context(
+        home / "profile", channel="chrome", chromium_sandbox=True,
+        headless=mode != "login", service_workers="block", timeout=25000,
+        args=["--restore-last-session", "--window-position=0,0", "--window-size=1280,800"],
+        no_viewport=True,
+    )
+    try:
+        page = ctx.pages[0]
+        if mode == "login":
+            return await login(ctx, page, expected)
+        response = await page.goto("https://muse.ai/robots.txt", timeout=15000)
+        if not response or not response.ok:
+            return 14
+        await asyncio.wait_for(run_session(page, expected, mode == "check"), 60)
+        await page.goto("about:blank")
+        return 0
+    finally:
+        await ctx.close()
 
 
 if __name__ == "__main__":
     try:
         if len(sys.argv) != 3 or sys.argv[1] not in {"check", "wake", "login"}:
             sys.exit(14)
-        mode, expected = sys.argv[1:]
-        code = asyncio.run(main(mode, expected))
-        if mode == "login" and code == 0:
-            code = asyncio.run(main("check", expected))
-            if code == 0:
-                print("PERSISTENCE_VERIFIED", flush=True)
-        sys.exit(code)
+        sys.exit(asyncio.run(main(*sys.argv[1:])))
     except ProfileFailure as exc:
         sys.exit(exc.args[0])
     except WakeError as exc:

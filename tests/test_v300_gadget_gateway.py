@@ -10,6 +10,8 @@ import sys
 import tempfile
 import unittest
 import uuid
+from functools import partial
+from unittest.mock import patch
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -107,18 +109,43 @@ class TestV300GadgetGateway(unittest.TestCase):
                 )
 
                 received_messages = []
+                subscribers = []
+                hub = None
 
                 async def handle(reader, writer):
                     line = await reader.readline()
                     req = json.loads(line.decode("utf-8"))
+                    if req.get("op") == "subscribe_chat":
+                        subscribers.append(writer)
+                        writer.write(b'{"type":"ready"}\n')
+                        await writer.drain()
+                        await reader.read()
+                        writer.close()
+                        return
                     if req.get("op") == "muse_name":
                         resp = {"ok": True, "muse_name": "DemoMuse"} if marker.exists() else {"ok": False, "error": "not connected"}
                     else:
                         received_messages.append(req)
-                        resp = {"ok": True, "reply": "**Done** from Muse"}
+                        resp = {"ok": True, "status": 200, "response": {"message_id": "u1"}}
                     writer.write(json.dumps(resp).encode("utf-8") + b"\n")
                     await writer.drain()
                     writer.close()
+                    if "message" in req:
+                        parent = {"reply_to_message_id": "u1", "session_id": req["session_id"]}
+                        assistant = dict(parent, role="assistant", message_id="m1")
+                        events = [
+                            ("delta.message_start", assistant),
+                            ("delta.text_append", dict(assistant, text="**Done** from Muse")),
+                            ("delta.message_done", assistant),
+                            ("task.status", dict(parent, status="completed", task_id="t1")),
+                        ]
+                        for seq, (name, payload) in enumerate(events, 1):
+                            event = dict(type="event", seq=seq, event=name, payload=payload,
+                                         session_id=req["session_id"])
+                            frame = json.dumps({"type": "chat_event", "event": event})
+                            for sub in subscribers:
+                                sub.write(frame.encode() + b"\n")
+                                await sub.drain()
 
                 server = await asyncio.start_unix_server(handle, str(sock_file))
                 try:
@@ -139,14 +166,19 @@ class TestV300GadgetGateway(unittest.TestCase):
                         allowed_user_ids={1001},
                         allowed_chat_ids=set(),
                         accounts=[acc],
+                        turn_db=str(Path(td) / "turns.sqlite3"),
                         state_file=str(Path(td) / "state.json"),
                         on_record_script=str(hook_script),
                     )
                     gw_inst = self.gw.Gateway(gcfg)
+                    self.addCleanup(gw_inst.store.close)
 
                     sent_tg = []
 
                     class FakeTG(self.gw.TelegramClient):
+                        async def call(self, *args, **kwargs):
+                            raise AssertionError("Unexpected Telegram network request")
+
                         async def send_chat_action(self, chat_id, action="typing", thread_id=None):
                             pass
 
@@ -161,6 +193,10 @@ class TestV300GadgetGateway(unittest.TestCase):
                         bot_username="demo_muse_bot",
                         bot_id=777,
                     )
+
+                    hub = self.gw.SubscriptionHub(account=acc.name, socket_path=rt.sock.socket_path,
+                                                  store=gw_inst.store)
+                    rt.hub = hub
 
                     # 1. Unauthorized message -> DROP (no wake)
                     await gw_inst._process_message(
@@ -215,10 +251,16 @@ class TestV300GadgetGateway(unittest.TestCase):
                     self.assertTrue(stopped)
                     self.assertFalse(marker.exists())
                 finally:
+                    if hub is not None:
+                        await hub.shutdown()
                     server.close()
                     await server.wait_closed()
 
-        asyncio.run(_run())
+        # Keep real submission and stream handling, without production tail timers.
+        fast_driver = partial(self.gw.TurnDriver, post_terminal_quiet_sec=0,
+                              linger_sec=0, tail_sec=0)
+        with patch.object(self.gw, "TurnDriver", fast_driver):
+            asyncio.run(asyncio.wait_for(_run(), timeout=12))
 
     def test_vps_dynamic_credentials_shim_fail_loud(self):
         # Simulate fresh VPS without Muse's sandbox dynamic_credentials module
@@ -244,9 +286,12 @@ class TestV304FileInbox(unittest.TestCase):
 
     def _gateway(self, inbox_dir):
         cfg = self.gw.GatewayConfig(
-            allowed_user_ids={1}, allowed_chat_ids=set(), accounts=[], inbox_dir=inbox_dir
+            allowed_user_ids={1}, allowed_chat_ids=set(), accounts=[], inbox_dir=inbox_dir,
+            turn_db=":memory:", state_file=str(Path(inbox_dir) / "state.json"),
         )
-        return self.gw.Gateway(cfg)
+        gateway = self.gw.Gateway(cfg)
+        self.addCleanup(gateway.store.close)
+        return gateway
 
     def test_sanitize_inbox_filename_blocks_traversal(self):
         g = self.gw
