@@ -21,6 +21,8 @@
   "accounts": [
     {
       "name": "account1",
+      "web_wake_cookie_file": null,
+      "web_wake_after_sec": 15,
       "bot_token": "REPLACE_WITH_BOT_TOKEN_1",
       "socket_path": "/run/musegadget-account1/musegadget.sock",
       "systemd_unit": "musegadget@account1.service"

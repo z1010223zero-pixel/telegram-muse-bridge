@@ -38,6 +38,8 @@ Help me connect Telegram using https://github.com/z1010223zero-pixel/telegram-mu
 2. Copy `gadget-gateway/config.template.json` to `/etc/tg-muse-gateway/config.json` (`0600`), fill `allowed_user_ids`, each account's `bot_token`, `socket_path` (`/run/musegadget-<account>/musegadget.sock`), and `systemd_unit` (`musegadget@<account>.service`).
 3. Install `gadget-gateway/tg-muse-gateway.service.template` as `/etc/systemd/system/tg-muse-gateway.service` and start it. Full Chinese deployment & 4-step verification guide: [`gadget-gateway/DEPLOY.md`](gadget-gateway/DEPLOY.md).
 
+Optional [Web Wake](gadget-gateway/DEPLOY.md#可选-web-wake) can wake a suspended cloud VM if the SDK cannot reconnect. It is off by default and requires a separate Muse session cookie file per account.
+
 ---
 
 ## What's New in v3.1.2
@@ -68,6 +70,7 @@ Help me connect Telegram using https://github.com/z1010223zero-pixel/telegram-mu
 ├── docs/ARCHITECTURE_AND_OPS.md               # Architecture, deployment, recovery & rollback runbook
 ├── gadget-gateway/                            # Mode 2 (v3.0.5): VPS On-Demand Gateway for Muse Gadget SDK
 │   ├── tg_muse_ondemand_gateway.py            # Multi-account 24/7 Telegram listener + on-demand wake/sleep
+│   ├── muse_web_wake.py                       # Optional cloud VM wake fallback
 │   ├── muse_delivery.py                       # Long-lived chat subscription, TurnView, SQLite turn ledger
 │   ├── muse_turn_driver.py                    # Single-turn orchestration: submit → run → deliver → tail
 │   ├── tests/                                 # State-machine, socket and fault-injection suites

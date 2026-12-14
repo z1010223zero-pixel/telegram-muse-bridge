@@ -53,6 +53,7 @@ from muse_delivery import (
     TurnView,
 )
 from muse_turn_driver import TurnDriver
+from muse_web_wake import wake_vm
 
 log = logging.getLogger("tg_muse_gateway")
 
@@ -141,6 +142,8 @@ class AccountConfig:
     start_cmd: list[str] | None = None
     stop_cmd: list[str] | None = None
     is_active_cmd: list[str] | None = None
+    web_wake_cookie_file: str | None = None
+    web_wake_after_sec: int = 15
 
     def get_start_cmd(self) -> list[str]:
         return self.start_cmd or ["systemctl", "start", self.systemd_unit]
@@ -283,6 +286,8 @@ def load_config(path: str | Path) -> GatewayConfig:
                         defaults.get("ambient_window_sec", DEFAULT_AMBIENT_WINDOW_SECS),
                     )
                 ),
+                web_wake_cookie_file=item.get("web_wake_cookie_file") or None,
+                web_wake_after_sec=max(0, int(item.get("web_wake_after_sec", 15))),
                 start_cmd=item.get("start_cmd"),
                 stop_cmd=item.get("stop_cmd"),
                 is_active_cmd=item.get("is_active_cmd"),
@@ -601,6 +606,17 @@ class AccountRuntime:
     # Long-lived subscribe_chat streams for this account
     hub: "SubscriptionHub | None" = None
 
+    web_waking: bool = False
+
+    async def _web_fallback(self, cookie_file: str) -> None:
+        self.web_waking = True
+        try:
+            await asyncio.wait_for(wake_vm(self.cfg.name, cookie_file), timeout=90)
+        except asyncio.TimeoutError:
+            log.warning("[%s] Web Wake timed out, SDK still probing", self.cfg.name)
+        finally:
+            self.web_waking = False
+
     def _chat_key(self, chat_id: int, thread_id: int | None) -> str:
         return f"{chat_id}:{thread_id or 0}"
 
@@ -744,21 +760,37 @@ class AccountRuntime:
             if rc != 0:
                 raise RuntimeError(f"Failed to start {self.cfg.systemd_unit} (rc={rc}): {err}")
 
-            deadline = time.monotonic() + self.cfg.wake_timeout_sec
-            while time.monotonic() < deadline:
-                ready, name = await self.sock.probe_ready()
-                if ready:
-                    self.awake = True
-                    self.muse_name = name
-                    self.last_active_at = time.monotonic()
-                    log.info(
-                        "[%s] Ready (muse_name=%s, socket=%s)",
-                        self.cfg.name,
-                        name or "unknown",
-                        self.sock.socket_path,
-                    )
-                    return True, True
-                await asyncio.sleep(1.0)
+            started = time.monotonic()
+            deadline = started + self.cfg.wake_timeout_sec
+            fallback = None
+            try:
+                while (remaining := deadline - time.monotonic()) > 0:
+                    try:
+                        ready, name = await asyncio.wait_for(self.sock.probe_ready(), remaining)
+                    except asyncio.TimeoutError:
+                        break
+                    if ready:
+                        self.awake = True
+                        self.muse_name = name
+                        self.last_active_at = time.monotonic()
+                        log.info(
+                            "[%s] Ready (muse_name=%s, socket=%s)",
+                            self.cfg.name,
+                            name or "unknown",
+                            self.sock.socket_path,
+                        )
+                        return True, True
+                    now = time.monotonic()
+                    if now >= deadline:
+                        break
+                    if (self.cfg.web_wake_cookie_file and fallback is None
+                            and now - started >= self.cfg.web_wake_after_sec):
+                        fallback = asyncio.create_task(self._web_fallback(self.cfg.web_wake_cookie_file))
+                    await asyncio.sleep(min(1.0, deadline - now))
+            finally:
+                if fallback is not None:
+                    fallback.cancel()
+                    await asyncio.gather(fallback, return_exceptions=True)
 
             raise TimeoutError(
                 f"{self.cfg.systemd_unit} started, but did not connect to Muse within "
@@ -1447,11 +1479,12 @@ class Gateway:
             if stop.is_set():
                 return
             waited = int(time.monotonic() - start_ts)
+            phase = "正在尝试 Web Wake" if rt.web_waking else "正在等待 Gadget SDK 连接"
             await rt.tg.edit_message(
                 chat_id,
                 message_id,
                 f"⏳ 正在唤醒 {rt.cfg.name} … 已等待 {waited // 60}分{waited % 60:02d}秒\n"
-                "（Muse 云 VM 冷启动通常 2–10 分钟，就绪后会立刻回复）",
+                f"（{phase}，就绪后会立刻回复）",
             )
 
     def _close_outbox_if_delivered(self, rt: AccountRuntime, existing: dict, on_submitted) -> None:
@@ -1584,7 +1617,7 @@ class Gateway:
                     notice = await rt.tg.send_message(
                         chat_id,
                         f"⏳ 正在唤醒 {rt.cfg.name} …\n"
-                        "（Muse 云 VM 冷启动通常 2–10 分钟，就绪后会立刻回复）",
+                        "（正在等待 Gadget SDK 连接，就绪后会立刻回复）",
                         reply_to_message_id=reply_to,
                         thread_id=thread_id,
                     )

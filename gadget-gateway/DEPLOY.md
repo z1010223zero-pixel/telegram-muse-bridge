@@ -11,6 +11,19 @@
 
 ---
 
+## 可选 Web Wake
+
+当云端 VM 完全关闭，单独启动本机 Gadget 仍无法连接时，可以按账号启用 Web Wake。网关只用 Python 标准库请求 `https://muse.ai`，消息、文件和回复仍由官方 SDK 处理。
+
+1. 在网关主机为每个账号单独准备一个凭据文件，例如 `/etc/tg-muse-gateway/account1.cookie`。由服务用户持有，目录权限 `0700`，文件权限 `0600`。只在该文件中保存对应 Muse 登录会话的单行 Cookie 请求头值，格式为 `name=value; name2=value2`，省略 `Cookie:`。不要将会话值写入仓库、聊天、终端命令或配置 JSON。确认登录账号对应本地 Gadget，填错会唤醒其他 VM。
+2. 在对应的 `accounts[]` 对象中设置 `"web_wake_cookie_file": "/etc/tg-muse-gateway/account1.cookie"` 和 `"web_wake_after_sec": 15`。省略路径或设为 `null` 即关闭。按下方升级步骤安装四个 Python 文件，等当前任务结束后重启网关。
+3. 让云端 VM 自然休眠，保持网页和 App 关闭。用白名单账号发一条消息，查看网关日志。冷启动应依次看到 `Web Wake submitted`、SDK 的 `Ready` 和 Telegram 实际回复。再次发消息应直接回复。单独执行 `/sleep` 只会停止本地服务，无法证明云端已关机。
+4. 遇到 HTTP 401/403 或登录重定向时检查登录会话。更新凭据文件后，下次唤醒会重新读取。回滚时将路径设为 `null` 并重启网关。
+
+SDK 启动后先独立尝试 15 秒。仍未就绪时，网关在同一账号的唤醒锁内启动一次 Web 任务，最多运行 90 秒，受剩余 `wake_timeout_sec` 限制。通常每 2 秒查询一次会话，两次 POST 至少间隔 10 秒。SDK 就绪、超时或取消后停止安排新请求，已发出的 HTTP 请求可能仍在完成。Web 失败后 SDK 继续探测。
+
+协议参考 [Muse4AI GatewayClient 固定版本](https://github.com/andrew-babo/muse4ai/blob/00b898bbb8c91d190d45d430205724454c232524/desktop/src/shared/gateway/client.ts#L188-L230)。GET `/api/session?vm_state=live`，POST `/api/hatch/vm/wake` 只提交 `vm_id` 和从 0 开始的 `retry_count`。RUNNING、LIVE、READY、缺失状态及 DISABLED 跳过 POST。UNKNOWN 在 SDK 已尝试连接后允许一次 POST。只有 SDK 的 `muse_name` 探测成功才转发消息。
+
 ## 1. 先停掉现有 `musegadget` 常驻服务并确认真实路径
 
 在每台托管 Muse 实例的机器上执行：
@@ -117,7 +130,7 @@ Muse 侧可用的原生命令（见 SDK `executor.py`）：
 ## v3.0.5 实机加固说明
 
 - **内置 `dynamic_credentials` 惰性垫片**：在 VPS 脱离 Muse 沙箱运行时自动注入只读占位模块，确保 `telegram_bot.py` 的 Markdown→HTML 渲染与代码块防劈断开箱生效，启动日志显式打印 `HTML renderer: enabled`。
-- **`wake_timeout_sec` 默认 `180` 秒**（v3.0.5 由 90 提到）：SDK 遇云端 502 的退避阶梯是 2/4/8/16/32/60 秒，走完一轮约 122 秒；90 秒会在 60 秒那档重试前就判超时，180 秒可覆盖完整一轮。注意该值必须写在 `defaults` 段，放在顶层会被忽略。
+- **`wake_timeout_sec` 默认 600 秒**，可在 `defaults` 或单个账号中配置。
 - **`use_side_chat` 默认 `false`**：默认走 Muse 主对话，规避官方 `service.py` 在自定义 Side Chat 遇到后端 HTTP 400 时不自动重建的问题（仍可在 Telegram 内手动发 `/new` 切换 Side Chat）。
 - **标准 UUIDv5 `session_id`（v3.0.5 根治 `/new` HTTP 400）**：`make_session_id()` 改为生成确定性 RFC 4122 UUIDv5，满足 Muse 后端 UUID 校验，`/new` 触发后端返回 404 后由官方 `service.py` 自动创建全新 Side Chat。
 
@@ -134,6 +147,7 @@ v3.1 起拆成两段：发送只等 ACK（约 1 秒），回复由网关自己�
 | 文件 | 作用 |
 | :--- | :--- |
 | `tg_muse_ondemand_gateway.py` | 入站轮询、唤醒、命令、附件、turns 台账 |
+| `muse_web_wake.py` | 可选云端唤醒，默认关闭，模块需随网关安装 |
 | `muse_delivery.py` | `subscribe_chat` 长连接、`TurnView` 事件解析、SQLite 四表 |
 | `muse_turn_driver.py` | 单轮编排：submit → run → deliver → finalize → tail |
 
@@ -153,6 +167,7 @@ v3.1 起拆成两段：发送只等 ACK（约 1 秒），回复由网关自己�
 
 ```bash
 sudo install -m 644 tg_muse_ondemand_gateway.py /opt/telegram-muse-bridge/gadget-gateway/
+sudo install -m 644 muse_web_wake.py            /opt/telegram-muse-bridge/gadget-gateway/
 sudo install -m 644 muse_delivery.py            /opt/telegram-muse-bridge/gadget-gateway/
 sudo install -m 644 muse_turn_driver.py         /opt/telegram-muse-bridge/gadget-gateway/
 sudo systemctl restart tg-muse-gateway
