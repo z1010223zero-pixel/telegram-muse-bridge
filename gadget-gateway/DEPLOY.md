@@ -20,7 +20,7 @@
 网关仍只依赖标准库。在 Linux 上为每个账号创建独立的非特权用户，仅登录和兜底时运行已安装的 Google Chrome。浏览器自行保存和更新会话，不导出 Cookie。服务端撤销登录或浏览器未保留会话时仍需重新登录。
 
 1. 在网关目录安装 `muse_profile.py`，保持脚本和虚拟环境由 root 管理。用 `python3 -m venv /opt/muse-web-wake/venv` 创建虚拟环境，执行 `/opt/muse-web-wake/venv/bin/pip install playwright==1.66.0`。网关以 root 启动子进程时会先切换到指定用户并清空附加组。
-2. 例如创建系统用户 `muse-wake-baba`，家目录 `/var/lib/muse-wake-baba`，权限 0700。在该用户的私有图形会话中用 `google-chrome --user-data-dir="$HOME/profile" https://muse.ai/` 登录，确认账号后正常退出浏览器。勿公开远程桌面或调试端口。
+2. 例如创建系统用户 `muse-wake-baba`，家目录 `/var/lib/muse-wake-baba`，权限 0700。在该用户的私有图形会话中完成下方 VM 绑定后，使用 `/opt/muse-web-wake/venv/bin/python /opt/telegram-muse-bridge/gadget-gateway/muse_profile.py login "$VM_SHA256"` 登录。保持窗口打开，等待程序校验 VM、自动关闭并重启浏览器复验。仅 PERSISTENCE_VERIFIED 表示跨重启验证通过。勿公开远程桌面或调试端口。
 3. 用已配对设备的官方 SDK 查询唯一目标 VM，计算其 vm_id 原始 UTF-8 字节的 SHA-256 小写十六进制摘要。在该账号中配置 `web_wake_profile` 为上述系统用户名，`web_wake_vm_sha256` 为摘要。可将 `web_wake_admin_id` 设为白名单内的管理员私聊 ID，登录失效、拒绝访问或绑定异常时提醒，连续失败最多每六小时一次。
 4. 在该用户下运行 `/opt/muse-web-wake/venv/bin/python /opt/telegram-muse-bridge/gadget-gateway/muse_profile.py check "$VM_SHA256"`。只查会话，不提交唤醒。确认 MATCHED 和 VM 状态后启用。登录窗口与唤醒任务应共用家目录内的 `.session.lock` 排他锁。重新配对后重新核对摘要。
 5. 真实验收需区分 OFF、SUSPENDED 和 UNKNOWN。检查 MATCHED、起始状态、WAKE_ACCEPTED、SDK 新注册及实际消息响应。登录和浏览器启动本身可能唤醒 VM。回滚时清空 `web_wake_profile` 并重启网关。

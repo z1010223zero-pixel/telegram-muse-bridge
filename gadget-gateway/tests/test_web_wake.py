@@ -202,3 +202,14 @@ class ProfileTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.page.evaluate.await_args_list, [
             call(profile.FETCH, None), call(profile.FETCH, {"vm_id": "one", "retry_count": 0}),
             call(profile.FETCH, None)])
+
+    async def test_login_checks_match_and_blanks_page(self):
+        page = AsyncMock()
+        page.url = "https://muse.ai/"
+        page.is_closed = Mock(return_value=False)
+        page.evaluate.return_value = {"status": 200, "vm_id": "one"}
+        ctx = Mock(pages=[page])
+        with patch.object(profile.asyncio, "sleep", new_callable=AsyncMock):
+            self.assertEqual(await profile.login(ctx, page, "wrong"), 11)
+            self.assertEqual(await profile.login(ctx, page, hashlib.sha256(b"one").hexdigest()), 0)
+        page.goto.assert_awaited_with("about:blank")
