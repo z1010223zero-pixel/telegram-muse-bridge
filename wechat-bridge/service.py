@@ -27,6 +27,7 @@ import httpx
 
 from channel_models import InboundEventStatus
 from muse_delivery import SubscriptionHub, TaskStore, TurnView, submit_outcome
+from muse_native_approvals import format_approval_notice
 from muse_turn_driver import TurnDriver
 from runtime_lease import (
     DEFAULT_SESSION_LEASE_TTL_SEC,
@@ -672,6 +673,20 @@ class WeChatService:
                     notifier = WeChatNotifier(
                         self.outbox, account=account, destination=user_id, turn_id=turn_id
                     )
+                    on_approval = None
+                    if self.cfg.notify_native_approvals:
+                        async def _notify_approval(
+                            rec: dict[str, Any],
+                            *,
+                            _notifier: WeChatNotifier = notifier,
+                            _account: str = account,
+                        ) -> None:
+                            await _notifier.publish(
+                                format_approval_notice(rec, account=_account),
+                                first=False,
+                                message_id=f"approval:{rec.get('approval_id', '')}",
+                            )
+                        on_approval = _notify_approval
                     driver = TurnDriver(
                         account=account,
                         turn_id=turn_id,
@@ -682,6 +697,8 @@ class WeChatService:
                         view=view,
                         notifier=notifier,
                         channel="wechat",
+                        on_approval=on_approval,
+                        lease_store=lease_store,
                     )
                     ok, detail = await driver.submit(text)
                 if ok:
@@ -730,6 +747,26 @@ class WeChatService:
                     destination = str(row.get("external_chat_id") or "")
                     if not destination:
                         return
+                    resumed_notifier = WeChatNotifier(
+                        self.outbox,
+                        account=account,
+                        destination=destination,
+                        turn_id=row["turn_id"],
+                    )
+                    resumed_on_approval = None
+                    if self.cfg.notify_native_approvals:
+                        async def _notify_resumed_approval(
+                            rec: dict[str, Any],
+                            *,
+                            _notifier: WeChatNotifier = resumed_notifier,
+                            _account: str = account,
+                        ) -> None:
+                            await _notifier.publish(
+                                format_approval_notice(rec, account=_account),
+                                first=False,
+                                message_id=f"approval:{rec.get('approval_id', '')}",
+                            )
+                        resumed_on_approval = _notify_resumed_approval
                     driver = TurnDriver(
                         account=account,
                         turn_id=row["turn_id"],
@@ -738,13 +775,10 @@ class WeChatService:
                         store=self.store,
                         hub=runtime.hub,
                         view=TurnView(session_id, channel="wechat"),
-                        notifier=WeChatNotifier(
-                            self.outbox,
-                            account=account,
-                            destination=destination,
-                            turn_id=row["turn_id"],
-                        ),
+                        notifier=resumed_notifier,
                         channel="wechat",
+                        on_approval=resumed_on_approval,
+                        lease_store=lease_store,
                     )
                 await driver.resume()
                 await driver.run()

@@ -61,6 +61,7 @@ class WeChatGatewayConfig:
     inbox_global_quota_bytes: int = DEFAULT_INBOX_GLOBAL_QUOTA_BYTES
     inbox_retention_sec: int = DEFAULT_INBOX_RETENTION_SEC
     inbox_group: str | None = None
+    notify_native_approvals: bool = False
     accounts: tuple[WeChatAccountConfig, ...] = ()
 
 
@@ -238,6 +239,9 @@ def load_wechat_config(path: str | Path) -> WeChatGatewayConfig:
     allow_fake_ip_dns = raw.get("allow_fake_ip_dns", False)
     if not isinstance(allow_fake_ip_dns, bool):
         raise ValueError("allow_fake_ip_dns must be a boolean")
+    notify_native_approvals = raw.get("notify_native_approvals", False)
+    if not isinstance(notify_native_approvals, bool):
+        raise ValueError("notify_native_approvals must be a boolean")
 
     return WeChatGatewayConfig(
         turn_db=_required_path(raw.get("turn_db"), "turn_db"),
@@ -267,5 +271,6 @@ def load_wechat_config(path: str | Path) -> WeChatGatewayConfig:
         ),
         inbox_retention_sec=_bounded_int(raw.get("inbox_retention_sec"), DEFAULT_INBOX_RETENTION_SEC, 60, 30 * 86400, "inbox_retention_sec"),
         inbox_group=_optional_group_name(raw.get("inbox_group")),
+        notify_native_approvals=notify_native_approvals,
         accounts=tuple(accounts),
     )

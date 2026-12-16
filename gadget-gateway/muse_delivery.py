@@ -58,6 +58,7 @@ from typing import Any, Callable, Iterable
 
 from channel_models import DeliveryStatus, InboundEventStatus, legacy_int_id
 from channel_store import backup_database
+from muse_native_approvals import ApprovalObserver, parse_approvals_snapshot
 
 log = logging.getLogger("tg_muse_gateway.delivery")
 
@@ -67,10 +68,12 @@ EMPTY_REPLY_GRACE_S = 1.0
 DETAIL_REPLY_QUIET_S = 30.0
 ACTIVITY_CODES = frozenset(
     ("working", "responding", "idle", "online", "thinking", "researching",
-     "planning", "listening", "speaking", "processing", "generating", "executing")
+     "planning", "listening", "speaking", "processing", "generating", "executing",
+     "needs_approval")
 )
 TERMINAL_TASK_STATUSES = frozenset(("completed", "failed", "errored", "cancelled", "canceled"))
 STATUS_EVENTS = ("agent.status", "task.status")
+APPROVAL_EVENTS = ("approvals.snapshot",)
 MESSAGE_EVENTS = (
     "delta.message_start",
     "delta.text_append",
@@ -149,6 +152,8 @@ class TurnView:
         self.only_turn_on_session = True
         self.seen_message_ids: set[str] = set()
         self.changed = asyncio.Event()
+        self.approval_observer = ApprovalObserver()
+        self.needs_approval: bool = False
         # Opening a subscription first replays the chat's current state (the last
         # agent.status and a stale task.status). Anything at or below the seq we
         # saw when the turn started belongs to earlier turns, so it is dropped.
@@ -249,9 +254,37 @@ class TurnView:
             return []
         if name in STATUS_EVENTS:
             return self._status(name, payload)
+        if name in APPROVAL_EVENTS:
+            return self._approval_snapshot(payload)
         if name in MESSAGE_EVENTS:
             return self._message(name, event, payload)
         return []
+
+    @property
+    def has_pending_approval(self) -> bool:
+        return self.needs_approval or self.approval_observer.has_pending
+
+    def _approval_snapshot(self, payload: dict) -> list[tuple]:
+        # Only attribute session-wide approval snapshots to the owning turn on
+        # the session; never attach an ambiguous snapshot to a tailing turn.
+        if not self.only_turn_on_session:
+            return []
+        snapshot = parse_approvals_snapshot(payload)
+        newly_pending, resolved_ids = self.approval_observer.apply_snapshot(snapshot)
+        if snapshot.pending:
+            self.needs_approval = True
+            self.busy = True
+        elif resolved_ids and not self.approval_observer.has_pending:
+            self.needs_approval = False
+        out: list[tuple] = [("approval_snapshot", snapshot.summary_dict())]
+        for rec in newly_pending:
+            out.append(("approval_pending", rec.as_safe_dict()))
+        for approval_id in resolved_ids:
+            out.append(("approval_resolved", {"approval_id": approval_id}))
+        if newly_pending or resolved_ids:
+            self.last_activity = time.monotonic()
+        self.changed.set()
+        return out
 
     def _linked(self, parent: str | None) -> bool:
         if not parent:
@@ -307,12 +340,18 @@ class TurnView:
             self.busy = activity not in ("", "online", "idle") and activity not in TERMINAL_TASK_STATUSES
             if name == "agent.status":
                 self.activity_code = activity if activity in ACTIVITY_CODES else "other"
+                if activity == "needs_approval":
+                    self.needs_approval = True
+                elif not self.approval_observer.has_pending:
+                    self.needs_approval = False
                 text = payload.get("activity_text")
                 if isinstance(text, str) and text.strip():
                     self.activity_text = strip_controls(text)[:400]
                     out.append(("activity", self.activity_text))
         elif isinstance(status, str):
             self.busy = status not in ("", "idle") and not terminal
+            if terminal and not self.approval_observer.has_pending:
+                self.needs_approval = False
         self.last_activity = time.monotonic()
         self.changed.set()
         return out
@@ -369,6 +408,7 @@ class TurnView:
         return (
             self.acknowledged
             and not self.busy
+            and not self.has_pending_approval
             and all(reply.done for reply in self.replies.values())
             and (self.task_finished or now - self.last_activity >= REPLY_QUIET_S)
         )
@@ -379,6 +419,7 @@ class TurnView:
             self.acknowledged
             and self.task_finished
             and not self.busy
+            and not self.has_pending_approval
             and all(reply.done for reply in self.replies.values())
             and now - self.last_activity
             >= (EMPTY_REPLY_GRACE_S if self.replies else REPLY_QUIET_S)
