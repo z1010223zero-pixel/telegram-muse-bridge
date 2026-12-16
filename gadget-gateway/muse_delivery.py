@@ -58,7 +58,19 @@ from typing import Any, Callable, Iterable
 
 from channel_models import DeliveryStatus, InboundEventStatus, legacy_int_id
 from channel_store import backup_database
-from muse_native_approvals import ApprovalObserver, parse_approvals_snapshot
+from muse_native_approvals import (
+    ALLOWED_NATIVE_DECISIONS,
+    ApprovalObserver,
+    STATE_APPROVAL_CONFIRMED,
+    STATE_APPROVAL_DENIED,
+    STATE_APPROVAL_EXPIRED,
+    STATE_APPROVAL_SUBMITTING,
+    STATE_APPROVAL_UNKNOWN,
+    STATE_WAITING_APPROVAL,
+    generate_callback_token,
+    hash_callback_token,
+    parse_approvals_snapshot,
+)
 
 log = logging.getLogger("tg_muse_gateway.delivery")
 
@@ -622,6 +634,38 @@ ISSUED_APPROVALS_MIGRATION_STATEMENTS = (
     "CREATE INDEX IF NOT EXISTS idx_issued_approvals_account_status"
     " ON issued_approvals(account, status, expires_at)",
 )
+NATIVE_APPROVAL_REQUESTS_MIGRATION_STATEMENTS = (
+    """
+    CREATE TABLE IF NOT EXISTS approval_requests (
+        account             TEXT NOT NULL,
+        channel             TEXT NOT NULL DEFAULT 'telegram',
+        turn_id             TEXT,
+        session_id          TEXT,
+        native_approval_id  TEXT NOT NULL,
+        request_hash        TEXT NOT NULL,
+        sanitized_summary   TEXT NOT NULL DEFAULT '',
+        is_sensitive_payment INTEGER NOT NULL DEFAULT 0,
+        state               TEXT NOT NULL DEFAULT 'WAITING_APPROVAL',
+        expires_at          REAL,
+        card_chat_id        TEXT,
+        card_thread_id      INTEGER,
+        card_message_id     INTEGER,
+        callback_token_hash TEXT NOT NULL,
+        decision            TEXT,
+        decided_by          TEXT,
+        decided_at          REAL,
+        dispatch_state      TEXT NOT NULL DEFAULT 'pending',
+        attempts            INTEGER NOT NULL DEFAULT 0,
+        last_error          TEXT NOT NULL DEFAULT '',
+        created_at          REAL NOT NULL,
+        updated_at          REAL NOT NULL,
+        PRIMARY KEY (account, native_approval_id),
+        UNIQUE (callback_token_hash)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_approval_requests_account_state"
+    " ON approval_requests(account, state, expires_at)",
+)
 
 
 @dataclass(frozen=True)
@@ -726,6 +770,7 @@ class TaskStore:
         if version == SCHEMA_VERSION:
             self._verify_schema()
             self._ensure_issued_approvals_table()
+            self._ensure_native_approval_requests_table()
             return
 
         for statement in SCHEMA_STATEMENTS:
@@ -812,6 +857,7 @@ class TaskStore:
         self._db.execute("CREATE INDEX IF NOT EXISTS idx_callback_notices"
                          " ON callbacks(notice_due) WHERE notice_due IS NOT NULL")
         self._ensure_issued_approvals_table()
+        self._ensure_native_approval_requests_table()
 
         recorded = self._db.execute(
             "SELECT checksum FROM schema_migrations WHERE version=?", (SCHEMA_VERSION,)
@@ -830,6 +876,312 @@ class TaskStore:
         """Idempotently ensure the issued_approvals registry exists on v3+ ledgers."""
         for statement in ISSUED_APPROVALS_MIGRATION_STATEMENTS:
             self._db.execute(statement)
+
+    def _ensure_native_approval_requests_table(self) -> None:
+        """Idempotently ensure the native approval_requests table exists."""
+        for statement in NATIVE_APPROVAL_REQUESTS_MIGRATION_STATEMENTS:
+            self._db.execute(statement)
+
+    # -- native Muse approval state machine (Phase 3) -----------------------
+    def upsert_native_approval(
+        self,
+        *,
+        account: str,
+        native_approval_id: str,
+        request_hash: str,
+        sanitized_summary: str,
+        channel: str = "telegram",
+        turn_id: str | None = None,
+        session_id: str | None = None,
+        expires_at: float | None = None,
+        is_sensitive_payment: bool = False,
+        now: float | None = None,
+    ) -> tuple[dict[str, Any], bool, str | None]:
+        """Insert a native approval request once; return ``(row, created, raw_token)``."""
+        if not account or not native_approval_id or not request_hash:
+            raise ValueError("account, native_approval_id, and request_hash are required")
+        ts = time.time() if now is None else float(now)
+        raw_token, token_hash = generate_callback_token()
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                existing = self._db.execute(
+                    "SELECT * FROM approval_requests WHERE account=? AND native_approval_id=?",
+                    (account, native_approval_id),
+                ).fetchone()
+                if existing is not None:
+                    self._db.commit()
+                    return dict(existing), False, None
+                self._db.execute(
+                    "INSERT INTO approval_requests ("
+                    "account, channel, turn_id, session_id, native_approval_id,"
+                    " request_hash, sanitized_summary, is_sensitive_payment, state,"
+                    " expires_at, callback_token_hash, created_at, updated_at"
+                    ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        account,
+                        channel,
+                        turn_id,
+                        session_id,
+                        native_approval_id,
+                        request_hash,
+                        sanitized_summary[:1000],
+                        1 if is_sensitive_payment else 0,
+                        STATE_WAITING_APPROVAL,
+                        expires_at,
+                        token_hash,
+                        ts,
+                        ts,
+                    ),
+                )
+                row = self._db.execute(
+                    "SELECT * FROM approval_requests WHERE account=? AND native_approval_id=?",
+                    (account, native_approval_id),
+                ).fetchone()
+                self._db.commit()
+                return dict(row), True, raw_token
+            except Exception:
+                self._db.rollback()
+                raise
+
+    def bind_native_approval_card(
+        self,
+        account: str,
+        native_approval_id: str,
+        *,
+        chat_id: int | str,
+        thread_id: int | None,
+        message_id: int,
+    ) -> bool:
+        with self._lock, self._db:
+            cur = self._db.execute(
+                "UPDATE approval_requests SET card_chat_id=?, card_thread_id=?,"
+                " card_message_id=?, updated_at=?"
+                " WHERE account=? AND native_approval_id=?",
+                (str(chat_id), thread_id, int(message_id), time.time(), account, native_approval_id),
+            )
+            return cur.rowcount == 1
+
+    def get_native_approval(
+        self, account: str, native_approval_id: str
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT * FROM approval_requests WHERE account=? AND native_approval_id=?",
+                (account, native_approval_id),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def list_pending_native_approvals(self, account: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT * FROM approval_requests WHERE account=? AND state IN (?, ?)"
+                " ORDER BY created_at ASC",
+                (account, STATE_WAITING_APPROVAL, STATE_APPROVAL_SUBMITTING),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def claim_native_approval_decision(
+        self,
+        *,
+        account: str,
+        callback_token: str,
+        chat_id: int | str,
+        thread_id: int | None,
+        message_id: int | None,
+        decision: str,
+        actor_id: int | str,
+        now: float | None = None,
+    ) -> tuple[dict[str, Any] | None, str]:
+        """Atomically validate card/token/TTL and transition WAITING -> SUBMITTING.
+
+        Never allows duplicate submission, cross-account/cross-card replay, or
+        inline Allow on payment/checkout approvals.
+        """
+        if decision not in ALLOWED_NATIVE_DECISIONS:
+            return None, "invalid_decision"
+        if not callback_token:
+            return None, "missing_token"
+        token_hash = hash_callback_token(callback_token)
+        ts = time.time() if now is None else float(now)
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._db.execute(
+                    "SELECT * FROM approval_requests WHERE account=? AND callback_token_hash=?",
+                    (account, token_hash),
+                ).fetchone()
+                if row is None:
+                    self._db.commit()
+                    return None, "not_found"
+                rec = dict(row)
+                if rec.get("card_chat_id") is not None and str(rec["card_chat_id"]) != str(chat_id):
+                    self._db.commit()
+                    return rec, "chat_mismatch"
+                if rec.get("card_thread_id") != thread_id:
+                    self._db.commit()
+                    return rec, "thread_mismatch"
+                if rec.get("card_message_id") is not None and message_id != rec["card_message_id"]:
+                    self._db.commit()
+                    return rec, "message_mismatch"
+                if rec.get("is_sensitive_payment") and decision == "allow_once":
+                    self._db.commit()
+                    return rec, "payment_allow_blocked"
+                state = rec.get("state")
+                if state != STATE_WAITING_APPROVAL:
+                    self._db.commit()
+                    return rec, f"already_{str(state).lower()}"
+                expires_at = rec.get("expires_at")
+                if expires_at is not None and ts >= float(expires_at):
+                    self._db.execute(
+                        "UPDATE approval_requests SET state=?, updated_at=?"
+                        " WHERE account=? AND native_approval_id=? AND state=?",
+                        (
+                            STATE_APPROVAL_EXPIRED,
+                            ts,
+                            account,
+                            rec["native_approval_id"],
+                            STATE_WAITING_APPROVAL,
+                        ),
+                    )
+                    rec["state"] = STATE_APPROVAL_EXPIRED
+                    self._db.commit()
+                    return rec, "expired"
+
+                cur = self._db.execute(
+                    "UPDATE approval_requests SET state=?, decision=?, decided_by=?,"
+                    " decided_at=?, dispatch_state='submitting', attempts=attempts+1, updated_at=?"
+                    " WHERE account=? AND native_approval_id=? AND state=?",
+                    (
+                        STATE_APPROVAL_SUBMITTING,
+                        decision,
+                        str(actor_id),
+                        ts,
+                        ts,
+                        account,
+                        rec["native_approval_id"],
+                        STATE_WAITING_APPROVAL,
+                    ),
+                )
+                if cur.rowcount != 1:
+                    self._db.commit()
+                    return rec, "race_lost"
+                updated = self._db.execute(
+                    "SELECT * FROM approval_requests WHERE account=? AND native_approval_id=?",
+                    (account, rec["native_approval_id"]),
+                ).fetchone()
+                self._db.commit()
+                return dict(updated), "claimed"
+            except Exception:
+                self._db.rollback()
+                raise
+
+    def finalize_native_approval_decision(
+        self,
+        account: str,
+        native_approval_id: str,
+        *,
+        outcome: str,
+        remote_status: str = "",
+        error: str = "",
+        now: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Record server confirmation or ambiguous outcome after decision submit.
+
+        ``outcome='unknown'`` transitions to ``APPROVAL_UNKNOWN`` and is never
+        auto-retried.
+        """
+        ts = time.time() if now is None else float(now)
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._db.execute(
+                    "SELECT * FROM approval_requests WHERE account=? AND native_approval_id=?",
+                    (account, native_approval_id),
+                ).fetchone()
+                if row is None:
+                    self._db.commit()
+                    return None
+                rec = dict(row)
+                decision = rec.get("decision") or ""
+                norm_out = str(outcome or "").lower()
+                norm_remote = str(remote_status or "").lower()
+                if norm_out == "accepted":
+                    if norm_remote in ("denied", "rejected") or decision == "deny_once":
+                        next_state = STATE_APPROVAL_DENIED
+                    elif norm_remote == "expired":
+                        next_state = STATE_APPROVAL_EXPIRED
+                    else:
+                        next_state = STATE_APPROVAL_CONFIRMED
+                    dispatch_state = "confirmed"
+                elif norm_out == "expired" or norm_remote == "expired":
+                    next_state = STATE_APPROVAL_EXPIRED
+                    dispatch_state = "expired"
+                elif norm_out == "rejected":
+                    next_state = STATE_APPROVAL_DENIED
+                    dispatch_state = "rejected"
+                else:
+                    next_state = STATE_APPROVAL_UNKNOWN
+                    dispatch_state = "unknown"
+
+                self._db.execute(
+                    "UPDATE approval_requests SET state=?, dispatch_state=?, last_error=?, updated_at=?"
+                    " WHERE account=? AND native_approval_id=?",
+                    (next_state, dispatch_state, str(error or "")[:500], ts, account, native_approval_id),
+                )
+                updated = self._db.execute(
+                    "SELECT * FROM approval_requests WHERE account=? AND native_approval_id=?",
+                    (account, native_approval_id),
+                ).fetchone()
+                self._db.commit()
+                return dict(updated) if updated is not None else None
+            except Exception:
+                self._db.rollback()
+                raise
+
+    def sync_native_approval_snapshot(
+        self,
+        account: str,
+        pending_ids: Iterable[str],
+        recent_statuses: dict[str, str] | None = None,
+        *,
+        now: float | None = None,
+    ) -> list[str]:
+        """Reconcile externally resolved approvals (e.g. decided in Muse App/Web)."""
+        active = set(pending_ids)
+        recent = recent_statuses or {}
+        ts = time.time() if now is None else float(now)
+        resolved: list[str] = []
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                rows = self._db.execute(
+                    "SELECT native_approval_id, state FROM approval_requests"
+                    " WHERE account=? AND state IN (?, ?)",
+                    (account, STATE_WAITING_APPROVAL, STATE_APPROVAL_UNKNOWN),
+                ).fetchall()
+                for row in rows:
+                    aid = row["native_approval_id"]
+                    if aid in active:
+                        continue
+                    rstat = str(recent.get(aid, "")).lower()
+                    if rstat in ("approved", "allowed"):
+                        target_state = STATE_APPROVAL_CONFIRMED
+                    elif rstat in ("denied", "rejected"):
+                        target_state = STATE_APPROVAL_DENIED
+                    else:
+                        target_state = STATE_APPROVAL_EXPIRED
+                    self._db.execute(
+                        "UPDATE approval_requests SET state=?, dispatch_state='external_sync', updated_at=?"
+                        " WHERE account=? AND native_approval_id=?",
+                        (target_state, ts, account, aid),
+                    )
+                    resolved.append(aid)
+                self._db.commit()
+                return resolved
+            except Exception:
+                self._db.rollback()
+                raise
 
     def _verify_schema(self) -> None:
         recorded = self._db.execute(
