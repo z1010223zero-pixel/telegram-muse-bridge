@@ -18,6 +18,10 @@
 | Gadget Gateway 单测 | `python -X utf8 -m unittest discover -s gadget-gateway/tests -v` | 56/56 通过 |
 | 桥接层单测 | `PYTHONPATH=gadget-gateway python -X utf8 -m unittest discover -s tests -v` | 39 项：10 通过、6 失败、23 错误 |
 | GitHub CI | GitHub Actions `CI`，提交 `3397234`，Ubuntu + Python 3.11 | `completed/success` |
+| Linux 容器 Gateway 单测 | Docker `python:3.11`，从 Git 对象干净检出 | 56/56 通过 |
+| Linux 容器桥接层单测 | 同上，`PYTHONPATH=gadget-gateway` | 39/39 通过 |
+| Linux turn driver | `PYTHONPATH=gadget-gateway python3 gadget-gateway/tests/test_turn_driver.py` | 35/35 通过 |
+| Linux socket I/O | `PYTHONPATH=gadget-gateway python3 gadget-gateway/tests/test_socket_io.py` | 5/5 通过 |
 
 ## 桥接层失败归因
 
@@ -29,6 +33,8 @@
 - 依赖 shell/WSL 的运维脚本测试无法在本机形成有效证据。
 
 完整原始输出由本次会话工具保存在本机临时目录；不提交可能包含环境路径的原始日志。
+
+为解决 CRLF 干扰，Linux 验证在容器内通过 `git clone /workspace /tmp/repo` 从 Git 对象重新检出 LF 文件，而不是直接测试 Windows 工作区挂载。干净检出后两套测试全部通过，与 GitHub CI 一致。
 
 ## 尚不能宣称通过
 
