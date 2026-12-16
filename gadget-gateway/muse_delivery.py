@@ -1642,7 +1642,7 @@ class TaskStore:
                 " r.sent_chars, r.sent_prefix,"
                 " t.chat_id, t.thread_id, t.meta, t.session_id"
                 " FROM turn_replies r JOIN turns t ON t.turn_id = r.turn_id"
-                f" WHERE r.text <> '' AND t.status IN ({marks})"
+                f" WHERE t.channel = 'telegram' AND r.text <> '' AND t.status IN ({marks})"
                 " AND NOT EXISTS (SELECT 1 FROM delivered_messages d"
                 "  WHERE d.account = r.account AND d.muse_msg_id = r.muse_msg_id)"
                 " ORDER BY r.updated_at ASC LIMIT ?",

@@ -25,6 +25,7 @@ from .models import ILinkError, MessageItem, SendResult, SendStatus
 from .security import (
     Resolver,
     SecurityError,
+    _fsync_directory,
     ensure_private_directory,
     validate_service_url,
 )
@@ -144,6 +145,122 @@ def _wire_int(value: Any) -> int | None:
     return int(value)
 
 
+def _normalize_allowed_roots(
+    roots: Iterable[str | os.PathLike[str]] | None,
+) -> tuple[Path, ...]:
+    if not roots:
+        return ()
+    normalized: list[Path] = []
+    for raw in roots:
+        text = os.fspath(raw)
+        if not text or "\x00" in str(text):
+            raise MediaError("invalid allowed upload root", kind="security")
+        resolved = Path(os.path.realpath(text))
+        if resolved not in normalized:
+            normalized.append(resolved)
+    return tuple(normalized)
+
+
+def validate_upload_path(
+    path: str | os.PathLike[str],
+    allowed_roots: Iterable[str | os.PathLike[str]],
+) -> tuple[Path, Path, Path]:
+    """Verify upload path is a non-symlink regular file strictly within allowed_roots.
+
+    Returns ``(matched_real_root, relative_path, real_candidate)``.
+    """
+    roots = _normalize_allowed_roots(allowed_roots)
+    if not roots:
+        raise MediaError("no allowed upload roots configured", kind="security")
+    try:
+        raw_str = os.fspath(path)
+    except TypeError:
+        raise MediaError("invalid upload path", kind="security") from None
+    if not isinstance(raw_str, str) or not raw_str.strip() or "\x00" in raw_str:
+        raise MediaError("invalid upload path", kind="security")
+
+    candidate = Path(os.path.abspath(raw_str))
+    # Reject symlinks in the target or any existing ancestor component.
+    for component in (candidate, *candidate.parents):
+        try:
+            mode = component.lstat().st_mode
+        except FileNotFoundError:
+            continue
+        except OSError:
+            raise MediaError("unable to inspect upload path", kind="security") from None
+        if stat.S_ISLNK(mode):
+            raise MediaError("upload path must be a regular non-symlink file", kind="security")
+
+    real_candidate = Path(os.path.realpath(candidate))
+    matched_root: Path | None = None
+    relative: Path | None = None
+    for root in roots:
+        try:
+            rel = real_candidate.relative_to(root)
+        except ValueError:
+            continue
+        if rel == Path(".") or not rel.parts:
+            continue
+        matched_root = root
+        relative = rel
+        break
+    if matched_root is None or relative is None:
+        raise MediaError("upload path is outside allowed upload roots", kind="security")
+
+    try:
+        file_stat = candidate.lstat()
+    except OSError:
+        raise MediaError("unable to read upload file") from None
+    if not stat.S_ISREG(file_stat.st_mode):
+        raise MediaError("upload path must be a regular non-symlink file", kind="security")
+    return matched_root, relative, real_candidate
+
+
+def _open_confined_regular_file(root: Path, relative: Path) -> int:
+    """Open ``root / relative`` step-by-step with O_NOFOLLOW to prevent symlink TOCTOU."""
+    if os.name == "nt":
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+        return os.open(root / relative, flags)
+
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    dir_fd = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        for part in relative.parts[:-1]:
+            next_fd = os.open(part, dir_flags, dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = next_fd
+        return os.open(relative.parts[-1], file_flags, dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def _directory_regular_bytes(root: Path, *, recursive: bool = False) -> int:
+    """Sum regular-file sizes under ``root`` without following symlinks."""
+    if not root.exists() or root.is_symlink():
+        return 0
+    total = 0
+    stack = [root]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        st = entry.stat(follow_symlinks=False)
+                        if stat.S_ISREG(st.st_mode):
+                            total += st.st_size
+                        elif recursive and stat.S_ISDIR(st.st_mode):
+                            stack.append(Path(entry.path))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return total
+
+
 class WeChatMediaManager:
     """Upload local files and download inbound image/file/video items."""
 
@@ -155,6 +272,10 @@ class WeChatMediaManager:
         allowed_hosts: Iterable[str] | None = None,
         max_bytes: int = DEFAULT_MAX_BYTES,
         resolver: Resolver | None = None,
+        allowed_upload_roots: Iterable[str | os.PathLike[str]] = (),
+        account_quota_bytes: int | None = None,
+        global_quota_bytes: int | None = None,
+        quota_root: str | os.PathLike[str] | None = None,
     ) -> None:
         if not isinstance(cdn_base_url, str) or not cdn_base_url:
             raise MediaError("invalid CDN base URL")
@@ -177,8 +298,24 @@ class WeChatMediaManager:
         self.allowed_hosts = frozenset(
             str(host).rstrip(".").lower() for host in allowed_hosts if str(host).strip()
         )
+        if account_quota_bytes is not None and (
+            isinstance(account_quota_bytes, bool)
+            or not isinstance(account_quota_bytes, int)
+            or account_quota_bytes < 1
+        ):
+            raise MediaError("invalid account media quota")
+        if global_quota_bytes is not None and (
+            isinstance(global_quota_bytes, bool)
+            or not isinstance(global_quota_bytes, int)
+            or global_quota_bytes < 1
+        ):
+            raise MediaError("invalid global media quota")
         self.max_bytes = max_bytes
         self.resolver = resolver if resolver is not None else client.config.resolver
+        self.allowed_upload_roots = _normalize_allowed_roots(allowed_upload_roots)
+        self.account_quota_bytes = account_quota_bytes
+        self.global_quota_bytes = global_quota_bytes
+        self.quota_root = Path(quota_root) if quota_root is not None else None
 
     def _resolve(self, host: str, port: int) -> Iterable[tuple[Any, ...]]:
         if self.resolver is not None:
@@ -309,24 +446,15 @@ class WeChatMediaManager:
 
     async def _read_upload_file(self, path: str | os.PathLike[str]) -> tuple[bytes, str]:
         try:
-            candidate = Path(os.path.abspath(os.fspath(path)))
-            # Reject symlinks in every existing path component, not only the
-            # final file, so a symlinked parent cannot redirect the read.
-            for component in (candidate, *candidate.parents):
-                try:
-                    mode = component.lstat().st_mode
-                except FileNotFoundError:
-                    continue
-                if stat.S_ISLNK(mode):
-                    raise MediaError("upload path must be a regular non-symlink file")
-            file_stat = candidate.lstat()
-            if not stat.S_ISREG(file_stat.st_mode):
-                raise MediaError("upload path must be a regular non-symlink file")
-            flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-            descriptor = os.open(candidate, flags)
+            matched_root, relative, real_candidate = validate_upload_path(
+                path, self.allowed_upload_roots
+            )
+            descriptor = _open_confined_regular_file(matched_root, relative)
             with os.fdopen(descriptor, "rb") as handle:
                 if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
-                    raise MediaError("upload path must be a regular non-symlink file")
+                    raise MediaError(
+                        "upload path must be a regular non-symlink file", kind="security"
+                    )
                 plaintext = handle.read(self.max_bytes + 1)
         except MediaError:
             raise
@@ -334,7 +462,7 @@ class WeChatMediaManager:
             raise MediaError("unable to read upload file") from None
         if len(plaintext) > self.max_bytes:
             raise MediaError("upload file exceeds size limit", kind="file_too_large")
-        return plaintext, _safe_basename(candidate.name)
+        return plaintext, _safe_basename(real_candidate.name)
 
     def _build_cdn_url(self, endpoint: str, **parameters: str) -> str:
         query = urlencode(parameters)
@@ -563,14 +691,25 @@ class WeChatMediaManager:
             raise MediaError("media item has no CDN download reference")
         return self._build_cdn_url("download", encrypted_query_param=parameter)
 
-    @staticmethod
-    def _write_private_atomic(directory: Path, content: bytes) -> Path:
+    def _enforce_quotas(self, directory: Path, incoming_bytes: int) -> None:
+        if self.account_quota_bytes is not None:
+            account_used = _directory_regular_bytes(directory, recursive=False)
+            if account_used + incoming_bytes > self.account_quota_bytes:
+                raise MediaError("account media disk quota exceeded", kind="quota_exceeded")
+        if self.global_quota_bytes is not None:
+            global_root = self.quota_root if self.quota_root is not None else directory.parent
+            global_used = _directory_regular_bytes(global_root, recursive=True)
+            if global_used + incoming_bytes > self.global_quota_bytes:
+                raise MediaError("global media disk quota exceeded", kind="quota_exceeded")
+
+    def _write_private_atomic(self, directory: Path, content: bytes) -> Path:
         try:
-            if directory.is_symlink():
-                raise MediaError("unsafe media destination directory")
+            if directory.is_symlink() or directory.parent.is_symlink():
+                raise MediaError("unsafe media destination directory", kind="security")
             private_directory = ensure_private_directory(directory)
             if private_directory.is_symlink():
-                raise MediaError("unsafe media destination directory")
+                raise MediaError("unsafe media destination directory", kind="security")
+            self._enforce_quotas(private_directory, len(content))
             destination = private_directory / f"{secrets.token_hex(16)}.bin"
             descriptor, temporary = tempfile.mkstemp(prefix=".wechat-media-", dir=private_directory)
             try:
@@ -580,11 +719,14 @@ class WeChatMediaManager:
                     handle.write(content)
                     handle.flush()
                     os.fsync(handle.fileno())
+                if destination.is_symlink():
+                    raise MediaError("unsafe media destination file", kind="security")
                 os.replace(temporary, destination)
                 try:
                     destination.chmod(0o600)
                 except OSError:
                     pass
+                _fsync_directory(private_directory)
                 return destination
             finally:
                 if descriptor >= 0:

@@ -169,9 +169,12 @@ class OutboundDeliveryManagerTests(unittest.IsolatedAsyncioTestCase):
     async def test_file_delivery_is_durable_idempotent_and_returns_confirmation(self):
         self.context_tokens.set("wechat-account", "owner-1", "context-1")
         manager = self.make_manager(self.delivered_handler(self.requests))
-        media = SimpleNamespace(send_file=AsyncMock(return_value=SendResult(
-            status=SendStatus.DELIVERED, client_id="file-client", message_id="file-receipt",
-        )))
+        media = SimpleNamespace(
+            send_file=AsyncMock(return_value=SendResult(
+                status=SendStatus.DELIVERED, client_id="file-client", message_id="file-receipt",
+            )),
+            allowed_upload_roots=(Path(self.tmp.name),),
+        )
         manager.media_managers["muse-shared"] = media
         path = Path(self.tmp.name) / "report.txt"
         path.write_text("report", encoding="utf-8")
