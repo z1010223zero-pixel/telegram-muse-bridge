@@ -243,7 +243,10 @@ async def run_login(
         existing = store.load()
         local_tokens = [existing.token] if existing is not None else []
         client = client_factory(
-            config=ILinkClientConfig(base_url=config.ilink_api_base),
+            config=ILinkClientConfig(
+                base_url=config.ilink_api_base,
+                allow_fake_ip_dns=config.allow_fake_ip_dns,
+            ),
             credential_store=store,
         )
         session = None

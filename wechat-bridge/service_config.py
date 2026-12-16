@@ -53,6 +53,7 @@ class WeChatGatewayConfig:
     credential_dir: str
     inbox_dir: str
     ilink_api_base: str = DEFAULT_ILINK_API_BASE
+    allow_fake_ip_dns: bool = False
     long_poll_timeout_sec: int = DEFAULT_LONG_POLL_TIMEOUT_SEC
     burst_window_sec: float = DEFAULT_BURST_WINDOW_SEC
     inbox_max_bytes: int = DEFAULT_INBOX_MAX_BYTES
@@ -225,6 +226,9 @@ def load_wechat_config(path: str | Path) -> WeChatGatewayConfig:
         raise ValueError("burst_window_sec must be numeric") from exc
     if not 0 <= burst_window <= 30:
         raise ValueError("burst_window_sec must be between 0 and 30")
+    allow_fake_ip_dns = raw.get("allow_fake_ip_dns", False)
+    if not isinstance(allow_fake_ip_dns, bool):
+        raise ValueError("allow_fake_ip_dns must be a boolean")
 
     return WeChatGatewayConfig(
         turn_db=_required_path(raw.get("turn_db"), "turn_db"),
@@ -232,6 +236,7 @@ def load_wechat_config(path: str | Path) -> WeChatGatewayConfig:
         credential_dir=_required_path(raw.get("credential_dir"), "credential_dir"),
         inbox_dir=_required_path(raw.get("inbox_dir"), "inbox_dir"),
         ilink_api_base=_validate_api_base(raw.get("ilink_api_base")),
+        allow_fake_ip_dns=allow_fake_ip_dns,
         long_poll_timeout_sec=_bounded_int(
             raw.get("long_poll_timeout_sec"), DEFAULT_LONG_POLL_TIMEOUT_SEC, 1, 60, "long_poll_timeout_sec"
         ),

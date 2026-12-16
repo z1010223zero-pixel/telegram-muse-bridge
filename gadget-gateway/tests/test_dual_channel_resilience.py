@@ -451,7 +451,9 @@ os._exit(137)
         g.store.update(wx_tid, status="finished")
         rt.last_active_at = time.monotonic() - 999.0
         self.assertEqual(g.store.count_open(rt.cfg.name), 0)
-        await asyncio.sleep(0.12)
+        deadline = time.monotonic() + 2.0
+        while rt.sleep_now.await_count == 0 and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
         g.stop_event.set()
         await watchdog_task
         rt.sleep_now.assert_awaited()
