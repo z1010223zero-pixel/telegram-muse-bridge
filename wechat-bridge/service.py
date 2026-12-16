@@ -110,6 +110,8 @@ class WeChatService:
         self.sessions = WeChatSessionStore(self.cfg.state_file)
         state_dir = Path(self.cfg.state_file).parent
         self.context_tokens = ContextTokenStore(state_dir)
+        seen_tokens: set[str] = set()
+        seen_bot_ids: set[str] = set()
         for account in self.cfg.accounts:
             credential_store = CredentialStore(Path(self.cfg.credential_dir) / account.name)
             credentials = credential_store.load()
@@ -117,6 +119,16 @@ class WeChatService:
                 raise FileNotFoundError(
                     f"WeChat account {account.name} has no credentials; run the login CLI first"
                 )
+            if credentials.token in seen_tokens:
+                raise ValueError(
+                    f"WeChat account {account.name} has duplicate WeChat credentials (token)"
+                )
+            if credentials.bot_id in seen_bot_ids:
+                raise ValueError(
+                    f"WeChat account {account.name} has duplicate WeChat credentials (bot_id)"
+                )
+            seen_tokens.add(credentials.token)
+            seen_bot_ids.add(credentials.bot_id)
             client = ILinkClient(
                 ILinkClientConfig(
                     base_url=self.cfg.ilink_api_base,
@@ -167,6 +179,10 @@ class WeChatService:
                     client,
                     DEFAULT_CDN_BASE_URL,
                     max_bytes=self.cfg.inbox_max_bytes,
+                    allowed_upload_roots=(Path(self.cfg.inbox_dir) / account.name,),
+                    account_quota_bytes=self.cfg.inbox_account_quota_bytes,
+                    global_quota_bytes=self.cfg.inbox_global_quota_bytes,
+                    quota_root=Path(self.cfg.inbox_dir),
                 ),
                 credential_store=credential_store,
                 sync_store=SyncStore(state_dir / "sync" / account.name),
@@ -268,14 +284,24 @@ class WeChatService:
         return user_id == runtime.credentials.user_id or user_id in runtime.cfg.allowed_user_ids
 
     @staticmethod
-    def _event_id(message: ILinkMessage, payload: Mapping[str, Any]) -> str:
+    def _event_id(
+        message: ILinkMessage,
+        payload: Mapping[str, Any] | None = None,
+        *,
+        account: str = "",
+    ) -> str:
         if message.message_id:
             return f"message:{message.message_id}"
         if message.client_id:
             return f"client:{message.client_id}"
         if message.seq is not None:
             return f"seq:{message.seq}"
-        encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        fingerprint = message.fallback_fingerprint(account=account)
+        if payload:
+            for key, value in payload.items():
+                if key not in fingerprint:
+                    fingerprint[key] = value
+        encoded = json.dumps(fingerprint, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
         return "hash:" + hashlib.sha256(encoded).hexdigest()
 
     def _journal_message(
@@ -294,12 +320,7 @@ class WeChatService:
         payload: dict[str, Any] = {
             "event_id": self._event_id(
                 message,
-                {
-                    "text": text,
-                    "seq": message.seq,
-                    "client_id": message.client_id,
-                    "create_time_ms": message.create_time_ms,
-                },
+                account=runtime.cfg.name,
             ),
             "message_id": message.message_id,
             "seq": message.seq,
@@ -342,12 +363,7 @@ class WeChatService:
                     if message.from_user_id and self._authorized(runtime, message.from_user_id):
                         event_id = self._event_id(
                             message,
-                            {
-                                "text": message.text or "",
-                                "seq": message.seq,
-                                "client_id": message.client_id,
-                                "create_time_ms": message.create_time_ms,
-                            },
+                            account=runtime.cfg.name,
                         )
                         assert self.store is not None
                         existing = self.store.get_inbound_event(
@@ -423,7 +439,6 @@ class WeChatService:
                 log.exception(
                     "[%s] inbound batch failed (attempt %d/3)", runtime.cfg.name, attempt + 1
                 )
-                self.store.release_inbound_event("wechat", account, event_id)
                 if attempt < 2:
                     await asyncio.sleep(2**attempt)
         for item in items:

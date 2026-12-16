@@ -5,14 +5,15 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
-from typing import Mapping
+import os
+from typing import Iterable, Mapping
 
 from channel_models import DeliveryStatus
 from muse_delivery import TaskStore
 
 from .context_store import ContextTokenStore
 from .ilink_client import ILinkClient
-from .media import MediaError, WeChatMediaManager
+from .media import MediaError, WeChatMediaManager, validate_upload_path
 from .models import SendStatus
 
 log = logging.getLogger(__name__)
@@ -55,12 +56,16 @@ class OutboundDeliveryManager:
         context_tokens: ContextTokenStore,
         context_accounts: Mapping[str, str],
         media_managers: Mapping[str, WeChatMediaManager] | None = None,
+        allowed_upload_roots: Mapping[str, Iterable[str | os.PathLike[str]]] | None = None,
     ) -> None:
         self.store = store
         self.clients = dict(clients)
         self.context_tokens = context_tokens
         self.context_accounts = dict(context_accounts)
         self.media_managers = dict(media_managers or {})
+        self.allowed_upload_roots = {
+            key: tuple(roots) for key, roots in (allowed_upload_roots or {}).items()
+        }
         self._locks = tuple(asyncio.Lock() for _ in range(64))
         self._closed = asyncio.Event()
 
@@ -93,6 +98,14 @@ class OutboundDeliveryManager:
                 return False
         return True
 
+    def _allowed_roots_for(self, account: str) -> tuple[str | os.PathLike[str], ...]:
+        if account in self.allowed_upload_roots:
+            return self.allowed_upload_roots[account]
+        manager = self.media_managers.get(account)
+        if manager is not None:
+            return tuple(getattr(manager, "allowed_upload_roots", ()) or ())
+        return ()
+
     async def publish_file(
         self,
         *,
@@ -106,7 +119,8 @@ class OutboundDeliveryManager:
     ) -> bool:
         from pathlib import Path
 
-        media_path = str(Path(path).absolute())
+        _, _, real_candidate = validate_upload_path(path, self._allowed_roots_for(account))
+        media_path = str(real_candidate)
         self.store.record_outbound_delivery(
             channel="wechat",
             account=account,
@@ -196,10 +210,15 @@ class OutboundDeliveryManager:
                     )
             except asyncio.CancelledError:
                 raise
-            except MediaError:
+            except MediaError as exc:
+                status = (
+                    DeliveryStatus.REJECTED
+                    if exc.kind == "security"
+                    else DeliveryStatus.UNCERTAIN
+                )
                 self.store.update_outbound_delivery(
                     "wechat", account, destination, str(current["idempotency_key"]),
-                    int(current["chunk_index"]), status=DeliveryStatus.UNCERTAIN,
+                    int(current["chunk_index"]), status=status,
                     attempts=attempts, last_error="media send failed",
                 )
                 return False

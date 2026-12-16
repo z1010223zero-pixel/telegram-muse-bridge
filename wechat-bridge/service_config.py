@@ -10,6 +10,8 @@ DEFAULT_ILINK_API_BASE = "https://ilinkai.weixin.qq.com"
 DEFAULT_LONG_POLL_TIMEOUT_SEC = 35
 DEFAULT_BURST_WINDOW_SEC = 3
 DEFAULT_INBOX_MAX_BYTES = 20 * 1024 * 1024
+DEFAULT_INBOX_ACCOUNT_QUOTA_BYTES = 200 * 1024 * 1024
+DEFAULT_INBOX_GLOBAL_QUOTA_BYTES = 1024 * 1024 * 1024
 DEFAULT_INBOX_RETENTION_SEC = 86400
 WAKE_PROFILE_RE = re.compile(r"muse-wake-[a-z0-9-]+")
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
@@ -54,8 +56,27 @@ class WeChatGatewayConfig:
     long_poll_timeout_sec: int = DEFAULT_LONG_POLL_TIMEOUT_SEC
     burst_window_sec: float = DEFAULT_BURST_WINDOW_SEC
     inbox_max_bytes: int = DEFAULT_INBOX_MAX_BYTES
+    inbox_account_quota_bytes: int = DEFAULT_INBOX_ACCOUNT_QUOTA_BYTES
+    inbox_global_quota_bytes: int = DEFAULT_INBOX_GLOBAL_QUOTA_BYTES
     inbox_retention_sec: int = DEFAULT_INBOX_RETENTION_SEC
     accounts: tuple[WeChatAccountConfig, ...] = ()
+
+
+def _validate_account_identifier(raw: object, field_name: str) -> str:
+    if not isinstance(raw, str):
+        raise ValueError(f"{field_name} must be a non-empty string")
+    value = raw.strip()
+    if not value or value != raw:
+        raise ValueError(f"{field_name} must be non-empty without leading or trailing whitespace")
+    if (
+        len(value) > 128
+        or value.startswith(".")
+        or ".." in value
+        or any(character in value for character in ("/", "\\", "\x00", ":"))
+        or any(ord(character) < 32 or ord(character) == 127 for character in value)
+    ):
+        raise ValueError(f"{field_name} is not path-safe")
+    return value
 
 
 def _required_path(raw: object, field_name: str) -> str:
@@ -113,23 +134,38 @@ def load_wechat_config(path: str | Path) -> WeChatGatewayConfig:
     accounts: list[WeChatAccountConfig] = []
     names: set[str] = set()
     muse_accounts: set[str] = set()
+    socket_paths: dict[str, bool] = {}
+    systemd_units: dict[str, bool] = {}
+    profiles: set[str] = set()
+    cookie_files: set[str] = set()
     for index, item in enumerate(items):
         if not isinstance(item, dict):
             raise ValueError(f"accounts[{index}] must be an object")
-        name = str(item.get("name") or "").strip()
-        muse_account = str(item.get("muse_account") or "").strip()
-        if not name or name in names:
-            raise ValueError(f"accounts[{index}].name must be non-empty and unique")
-        if (
-            len(name) > 128
-            or name in {".", ".."}
-            or any(character in name for character in ("/", "\\", "\x00", ":"))
-        ):
-            raise ValueError(f"accounts[{index}].name is not path-safe")
-        if not muse_account or muse_account in muse_accounts:
-            raise ValueError(f"accounts[{index}].muse_account must be non-empty and unique")
+        name = _validate_account_identifier(item.get("name"), f"accounts[{index}].name")
+        muse_account = _validate_account_identifier(
+            item.get("muse_account"), f"accounts[{index}].muse_account"
+        )
+        if name in names:
+            raise ValueError(f"accounts[{index}].name must be unique")
+        if muse_account in muse_accounts:
+            raise ValueError(f"accounts[{index}].muse_account must be unique")
         names.add(name)
         muse_accounts.add(muse_account)
+
+        socket_path = _required_path(item.get("socket_path"), f"accounts[{index}].socket_path")
+        norm_socket = str(Path(socket_path))
+        allow_shared_socket = bool(item.get("allow_shared_socket", False))
+        if norm_socket in socket_paths and not (allow_shared_socket and socket_paths[norm_socket]):
+            raise ValueError(f"accounts[{index}].socket_path conflicts with another account")
+        socket_paths[norm_socket] = allow_shared_socket
+
+        systemd_unit = str(item.get("systemd_unit") or "").strip()
+        if not systemd_unit:
+            raise ValueError(f"accounts[{index}].systemd_unit is required")
+        allow_shared_unit = bool(item.get("allow_shared_unit", False))
+        if systemd_unit in systemd_units and not (allow_shared_unit and systemd_units[systemd_unit]):
+            raise ValueError(f"accounts[{index}].systemd_unit conflicts with another account")
+        systemd_units[systemd_unit] = allow_shared_unit
 
         profile = str(item.get("web_wake_profile") or "").strip() or None
         binding = str(item.get("web_wake_vm_sha256") or "").strip()
@@ -138,8 +174,15 @@ def load_wechat_config(path: str | Path) -> WeChatGatewayConfig:
             raise ValueError(f"accounts[{index}] has an invalid Web Wake profile binding")
         if profile and cookie:
             raise ValueError(f"accounts[{index}] cannot use both Web Wake profile and cookie file")
+        if profile:
+            if profile in profiles:
+                raise ValueError(f"accounts[{index}].web_wake_profile conflicts with another account")
+            profiles.add(profile)
         if cookie:
             cookie = _required_path(cookie, f"accounts[{index}].web_wake_cookie_file")
+            if cookie in cookie_files:
+                raise ValueError(f"accounts[{index}].web_wake_cookie_file conflicts with another account")
+            cookie_files.add(cookie)
 
         allowed_raw = item.get("allowed_user_ids", [])
         if not isinstance(allowed_raw, list):
@@ -156,8 +199,8 @@ def load_wechat_config(path: str | Path) -> WeChatGatewayConfig:
             WeChatAccountConfig(
                 name=name,
                 muse_account=muse_account,
-                socket_path=_required_path(item.get("socket_path"), f"accounts[{index}].socket_path"),
-                systemd_unit=str(item.get("systemd_unit") or "").strip(),
+                socket_path=socket_path,
+                systemd_unit=systemd_unit,
                 allowed_user_ids=allowed,
                 use_side_chat=use_side_chat,
                 notify_on_wake=bool(item.get("notify_on_wake", True)),
@@ -194,6 +237,20 @@ def load_wechat_config(path: str | Path) -> WeChatGatewayConfig:
         ),
         burst_window_sec=burst_window,
         inbox_max_bytes=_bounded_int(raw.get("inbox_max_bytes"), DEFAULT_INBOX_MAX_BYTES, 1, 1024 * 1024 * 1024, "inbox_max_bytes"),
+        inbox_account_quota_bytes=_bounded_int(
+            raw.get("inbox_account_quota_bytes"),
+            DEFAULT_INBOX_ACCOUNT_QUOTA_BYTES,
+            1,
+            100 * 1024 * 1024 * 1024,
+            "inbox_account_quota_bytes",
+        ),
+        inbox_global_quota_bytes=_bounded_int(
+            raw.get("inbox_global_quota_bytes"),
+            DEFAULT_INBOX_GLOBAL_QUOTA_BYTES,
+            1,
+            500 * 1024 * 1024 * 1024,
+            "inbox_global_quota_bytes",
+        ),
         inbox_retention_sec=_bounded_int(raw.get("inbox_retention_sec"), DEFAULT_INBOX_RETENTION_SEC, 60, 30 * 86400, "inbox_retention_sec"),
         accounts=tuple(accounts),
     )

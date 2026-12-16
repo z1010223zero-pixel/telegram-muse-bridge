@@ -2,10 +2,21 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import StrEnum
 from typing import Any, Mapping
+
+
+def _sha256_text(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value)
+    if not text:
+        return None
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def utc_now_iso() -> str:
@@ -127,6 +138,40 @@ class MessageItem:
             raw=dict(value),
         )
 
+    def media_fingerprint(self) -> dict[str, Any]:
+        """Return a deterministic, secret-free identity fingerprint for deduplication."""
+        fp: dict[str, Any] = {
+            "type": self.type,
+            "msg_id": self.msg_id,
+            "create_time_ms": self.create_time_ms,
+            "update_time_ms": self.update_time_ms,
+            "text_sha256": _sha256_text(self.text),
+        }
+        ref = self.media_reference
+        if isinstance(ref, Mapping):
+            media = ref.get("media") if isinstance(ref.get("media"), Mapping) else {}
+            fp["file_name"] = ref.get("file_name") or ref.get("filename")
+            fp["size"] = (
+                ref.get("len")
+                or ref.get("file_size")
+                or ref.get("video_size")
+                or ref.get("size")
+                or ref.get("mid_size")
+                or ref.get("hd_size")
+            )
+            fp["media_id"] = ref.get("media_id") or ref.get("file_id") or ref.get("filekey")
+            fp["aeskey_sha256"] = _sha256_text(ref.get("aeskey"))
+            fp["media_file_id"] = (
+                media.get("file_id") or media.get("media_id") or media.get("filekey")
+            )
+            fp["media_aes_key_sha256"] = _sha256_text(media.get("aes_key"))
+            fp["media_url_sha256"] = _sha256_text(media.get("full_url"))
+            fp["media_encrypt_param_sha256"] = _sha256_text(media.get("encrypt_query_param"))
+            fp["media_encrypt_type"] = media.get("encrypt_type")
+            canonical_ref = json.dumps(ref, ensure_ascii=False, sort_keys=True, default=str)
+            fp["ref_sha256"] = hashlib.sha256(canonical_ref.encode("utf-8")).hexdigest()
+        return fp
+
 
 @dataclass(frozen=True, slots=True)
 class ILinkMessage:
@@ -175,6 +220,22 @@ class ILinkMessage:
             if item.type == 1 and item.text is not None:
                 return item.text
         return None
+
+    def fallback_fingerprint(self, *, account: str = "") -> dict[str, Any]:
+        """Return a collision-resistant fallback dedup fingerprint when protocol IDs are absent."""
+        return {
+            "account": account,
+            "from_user_id": self.from_user_id,
+            "to_user_id": self.to_user_id,
+            "message_type": self.message_type,
+            "message_state": self.message_state,
+            "create_time_ms": self.create_time_ms,
+            "update_time_ms": self.update_time_ms,
+            "run_id": self.run_id,
+            "context_token_sha256": _sha256_text(self.context_token),
+            "text": self.text or "",
+            "items": [item.media_fingerprint() for item in self.item_list],
+        }
 
 
 @dataclass(frozen=True, slots=True)
