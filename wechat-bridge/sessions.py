@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import tempfile
 import threading
 import time
@@ -43,9 +44,18 @@ class WeChatSessionStore:
         )
 
     def _load(self) -> None:
-        if not self.path.exists():
+        if self.path.is_symlink():
+            raise ValueError("refusing to read session state through a symlink")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(self.path, flags)
+        except FileNotFoundError:
             return
-        raw = json.loads(self.path.read_text(encoding="utf-8"))
+        with os.fdopen(fd, "r", encoding="utf-8") as handle:
+            st = os.fstat(handle.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError("session state path must be a regular file")
+            raw = json.load(handle)
         if not isinstance(raw, dict) or raw.get("version") != 1 or not isinstance(raw.get("chats"), dict):
             raise ValueError("Invalid WeChat session state")
         self._data = raw
@@ -91,10 +101,13 @@ class WeChatSessionStore:
         except OSError:
             pass
         payload = json.dumps(self._data, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8")
+        if self.path.is_symlink() or self.path.parent.is_symlink():
+            raise ValueError("refusing to write session state through a symlink")
         fd, tmp_name = tempfile.mkstemp(prefix=f".{self.path.name}.", dir=str(self.path.parent))
         try:
             os.fchmod(fd, 0o600)
             with os.fdopen(fd, "wb") as handle:
+                fd = -1
                 handle.write(payload)
                 handle.flush()
                 os.fsync(handle.fileno())
@@ -108,10 +121,11 @@ class WeChatSessionStore:
             except OSError:
                 pass
         except Exception:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
             try:
                 os.unlink(tmp_name)
             except OSError:

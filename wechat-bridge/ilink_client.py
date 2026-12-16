@@ -99,6 +99,7 @@ class ILinkClient:
         self._pin_dns = transport is None
         self._client = httpx.AsyncClient(
             transport=transport,
+            verify=True,
             follow_redirects=False,
             trust_env=False,
             timeout=httpx.Timeout(self.config.request_timeout_seconds),
@@ -170,6 +171,48 @@ class ILinkClient:
         pinned_headers["Host"] = host
         return pinned_url, pinned_headers, {"sni_hostname": host}
 
+    def _validated_pinned_target(
+        self, base_url: str, endpoint: str, headers: Mapping[str, str],
+    ) -> tuple[str, dict[str, str], dict[str, Any]]:
+        # Validate base_url and capture its exact DNS answer in a single lookup
+        # so the subsequent connection cannot rebind to a private address.
+        captured: list[list[tuple[Any, ...]]] = []
+
+        def capturing_resolver(host: str, port: int) -> list[tuple[Any, ...]]:
+            if self.config.resolver is not None:
+                answers = list(self.config.resolver(host, port))
+            else:
+                import socket
+                answers = list(socket.getaddrinfo(host, port, type=socket.SOCK_STREAM))
+            captured.append(answers)
+            return answers
+
+        try:
+            validate_service_url(
+                base_url,
+                allowed_hosts=self.config.allowed_hosts,
+                resolver=capturing_resolver,
+                allow_query=False,
+            )
+        except SecurityError:
+            raise ILinkError("security", "unsafe iLink service URL") from None
+
+        url = f"{base_url.rstrip('/')}/{endpoint}"
+        if not self._pin_dns:
+            return url, dict(headers), {}
+        parsed = urlsplit(url)
+        host = parsed.hostname
+        if host is None or not captured or not captured[0]:
+            raise ILinkError("security", "unsafe iLink DNS answer")
+        address = str(captured[0][0][4][0]).split("%", 1)[0]
+        pinned_host = f"[{address}]" if ":" in address else address
+        pinned_url = urlunsplit(
+            (parsed.scheme, pinned_host, parsed.path, parsed.query, "")
+        )
+        pinned_headers = dict(headers)
+        pinned_headers["Host"] = host
+        return pinned_url, pinned_headers, {"sni_hostname": host}
+
     def _headers(self, credentials: Credentials | None) -> dict[str, str]:
         uin = base64.b64encode(str(secrets.randbelow(2**32)).encode("ascii")).decode("ascii")
         headers = {
@@ -201,7 +244,15 @@ class ILinkClient:
             params=params,
             json=json_body,
             extensions=extensions,
+            follow_redirects=False,
         ) as response:
+            if 300 <= response.status_code < 400:
+                raise ILinkError(
+                    "http",
+                    f"iLink HTTP {response.status_code} redirect rejected",
+                    status_code=response.status_code,
+                    retryable=False,
+                )
             declared = response.headers.get("content-length")
             if declared is not None:
                 try:
@@ -289,12 +340,8 @@ class ILinkClient:
             raise asyncio.CancelledError
         if endpoint.startswith("/") or ".." in endpoint.split("/"):
             raise ILinkError("protocol", "invalid API endpoint")
-        self._validate_url(base_url)
-        # Validation above covers the base URL; httpx only appends a fixed,
-        # relative endpoint and encoded query parameters.
-        url = f"{base_url.rstrip('/')}/{endpoint}"
-        pinned_url, headers, extensions = self._pinned_target(
-            url, self._headers(credentials)
+        pinned_url, headers, extensions = self._validated_pinned_target(
+            base_url, endpoint, self._headers(credentials)
         )
         try:
             payload = await self._with_abort(

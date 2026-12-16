@@ -63,8 +63,10 @@ def select_account(
         or not name
         or name != name.strip()
         or len(name) > 128
-        or name in {".", ".."}
+        or name.startswith(".")
+        or ".." in name
         or any(character in name for character in ("/", "\\", "\x00", ":"))
+        or any(ord(character) < 32 or ord(character) == 127 for character in name)
     ):
         raise LoginError("account", "账号名称无效。")
     matches = [account for account in config.accounts if account.name == name]
@@ -84,8 +86,10 @@ def credential_directory(
         not account.name
         or account.name != account.name.strip()
         or len(account.name) > 128
-        or account.name in {".", ".."}
+        or account.name.startswith(".")
+        or ".." in account.name
         or any(character in account.name for character in ("/", "\\", "\x00", ":"))
+        or any(ord(character) < 32 or ord(character) == 127 for character in account.name)
     ):
         raise LoginError("account", "账号名称无效。")
     return Path(credential_dir) / account.name

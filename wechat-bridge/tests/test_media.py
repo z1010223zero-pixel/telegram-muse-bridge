@@ -72,6 +72,7 @@ async def manager_for(
     *,
     max_bytes: int = 20 * 1024 * 1024,
     resolver=public_resolver,
+    allowed_upload_roots=(),
 ):
     with tempfile.TemporaryDirectory() as temp:
         store = CredentialStore(temp)
@@ -83,6 +84,7 @@ async def manager_for(
                 client,
                 max_bytes=max_bytes,
                 resolver=resolver,
+                allowed_upload_roots=allowed_upload_roots,
             )
 
 
@@ -127,7 +129,7 @@ class UploadTests(unittest.IsolatedAsyncioTestCase):
             with patch("wechat_bridge.media.secrets.token_hex", return_value="ab" * 16), patch(
                 "wechat_bridge.media.secrets.token_bytes", return_value=KEY
             ):
-                async with manager_for(handler) as manager:
+                async with manager_for(handler, allowed_upload_roots=(temp,)) as manager:
                     uploaded = await manager.upload_file("user-2", path)
 
             self.assertEqual(uploaded.filekey, "ab" * 16)
@@ -178,7 +180,7 @@ class UploadTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "payload.bin"
             path.write_bytes(b"data")
-            async with manager_for(handler) as manager:
+            async with manager_for(handler, allowed_upload_roots=(temp,)) as manager:
                 with self.assertRaises(MediaError) as raised:
                     await manager.upload_file("user", path)
             self.assertIn("x-encrypted-param", str(raised.exception))
@@ -193,7 +195,7 @@ class UploadTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "payload.bin"
             path.write_bytes(b"12345")
-            async with manager_for(handler, max_bytes=4) as manager:
+            async with manager_for(handler, max_bytes=4, allowed_upload_roots=(temp,)) as manager:
                 with self.assertRaises(MediaError):
                     await manager.upload_file("user", path, media_type="voice")
                 with self.assertRaises(MediaError) as raised:
@@ -216,7 +218,7 @@ class UploadTests(unittest.IsolatedAsyncioTestCase):
                 link.symlink_to(target)
             except OSError:
                 self.skipTest("symlink creation is not permitted")
-            async with manager_for(handler) as manager:
+            async with manager_for(handler, allowed_upload_roots=(temp,)) as manager:
                 with self.assertRaises(MediaError):
                     await manager.upload_file("user", link)
             self.assertEqual(calls, [])
@@ -242,7 +244,7 @@ class SendTests(unittest.IsolatedAsyncioTestCase):
             with patch("wechat_bridge.media.secrets.token_hex", return_value="cd" * 16), patch(
                 "wechat_bridge.media.secrets.token_bytes", return_value=KEY
             ):
-                async with manager_for(handler) as manager:
+                async with manager_for(handler, allowed_upload_roots=(temp,)) as manager:
                     result = await manager.send_file(
                         "user-2",
                         path,
@@ -290,7 +292,7 @@ class SendTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "report.bin"
             path.write_bytes(b"abc")
-            async with manager_for(handler) as manager:
+            async with manager_for(handler, allowed_upload_roots=(temp,)) as manager:
                 result = await manager.send_file(
                     "user",
                     path,
@@ -326,7 +328,7 @@ class DownloadTests(unittest.IsolatedAsyncioTestCase):
             source = Path(temp) / "source.bin"
             source.write_bytes(PLAINTEXT)
             destination = Path(temp) / "downloads"
-            async with manager_for(handler) as manager:
+            async with manager_for(handler, allowed_upload_roots=(temp,)) as manager:
                 uploaded = await manager.upload_file("user", source)
                 item = file_item(
                     {

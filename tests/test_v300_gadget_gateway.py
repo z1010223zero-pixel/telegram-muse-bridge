@@ -33,7 +33,7 @@ class TestV300GadgetGateway(unittest.TestCase):
         cls.gw = _load_gw_module()
 
     def test_config_template_valid_and_fail_closed(self):
-        cfg = self.gw.load_config(CONFIG_TPL)
+        cfg = self.gw.load_config(CONFIG_TPL, check_permissions=False)
         self.assertGreaterEqual(len(cfg.accounts), 2)
         self.assertTrue(all(a.systemd_unit.startswith("musegadget@") for a in cfg.accounts))
         self.assertTrue(all(a.socket_path.endswith("/musegadget.sock") for a in cfg.accounts))
@@ -59,6 +59,7 @@ class TestV300GadgetGateway(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
+            os.chmod(bad, 0o600)
             with self.assertRaises(ValueError):
                 self.gw.load_config(bad)
 
@@ -361,7 +362,8 @@ class TestV304FileInbox(unittest.TestCase):
             self.assertEqual(path.read_bytes(), payload)
             self.assertEqual(path.parent.name, "acct1")
             self.assertNotIn("..", path.name)
-            self.assertEqual(oct(path.stat().st_mode & 0o777), "0o644")
+            self.assertEqual(oct(path.stat().st_mode & 0o777), "0o600")
+            self.assertEqual(oct(path.parent.stat().st_mode & 0o777), "0o700")
 
     def test_save_attachment_rejects_oversize_without_download(self):
         class FakeTG:

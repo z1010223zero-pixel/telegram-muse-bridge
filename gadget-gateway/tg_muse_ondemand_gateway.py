@@ -29,7 +29,10 @@ import logging
 import os
 import re
 import signal
+import ssl
+import stat
 import sys
+import tempfile
 import time
 import types
 import uuid
@@ -40,7 +43,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from muse_delivery import (
     DEFAULT_NO_EVENT_STALE_SEC,
@@ -59,8 +62,152 @@ log = logging.getLogger("tg_muse_gateway")
 
 MAX_IMAGE_BYTES = 2 * 1024 * 1024  # Matches musegadget service.py limit (2 MiB)
 MAX_INBOX_BYTES = 20 * 1024 * 1024  # Telegram Bot API getFile hard limit
+DEFAULT_INBOX_ACCOUNT_QUOTA_BYTES = 200 * 1024 * 1024
+DEFAULT_INBOX_GLOBAL_QUOTA_BYTES = 1024 * 1024 * 1024
 DEFAULT_INBOX_DIR = "/var/lib/tg-muse-inbox"
 DEFAULT_INBOX_RETENTION_SEC = 86400
+DEFAULT_TELEGRAM_API_HOSTS = frozenset({"api.telegram.org"})
+_TG_BOT_URL_TOKEN_RE = re.compile(r"(/bot)([^/\s?#]+)")
+_TG_BOT_TOKEN_RE = re.compile(r"\b\d{6,15}:[A-Za-z0-9_-]{20,}\b")
+_HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+
+
+def redact_secrets(text: str, secrets: Iterable[str] = ()) -> str:
+    """Redact Telegram bot tokens and explicit secrets from error strings and logs."""
+    cleaned = str(text)
+    for secret in secrets:
+        if secret:
+            cleaned = cleaned.replace(secret, "[REDACTED]")
+    cleaned = _TG_BOT_URL_TOKEN_RE.sub(r"\1[REDACTED]", cleaned)
+    cleaned = _TG_BOT_TOKEN_RE.sub("[REDACTED]", cleaned)
+    return cleaned
+
+
+class TokenRedactingFilter(logging.Filter):
+    """Logging filter that redacts bot tokens from log messages and exception text."""
+
+    def __init__(self, secrets: Iterable[str] = ()) -> None:
+        super().__init__()
+        self.secrets = tuple(s for s in secrets if s)
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            msg = record.getMessage()
+            record.msg = redact_secrets(msg, self.secrets)
+            record.args = ()
+            if record.exc_text:
+                record.exc_text = redact_secrets(record.exc_text, self.secrets)
+            elif record.exc_info:
+                import traceback
+                formatted = "".join(traceback.format_exception(*record.exc_info))
+                record.exc_text = redact_secrets(formatted, self.secrets)
+                record.exc_info = None
+        except Exception:
+            record.msg = "<redacted log message>"
+            record.args = ()
+            record.exc_info = None
+            record.exc_text = None
+        return True
+
+
+def _validate_account_name(raw: Any, field_name: str = "account.name") -> str:
+    if not isinstance(raw, str):
+        raise ValueError(f"{field_name} must be a non-empty string")
+    value = raw.strip()
+    if not value or value != raw:
+        raise ValueError(f"{field_name} must be non-empty without leading or trailing whitespace")
+    if (
+        len(value) > 128
+        or value.startswith(".")
+        or ".." in value
+        or any(ch in value for ch in ("/", "\\", "\x00", ":"))
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+    ):
+        raise ValueError(f"{field_name} is not path-safe: {value!r}")
+    return value
+
+
+def validate_telegram_api_base(
+    raw: str,
+    *,
+    allowed_hosts: Iterable[str] | None = None,
+    allow_insecure_localhost: bool = False,
+) -> str:
+    """Validate Telegram API base URL (HTTPS + host allowlist; fail-closed)."""
+    if not isinstance(raw, str):
+        raise ValueError("telegram_api_base must be a string")
+    value = raw.strip().rstrip("/")
+    if not value or len(value) > 2048 or any(ord(ch) < 32 for ch in value):
+        raise ValueError("telegram_api_base is invalid")
+    parsed = urllib.parse.urlsplit(value)
+    if (
+        parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError("telegram_api_base must not contain credentials, query, or fragment")
+    host = (parsed.hostname or "").lower()
+    if not host or host.endswith("."):
+        raise ValueError("telegram_api_base must specify a valid host")
+    scheme = parsed.scheme.lower()
+    if scheme == "http":
+        if allow_insecure_localhost and host in ("127.0.0.1", "localhost", "::1"):
+            return value
+        raise ValueError("telegram_api_base must use https://")
+    if scheme != "https":
+        raise ValueError("telegram_api_base must use https://")
+    if parsed.port not in (None, 443):
+        raise ValueError("telegram_api_base must use standard HTTPS port 443")
+    if len(host) > 253 or not all(_HOST_LABEL_RE.fullmatch(label) for label in host.split(".")):
+        raise ValueError("telegram_api_base has an invalid hostname")
+    allowed = {
+        str(item).strip().rstrip(".").lower()
+        for item in (allowed_hosts if allowed_hosts is not None else DEFAULT_TELEGRAM_API_HOSTS)
+        if str(item).strip()
+    }
+    if host not in allowed:
+        raise ValueError(f"telegram_api_base host {host!r} is not in the trusted allowlist")
+    return value
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject all HTTP 3xx redirects so bot tokens in URLs can never leak."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"HTTP redirects are disabled for Telegram API ({code})",
+            headers,
+            fp,
+        )
+
+
+def _directory_regular_bytes(root: Path, *, recursive: bool = False) -> int:
+    """Sum regular-file sizes under ``root`` without following symlinks."""
+    if not root.exists() or root.is_symlink():
+        return 0
+    total = 0
+    stack = [root]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        st = entry.stat(follow_symlinks=False)
+                        if stat.S_ISREG(st.st_mode):
+                            total += st.st_size
+                        elif recursive and stat.S_ISDIR(st.st_mode):
+                            stack.append(Path(entry.path))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return total
 INBOX_SAFE_NAME_RE = re.compile(r"[^\w.\- ()\[\]（）]+")
 MAX_SOCKET_LINE = 4 * 1024 * 1024  # Matches musegadget service.py MAX_LOCAL_REQUEST
 TG_MAX_CHARS = 3900
@@ -128,7 +275,7 @@ _MD_TO_HTML, _FENCE_SPLIT_TEXT, _IS_PARSE_ERROR = _load_telegram_bot_helpers()
 @dataclass
 class AccountConfig:
     name: str
-    bot_token: str
+    bot_token: str = field(repr=False)
     socket_path: str
     systemd_unit: str
     idle_timeout_sec: int = 600
@@ -170,9 +317,13 @@ class GatewayConfig:
     no_event_stale_sec: int = DEFAULT_NO_EVENT_STALE_SEC
     turn_max_sec: int = DEFAULT_TURN_MAX_SEC
     telegram_api_base: str = "https://api.telegram.org"
+    telegram_api_allowed_hosts: frozenset[str] = DEFAULT_TELEGRAM_API_HOSTS
+    allow_insecure_localhost: bool = False
     on_record_script: str | None = None
     inbox_dir: str = DEFAULT_INBOX_DIR
     inbox_max_bytes: int = MAX_INBOX_BYTES
+    inbox_account_quota_bytes: int = DEFAULT_INBOX_ACCOUNT_QUOTA_BYTES
+    inbox_global_quota_bytes: int = DEFAULT_INBOX_GLOBAL_QUOTA_BYTES
     inbox_retention_sec: int = DEFAULT_INBOX_RETENTION_SEC
 
 
@@ -238,8 +389,16 @@ def resolve_socket_path(raw_path: str) -> str:
     return raw_path
 
 
-def load_config(path: str | Path) -> GatewayConfig:
-    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+def load_config(path: str | Path, *, check_permissions: bool = True) -> GatewayConfig:
+    cfg_path = Path(path)
+    if check_permissions and os.name == "posix":
+        mode = stat.S_IMODE(cfg_path.stat().st_mode)
+        if mode & 0o077:
+            raise ValueError(
+                f"Insecure config file permissions ({oct(mode)}): "
+                "token config must not be group- or world-accessible (expected 0600)."
+            )
+    raw = json.loads(cfg_path.read_text(encoding="utf-8"))
     defaults = raw.get("defaults", {})
     hooks = raw.get("hooks", {})
     allowed_users = {int(x) for x in raw.get("allowed_user_ids", [])}
@@ -250,25 +409,67 @@ def load_config(path: str | Path) -> GatewayConfig:
             "configure at least one authorized Telegram user ID."
         )
     accounts: list[AccountConfig] = []
-    profiles = set()
-    for item in raw.get("accounts", []):
+    names: set[str] = set()
+    tokens: set[str] = set()
+    socket_paths: dict[str, bool] = {}
+    systemd_units: dict[str, bool] = {}
+    profiles: set[str] = set()
+    cookie_files: set[str] = set()
+    for index, item in enumerate(raw.get("accounts", [])):
+        if not isinstance(item, dict):
+            raise ValueError(f"accounts[{index}] must be an object")
+        name = _validate_account_name(item.get("name"), f"accounts[{index}].name")
+        if name in names:
+            raise ValueError(f"Duplicate account name: {name!r}")
+        names.add(name)
+
+        bot_token = str(item.get("bot_token") or "").strip()
+        if not bot_token:
+            raise ValueError(f"accounts[{index}].bot_token is required")
+        if bot_token in tokens:
+            raise ValueError(f"Duplicate bot_token across accounts (accounts[{index}])")
+        tokens.add(bot_token)
+
+        raw_socket = str(item.get("socket_path") or "").strip()
+        if not raw_socket:
+            raise ValueError(f"accounts[{index}].socket_path is required")
+        norm_socket = os.path.normpath(os.path.expanduser(raw_socket))
+        allow_shared_socket = bool(item.get("allow_shared_socket", False))
+        if norm_socket in socket_paths and not (allow_shared_socket and socket_paths[norm_socket]):
+            raise ValueError(f"Conflicting socket_path across accounts: {raw_socket!r}")
+        socket_paths[norm_socket] = allow_shared_socket
+
+        systemd_unit = str(item.get("systemd_unit") or "").strip()
+        if not systemd_unit:
+            raise ValueError(f"accounts[{index}].systemd_unit is required")
+        allow_shared_unit = bool(item.get("allow_shared_unit", False))
+        if systemd_unit in systemd_units and not (allow_shared_unit and systemd_units[systemd_unit]):
+            raise ValueError(f"Conflicting systemd_unit across accounts: {systemd_unit!r}")
+        systemd_units[systemd_unit] = allow_shared_unit
+
         profile = item.get("web_wake_profile")
         binding = item.get("web_wake_vm_sha256", "")
         admin = item.get("web_wake_admin_id")
+        cookie = item.get("web_wake_cookie_file") or None
         if profile:
             if (not re.fullmatch(r"muse-wake-[a-z0-9-]+", profile)
                     or not re.fullmatch("[0-9a-f]{64}", binding)
-                    or profile in profiles or item.get("web_wake_cookie_file")):
+                    or profile in profiles or cookie):
                 raise ValueError("Invalid or duplicate Web Wake profile binding")
             if admin is not None and (admin not in allowed_users or admin <= 0):
                 raise ValueError("Web Wake administrator must be an allowed private user")
             profiles.add(profile)
+        if cookie:
+            norm_cookie = os.path.normpath(os.path.expanduser(str(cookie)))
+            if norm_cookie in cookie_files:
+                raise ValueError("Duplicate web_wake_cookie_file across accounts")
+            cookie_files.add(norm_cookie)
         accounts.append(
             AccountConfig(
-                name=str(item["name"]),
-                bot_token=str(item["bot_token"]),
-                socket_path=str(item["socket_path"]),
-                systemd_unit=str(item["systemd_unit"]),
+                name=name,
+                bot_token=bot_token,
+                socket_path=raw_socket,
+                systemd_unit=systemd_unit,
                 idle_timeout_sec=int(
                     item.get("idle_timeout_sec", defaults.get("idle_timeout_sec", 600))
                 ),
@@ -328,11 +529,31 @@ def load_config(path: str | Path) -> GatewayConfig:
             60, int(raw.get("no_event_stale_sec") or DEFAULT_NO_EVENT_STALE_SEC)
         ),
         turn_max_sec=max(300, int(raw.get("turn_max_sec") or DEFAULT_TURN_MAX_SEC)),
-        telegram_api_base=str(raw.get("telegram_api_base", "https://api.telegram.org")).rstrip("/"),
+        telegram_api_base=validate_telegram_api_base(
+            str(raw.get("telegram_api_base", "https://api.telegram.org")),
+            allowed_hosts=(
+                frozenset(str(h).strip().rstrip(".").lower() for h in raw["telegram_api_allowed_hosts"] if str(h).strip())
+                if isinstance(raw.get("telegram_api_allowed_hosts"), list)
+                else DEFAULT_TELEGRAM_API_HOSTS
+            ),
+            allow_insecure_localhost=bool(raw.get("allow_insecure_localhost", False)),
+        ),
+        telegram_api_allowed_hosts=(
+            frozenset(str(h).strip().rstrip(".").lower() for h in raw["telegram_api_allowed_hosts"] if str(h).strip())
+            if isinstance(raw.get("telegram_api_allowed_hosts"), list)
+            else DEFAULT_TELEGRAM_API_HOSTS
+        ),
+        allow_insecure_localhost=bool(raw.get("allow_insecure_localhost", False)),
         on_record_script=on_record,
         inbox_dir=os.path.expanduser(str(raw.get("inbox_dir") or DEFAULT_INBOX_DIR)),
         inbox_max_bytes=max(
             MAX_IMAGE_BYTES, int(raw.get("inbox_max_bytes") or MAX_INBOX_BYTES)
+        ),
+        inbox_account_quota_bytes=max(
+            1, int(raw.get("inbox_account_quota_bytes") or DEFAULT_INBOX_ACCOUNT_QUOTA_BYTES)
+        ),
+        inbox_global_quota_bytes=max(
+            1, int(raw.get("inbox_global_quota_bytes") or DEFAULT_INBOX_GLOBAL_QUOTA_BYTES)
         ),
         inbox_retention_sec=max(60, int(raw.get("inbox_retention_sec") or DEFAULT_INBOX_RETENTION_SEC)),
     )
@@ -393,11 +614,32 @@ def render_telegram_chunk(chunk: str, parse_mode: str) -> tuple[str, str | None]
 class TelegramClient:
     """Minimal async wrapper around Telegram Bot HTTP API with 429 backoff & HTML fallback."""
 
-    def __init__(self, token: str, api_base: str = "https://api.telegram.org") -> None:
+    def __init__(
+        self,
+        token: str,
+        api_base: str = "https://api.telegram.org",
+        *,
+        allowed_hosts: Iterable[str] | None = None,
+        allow_insecure_localhost: bool = False,
+    ) -> None:
         self.token = token
-        self.api_base = api_base
-        self.base_url = f"{api_base}/bot{token}"
-        self.file_base_url = f"{api_base}/file/bot{token}"
+        self.api_base = validate_telegram_api_base(
+            api_base,
+            allowed_hosts=allowed_hosts,
+            allow_insecure_localhost=allow_insecure_localhost,
+        )
+        self.base_url = f"{self.api_base}/bot{token}"
+        self.file_base_url = f"{self.api_base}/file/bot{token}"
+        self._opener = urllib.request.build_opener(
+            urllib.request.HTTPSHandler(context=ssl.create_default_context()),
+            _NoRedirectHandler(),
+        )
+
+    def __repr__(self) -> str:
+        return f"TelegramClient(api_base={self.api_base!r})"
+
+    def _redact(self, text: str) -> str:
+        return redact_secrets(text, (self.token,))
 
     def _post_sync(self, method: str, payload: dict[str, Any], timeout: float) -> Any:
         url = f"{self.base_url}/{method}"
@@ -410,13 +652,21 @@ class TelegramClient:
                 method="POST",
             )
             try:
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                with self._opener.open(req, timeout=timeout) as resp:
+                    if 300 <= getattr(resp, "status", 200) < 400:
+                        raise RuntimeError(
+                            f"Telegram HTTP {resp.status} redirect rejected on {method}"
+                        )
                     data = json.loads(resp.read().decode("utf-8"))
                 if not data.get("ok"):
-                    raise RuntimeError(f"Telegram API {method} failed: {data}")
+                    raise RuntimeError(self._redact(f"Telegram API {method} failed: {data}"))
                 return data["result"]
             except urllib.error.HTTPError as exc:
-                err_body = exc.read().decode("utf-8", "replace")
+                err_body = ""
+                try:
+                    err_body = exc.read().decode("utf-8", "replace")
+                except Exception:
+                    err_body = str(exc.reason or "")
                 if exc.code == 429 and attempt < 2:
                     retry_after = 3
                     try:
@@ -425,7 +675,19 @@ class TelegramClient:
                         pass
                     time.sleep(min(retry_after, 15))
                     continue
-                raise RuntimeError(f"Telegram HTTP {exc.code} on {method}: {err_body}") from exc
+                raise RuntimeError(
+                    self._redact(f"Telegram HTTP {exc.code} on {method}: {err_body}")
+                ) from None
+            except urllib.error.URLError as exc:
+                raise RuntimeError(
+                    self._redact(f"Telegram network error on {method}: {exc.reason}")
+                ) from None
+            except RuntimeError:
+                raise
+            except Exception as exc:
+                raise RuntimeError(
+                    self._redact(f"Telegram API {method} error: {exc}")
+                ) from None
         raise RuntimeError(f"Telegram API {method} exhausted retries")
 
     async def call(self, method: str, payload: dict[str, Any] | None = None, timeout: float = 20.0) -> Any:
@@ -537,8 +799,26 @@ class TelegramClient:
 
     def _download_sync(self, file_path: str, timeout: float, limit: int = MAX_IMAGE_BYTES) -> bytes:
         url = f"{self.file_base_url}/{urllib.parse.quote(file_path)}"
-        with urllib.request.urlopen(url, timeout=timeout) as resp:
-            return resp.read(limit + 1)
+        req = urllib.request.Request(url, method="GET")
+        try:
+            with self._opener.open(req, timeout=timeout) as resp:
+                if 300 <= getattr(resp, "status", 200) < 400:
+                    raise RuntimeError(f"Telegram HTTP {resp.status} redirect rejected on file download")
+                return resp.read(limit + 1)
+        except urllib.error.HTTPError as exc:
+            raise RuntimeError(
+                self._redact(f"Telegram HTTP {exc.code} on file download")
+            ) from None
+        except urllib.error.URLError as exc:
+            raise RuntimeError(
+                self._redact(f"Telegram network error on file download: {exc.reason}")
+            ) from None
+        except RuntimeError:
+            raise
+        except Exception as exc:
+            raise RuntimeError(
+                self._redact(f"Telegram file download error: {exc}")
+            ) from None
 
     async def download_file_by_id(
         self, file_id: str, max_bytes: int = MAX_IMAGE_BYTES
@@ -1195,28 +1475,44 @@ class Gateway:
             log.warning("[%s] on_record_script failed: %s", rt.cfg.name, exc)
 
     def _inbox_dir_for(self, rt: AccountRuntime) -> Path:
-        folder = Path(self.cfg.inbox_dir) / rt.cfg.name
-        folder.mkdir(parents=True, exist_ok=True)
-        # `muse` (MUSEGADGET_RUN_AS) runs device commands as an unprivileged account;
-        # it needs traverse+read on the inbox but must not be able to write it.
+        root = Path(self.cfg.inbox_dir)
+        if root.is_symlink():
+            raise OSError("Refusing to use symlinked inbox root directory")
+        root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        folder = root / _validate_account_name(rt.cfg.name, "account.name")
+        if folder.is_symlink():
+            raise OSError("Refusing to use symlinked account inbox directory")
+        folder.mkdir(parents=True, exist_ok=True, mode=0o700)
         try:
-            os.chmod(Path(self.cfg.inbox_dir), 0o755)
-            os.chmod(folder, 0o755)
+            os.chmod(root, 0o700)
+            os.chmod(folder, 0o700)
         except OSError as exc:
-            log.warning("[%s] could not relax inbox permissions: %s", rt.cfg.name, exc)
+            log.warning("[%s] could not tighten inbox permissions: %s", rt.cfg.name, exc)
         return folder
 
     def _prune_inbox(self) -> None:
         root = Path(self.cfg.inbox_dir)
-        if not root.is_dir():
+        if not root.exists() or root.is_symlink() or not root.is_dir():
             return
         cutoff = time.time() - self.cfg.inbox_retention_sec
         removed = 0
-        for entry in root.rglob("*"):
+        stack = [root]
+        while stack:
+            current = stack.pop()
             try:
-                if entry.is_file() and entry.stat().st_mtime < cutoff:
-                    entry.unlink()
-                    removed += 1
+                with os.scandir(current) as entries:
+                    for entry in entries:
+                        try:
+                            if entry.is_symlink():
+                                continue
+                            st = entry.stat(follow_symlinks=False)
+                            if stat.S_ISDIR(st.st_mode):
+                                stack.append(Path(entry.path))
+                            elif stat.S_ISREG(st.st_mode) and st.st_mtime < cutoff:
+                                os.unlink(entry.path)
+                                removed += 1
+                        except OSError:
+                            pass
             except OSError:
                 pass
         if removed:
@@ -1280,7 +1576,8 @@ class Gateway:
                 attachment["file_id"], self.cfg.inbox_max_bytes
             )
         except Exception as exc:
-            return None, f"下载文件失败：{exc}", None
+            secret = getattr(rt.cfg, "bot_token", "") or ""
+            return None, f"下载文件失败：{redact_secrets(str(exc), (secret,))}", None
         if len(data) > self.cfg.inbox_max_bytes:
             return (
                 None,
@@ -1308,15 +1605,57 @@ class Gateway:
                 },
             )
 
-        folder = self._inbox_dir_for(rt)
+        self._prune_inbox()
+        try:
+            folder = self._inbox_dir_for(rt)
+        except (OSError, ValueError) as exc:
+            return None, f"写入本机失败：{exc}", None
+
+        account_used = _directory_regular_bytes(folder, recursive=False)
+        if account_used + len(data) > self.cfg.inbox_account_quota_bytes:
+            return (
+                None,
+                f"账号附件磁盘配额已满（上限 {human_size(self.cfg.inbox_account_quota_bytes)}）。",
+                None,
+            )
+        global_used = _directory_regular_bytes(Path(self.cfg.inbox_dir), recursive=True)
+        if global_used + len(data) > self.cfg.inbox_global_quota_bytes:
+            return (
+                None,
+                f"全局附件磁盘配额已满（上限 {human_size(self.cfg.inbox_global_quota_bytes)}）。",
+                None,
+            )
+
         stamp = time.strftime("%Y%m%d-%H%M%S")
         path = folder / f"{stamp}-{sanitize_inbox_filename(name)}"
+        if path.is_symlink():
+            return None, "写入本机失败：目标路径为符号链接。", None
+        fd = -1
+        tmp_name = ""
         try:
-            path.write_bytes(data)
-            os.chmod(path, 0o644)
+            fd, tmp_name = tempfile.mkstemp(prefix=".tg-inbox-", dir=str(folder))
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "wb") as handle:
+                fd = -1
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            if path.is_symlink():
+                raise OSError("Refusing to overwrite symlinked attachment target")
+            os.replace(tmp_name, path)
+            os.chmod(path, 0o600)
         except OSError as exc:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if tmp_name:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
             return None, f"写入本机失败：{exc}", None
-        self._prune_inbox()
         log.info("[%s] saved attachment to %s (%s)", rt.cfg.name, path, human_size(len(data)))
         return path, "", None
 
@@ -2392,7 +2731,12 @@ class Gateway:
         for acc in self.cfg.accounts:
             rt = AccountRuntime(
                 cfg=acc,
-                tg=TelegramClient(acc.bot_token, self.cfg.telegram_api_base),
+                tg=TelegramClient(
+                    acc.bot_token,
+                    self.cfg.telegram_api_base,
+                    allowed_hosts=self.cfg.telegram_api_allowed_hosts,
+                    allow_insecure_localhost=self.cfg.allow_insecure_localhost,
+                ),
                 sock=MuseSocketClient(acc.socket_path),
             )
             saved_sessions = self.sessions_state.get(acc.name)
@@ -2464,6 +2808,9 @@ def main() -> int:
     )
 
     cfg = load_config(args.config)
+    redactor = TokenRedactingFilter(acc.bot_token for acc in cfg.accounts)
+    logging.getLogger().addFilter(redactor)
+    log.addFilter(redactor)
     gw = Gateway(cfg)
 
     loop = asyncio.new_event_loop()

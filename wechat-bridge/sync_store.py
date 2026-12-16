@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from .security import atomic_write_json, ensure_private_directory, read_private_json
+from .security import _fsync_directory, atomic_write_json, ensure_private_directory, read_private_json
 
 
 class SyncStore:
@@ -38,5 +38,6 @@ class SyncStore:
     def clear(self) -> None:
         try:
             self.path.unlink()
+            _fsync_directory(self.state_dir)
         except FileNotFoundError:
             pass

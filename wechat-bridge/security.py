@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import socket
+import stat
 import tempfile
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
@@ -219,6 +220,8 @@ def atomic_write_json(
     """Write JSON via same-directory temp file, fsync, and atomic replace."""
 
     destination = Path(path)
+    if destination.is_symlink() or destination.parent.is_symlink():
+        raise SecurityError("refusing to write private JSON through a symlink")
     ensure_private_directory(destination.parent)
     payload = json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
     fd, temporary = tempfile.mkstemp(prefix=f".{destination.name}.", dir=destination.parent)
@@ -260,11 +263,25 @@ def _fsync_directory(path: Path) -> None:
 
 
 def read_private_json(path: str | os.PathLike[str]) -> Any | None:
+    target = Path(path)
+    if target.is_symlink():
+        raise SecurityError("refusing to read private JSON through a symlink")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        with Path(path).open("r", encoding="utf-8") as handle:
-            return json.load(handle)
+        fd = os.open(target, flags)
     except FileNotFoundError:
         return None
+    except OSError as exc:
+        if target.is_symlink():
+            raise SecurityError("refusing to read private JSON through a symlink") from exc
+        raise
+    with os.fdopen(fd, "r", encoding="utf-8") as handle:
+        st = os.fstat(handle.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise SecurityError("private JSON path must be a regular file")
+        if os.name == "posix" and (stat.S_IMODE(st.st_mode) & 0o077):
+            raise SecurityError("private JSON file permissions are too broad")
+        return json.load(handle)
 
 
 class CredentialStore:
@@ -288,5 +305,6 @@ class CredentialStore:
     def clear(self) -> None:
         try:
             self.path.unlink()
+            _fsync_directory(self.state_dir)
         except FileNotFoundError:
             pass
