@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 from .models import Credentials
 
 DEFAULT_ALLOWED_HOSTS = frozenset({"ilinkai.weixin.qq.com"})
+_FAKE_IP_NETWORK = ipaddress.ip_network("198.18.0.0/15")
 _HOST_LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 Resolver = Callable[[str, int], Iterable[tuple[Any, ...]]]
 
@@ -35,6 +36,7 @@ def resolve_public_addresses(
     port: int = 443,
     *,
     resolver: Resolver | None = None,
+    allow_fake_ip_dns: bool = False,
 ) -> list[str]:
     resolve = resolver or _default_resolver
     try:
@@ -50,7 +52,12 @@ def resolve_public_addresses(
         except (IndexError, TypeError, ValueError) as exc:
             raise SecurityError("invalid DNS answer") from exc
         if not address.is_global:
-            raise SecurityError("service host resolves to a non-public IP")
+            if not (
+                allow_fake_ip_dns
+                and isinstance(address, ipaddress.IPv4Address)
+                and address in _FAKE_IP_NETWORK
+            ):
+                raise SecurityError("service host resolves to a non-public IP")
         text = str(address)
         if text not in addresses:
             addresses.append(text)
@@ -64,6 +71,7 @@ def validate_service_url(
     resolver: Resolver | None = None,
     require_path_root: bool = False,
     allow_query: bool = False,
+    allow_fake_ip_dns: bool = False,
 ) -> str:
     """Validate a service URL before every request.
 
@@ -114,7 +122,9 @@ def validate_service_url(
     # injected test allowlist (127.1, 2130706433, 0x7f000001, ...).
     if literal is None and not any(c.isalpha() for c in host):
         raise SecurityError("numeric service hosts are not allowed")
-    resolve_public_addresses(host, 443, resolver=resolver)
+    resolve_public_addresses(
+        host, 443, resolver=resolver, allow_fake_ip_dns=allow_fake_ip_dns
+    )
     return url
 
 
@@ -123,6 +133,7 @@ def validate_redirect_host(
     *,
     allowed_hosts: Iterable[str] = DEFAULT_ALLOWED_HOSTS,
     resolver: Resolver | None = None,
+    allow_fake_ip_dns: bool = False,
 ) -> str:
     """Accept only a bare HTTPS redirect hostname from the exact allowlist."""
 
@@ -139,6 +150,7 @@ def validate_redirect_host(
         allowed_hosts=allowed_hosts,
         resolver=resolver,
         require_path_root=True,
+        allow_fake_ip_dns=allow_fake_ip_dns,
     )
 
 

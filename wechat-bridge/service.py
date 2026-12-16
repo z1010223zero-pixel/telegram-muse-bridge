@@ -132,6 +132,7 @@ class WeChatService:
             client = ILinkClient(
                 ILinkClientConfig(
                     base_url=self.cfg.ilink_api_base,
+                    allow_fake_ip_dns=self.cfg.allow_fake_ip_dns,
                     long_poll_timeout_ms=min(
                         DEFAULT_LONG_POLL_TIMEOUT_MS, self.cfg.long_poll_timeout_sec * 1000
                     ),

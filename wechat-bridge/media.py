@@ -342,6 +342,7 @@ class WeChatMediaManager:
                 allowed_hosts=self.allowed_hosts,
                 resolver=capturing_resolver,
                 allow_query=True,
+                allow_fake_ip_dns=self.client.config.allow_fake_ip_dns,
             )
             parsed = urlsplit(url)
             host = parsed.hostname

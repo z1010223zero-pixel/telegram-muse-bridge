@@ -161,3 +161,24 @@ class SecurityTests(unittest.TestCase):
     def test_credential_repr_hides_token(self):
         credentials = Credentials("very-secret", "bot", "user", "https://ilinkai.weixin.qq.com")
         self.assertNotIn("very-secret", repr(credentials))
+
+    def test_fake_ip_dns_rejected_by_default_and_scoped_when_enabled(self) -> None:
+        fake_ip_resolver = lambda host, port: [(2, 1, 6, "", ("198.18.0.9", port))]
+        with self.assertRaises(SecurityError):
+            validate_service_url("https://ilinkai.weixin.qq.com", resolver=fake_ip_resolver)
+        self.assertEqual(
+            validate_service_url(
+                "https://ilinkai.weixin.qq.com",
+                resolver=fake_ip_resolver,
+                allow_fake_ip_dns=True,
+            ),
+            "https://ilinkai.weixin.qq.com",
+        )
+        for blocked_ip in ("127.0.0.1", "10.0.0.1", "192.168.1.1", "169.254.169.254", "::1"):
+            blocked_resolver = lambda host, port, ip=blocked_ip: [(2, 1, 6, "", (ip, port))]
+            with self.assertRaises(SecurityError):
+                validate_service_url(
+                    "https://ilinkai.weixin.qq.com",
+                    resolver=blocked_resolver,
+                    allow_fake_ip_dns=True,
+                )

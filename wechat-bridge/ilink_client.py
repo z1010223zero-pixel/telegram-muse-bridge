@@ -72,6 +72,7 @@ class ILinkClientConfig:
     max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES
     allowed_hosts: frozenset[str] = DEFAULT_ALLOWED_HOSTS
     resolver: Resolver | None = field(default=None, repr=False)
+    allow_fake_ip_dns: bool = False
 
     def __post_init__(self) -> None:
         if self.request_timeout_seconds <= 0:
@@ -144,6 +145,7 @@ class ILinkClient:
                 allowed_hosts=self.config.allowed_hosts,
                 resolver=self.config.resolver,
                 allow_query=allow_query,
+                allow_fake_ip_dns=self.config.allow_fake_ip_dns,
             )
         except SecurityError:
             raise ILinkError("security", "unsafe iLink service URL") from None
@@ -159,7 +161,10 @@ class ILinkClient:
             raise ILinkError("security", "unsafe iLink service URL")
         try:
             address = resolve_public_addresses(
-                host, parsed.port or 443, resolver=self.config.resolver
+                host,
+                parsed.port or 443,
+                resolver=self.config.resolver,
+                allow_fake_ip_dns=self.config.allow_fake_ip_dns,
             )[0]
         except SecurityError:
             raise ILinkError("security", "unsafe iLink DNS answer") from None
@@ -193,6 +198,7 @@ class ILinkClient:
                 allowed_hosts=self.config.allowed_hosts,
                 resolver=capturing_resolver,
                 allow_query=False,
+                allow_fake_ip_dns=self.config.allow_fake_ip_dns,
             )
         except SecurityError:
             raise ILinkError("security", "unsafe iLink service URL") from None
@@ -724,6 +730,7 @@ class QRLoginSession:
                     host,
                     allowed_hosts=self.client.config.allowed_hosts,
                     resolver=self.client.config.resolver,
+                    allow_fake_ip_dns=self.client.config.allow_fake_ip_dns,
                 )
             except (SecurityError, TypeError) as exc:
                 self._finished = True
