@@ -1334,21 +1334,34 @@ class TaskStore:
         *, chat_id: int | None = None, thread_id: int | None = None,
         msg_id: int | None = None, actor: str = "",
     ) -> bool:
-        """Record before side effects. Duplicate taps may inspect, not reset, the outbox."""
+        """Record one terminal verdict per approval before any side effect."""
         now = time.time()
         with self._lock, self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            row = self._db.execute(
+                "SELECT approval_id, verdict, submitted FROM callbacks"
+                " WHERE account=? AND callback_query_id=?", (account, callback_query_id),
+            ).fetchone()
+            if row is not None:
+                return (
+                    row["submitted"] == 0
+                    and row["approval_id"] == approval_id
+                    and row["verdict"] == verdict
+                )
+            duplicate = self._db.execute(
+                "SELECT 1 FROM callbacks WHERE account=? AND approval_id=? LIMIT 1",
+                (account, approval_id),
+            ).fetchone()
+            if duplicate is not None:
+                return False
             self._db.execute(
-                "INSERT OR IGNORE INTO callbacks (account, callback_query_id, approval_id,"
+                "INSERT INTO callbacks (account, callback_query_id, approval_id,"
                 " verdict, ts, chat_id, thread_id, msg_id, actor, next_check)"
                 " VALUES (?,?,?,?,?,?,?,?,?,?)",
                 (account, callback_query_id, approval_id, verdict, now,
                  chat_id, thread_id, msg_id, actor, now),
             )
-            row = self._db.execute(
-                "SELECT submitted FROM callbacks WHERE account=? AND callback_query_id=?",
-                (account, callback_query_id),
-            ).fetchone()
-            return row[0] == 0
+            return True
 
     def mark_callback_submitted(self, account: str, callback_query_id: str) -> None:
         with self._lock, self._db:

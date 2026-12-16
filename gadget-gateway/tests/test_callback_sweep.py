@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import sqlite3
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -82,7 +84,7 @@ class ApprovalSweepTest(unittest.IsolatedAsyncioTestCase):
             db.row_factory = sqlite3.Row
             row = db.execute("SELECT * FROM callbacks WHERE account='bot' AND callback_query_id=?",
                              (cq,)).fetchone()
-            return dict(row)
+            return dict(row) if row is not None else None
 
     def seed_turn(self, cq, state, status, *, legacy=False, card=44):
         self.seed(cq, card=card)
@@ -145,6 +147,45 @@ class ApprovalSweepTest(unittest.IsolatedAsyncioTestCase):
                          [gw.approval_dedup_id("tap", i) for i in range(ledger.CALLBACK_MAX_ATTEMPTS)])
         self.tg.send_message.assert_awaited_once()
         self.assertIn("已停止自动重试", self.tg.send_message.await_args.args[1])
+
+    async def test_distinct_callback_ids_for_same_approval_submit_once(self):
+        first = self.tap("click-1")
+        first["data"] = "approve:approval-shared"
+        second = self.tap("click-2")
+        second["data"] = "approve:approval-shared"
+        await self.g._process_callback(self.rt, first)
+        await self.g._process_callback(self.rt, second)
+        self.assertEqual(len(self.submits), 1)
+        self.assertEqual(len(self.g.store.pending_callbacks()), 0)
+        self.assertIsNone(self.row("click-2"))
+
+    async def test_conflicting_verdict_for_same_approval_is_ignored(self):
+        approve = self.tap("click-approve")
+        approve["data"] = "approve:approval-shared"
+        deny = self.tap("click-deny")
+        deny["data"] = "deny:approval-shared"
+        await self.g._process_callback(self.rt, approve)
+        await self.g._process_callback(self.rt, deny)
+        self.assertEqual(len(self.submits), 1)
+        self.assertIn("verdict: approve", self.submits[0][1])
+        self.assertIsNone(self.row("click-deny"))
+
+    def test_concurrent_callback_records_share_approval_idempotency(self):
+        other = ledger.TaskStore(self.cfg.turn_db)
+        self.addCleanup(other.close)
+        barrier = threading.Barrier(2)
+
+        def record(store, callback_id):
+            barrier.wait()
+            return store.note_callback("bot", callback_id, "approval-shared", "approve",
+                                       chat_id=7, thread_id=9, msg_id=44, actor="1")
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda item: record(*item), [
+                (self.g.store, "click-1"), (other, "click-2"),
+            ]))
+        self.assertEqual(sorted(results), [False, True])
+        self.assertEqual(len(self.g.store.pending_callbacks()), 1)
 
     async def test_wake_failure_before_turn_creation_consumes_budget(self):
         self.seed()
