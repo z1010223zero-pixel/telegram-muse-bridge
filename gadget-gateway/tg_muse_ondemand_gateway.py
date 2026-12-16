@@ -56,6 +56,7 @@ from muse_delivery import (
     TaskStore,
     TurnView,
 )
+from muse_native_approvals import format_approval_notice
 from muse_turn_driver import TurnDriver
 from muse_web_wake import wake_vm, wake_profile
 from runtime_lease import (
@@ -313,6 +314,7 @@ class AccountConfig:
     allowed_users: set[int] | None = None
     allowed_chats: set[int] | None = None
     allow_legacy_text_approvals: bool | None = None
+    notify_native_approvals: bool | None = None
 
     def get_start_cmd(self) -> list[str]:
         return self.start_cmd or ["systemctl", "start", self.systemd_unit]
@@ -346,6 +348,7 @@ class GatewayConfig:
     inbox_retention_sec: int = DEFAULT_INBOX_RETENTION_SEC
     inbox_group: str | None = None
     allow_legacy_text_approvals: bool = False
+    notify_native_approvals: bool = False
 
 
 def sanitize_inbox_filename(raw: str, fallback: str = "file.bin", max_len: int = 96) -> str:
@@ -451,6 +454,12 @@ def load_config(path: str | Path, *, check_permissions: bool = True) -> GatewayC
             defaults.get("allow_legacy_text_approvals", False),
         )
     )
+    global_notify_native_approvals = bool(
+        raw.get(
+            "notify_native_approvals",
+            defaults.get("notify_native_approvals", False),
+        )
+    )
     accounts: list[AccountConfig] = []
     names: set[str] = set()
     tokens: set[str] = set()
@@ -521,6 +530,7 @@ def load_config(path: str | Path, *, check_permissions: bool = True) -> GatewayC
                 raise ValueError("Duplicate web_wake_cookie_file across accounts")
             cookie_files.add(norm_cookie)
         item_legacy = item.get("allow_legacy_text_approvals")
+        item_notify_native = item.get("notify_native_approvals")
         accounts.append(
             AccountConfig(
                 name=name,
@@ -567,6 +577,9 @@ def load_config(path: str | Path, *, check_permissions: bool = True) -> GatewayC
                 allowed_users=acc_allowed_users,
                 allowed_chats=acc_allowed_chats,
                 allow_legacy_text_approvals=None if item_legacy is None else bool(item_legacy),
+                notify_native_approvals=(
+                    None if item_notify_native is None else bool(item_notify_native)
+                ),
                 start_cmd=item.get("start_cmd"),
                 stop_cmd=item.get("stop_cmd"),
                 is_active_cmd=item.get("is_active_cmd"),
@@ -618,6 +631,7 @@ def load_config(path: str | Path, *, check_permissions: bool = True) -> GatewayC
         inbox_retention_sec=max(60, int(raw.get("inbox_retention_sec") or DEFAULT_INBOX_RETENTION_SEC)),
         inbox_group=raw.get("inbox_group") or None,
         allow_legacy_text_approvals=global_legacy_approvals,
+        notify_native_approvals=global_notify_native_approvals,
     )
 
 
@@ -778,6 +792,107 @@ class TelegramClient:
         except Exception:
             pass
 
+    @staticmethod
+    def _encode_multipart(
+        fields: dict[str, Any],
+        files: dict[str, tuple[str, bytes, str]],
+    ) -> tuple[bytes, str]:
+        boundary = f"----TMBBoundary{uuid.uuid4().hex}"
+        chunks: list[bytes] = []
+        for name, value in fields.items():
+            if value is None:
+                continue
+            val_str = (
+                json.dumps(value, ensure_ascii=False)
+                if isinstance(value, (dict, list))
+                else ("true" if value is True else "false" if value is False else str(value))
+            )
+            chunks.append(
+                (
+                    f"--{boundary}\r\n"
+                    f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+                    f"{val_str}\r\n"
+                ).encode("utf-8")
+            )
+        for field_name, (filename, content, content_type) in files.items():
+            safe_name = sanitize_inbox_filename(filename, fallback="file.bin")
+            safe_ct = re.sub(r"[\r\n\"']+", "", str(content_type or "application/octet-stream"))
+            chunks.append(
+                (
+                    f"--{boundary}\r\n"
+                    f'Content-Disposition: form-data; name="{field_name}"; filename="{safe_name}"\r\n'
+                    f"Content-Type: {safe_ct}\r\n\r\n"
+                ).encode("utf-8")
+            )
+            chunks.append(bytes(content))
+            chunks.append(b"\r\n")
+        chunks.append(f"--{boundary}--\r\n".encode("utf-8"))
+        return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
+
+    def _post_multipart_sync(
+        self,
+        method: str,
+        fields: dict[str, Any],
+        files: dict[str, tuple[str, bytes, str]],
+        timeout: float,
+    ) -> Any:
+        url = f"{self.base_url}/{method}"
+        body, content_type = self._encode_multipart(fields, files)
+        for attempt in range(3):
+            req = urllib.request.Request(
+                url,
+                data=body,
+                headers={"Content-Type": content_type},
+                method="POST",
+            )
+            try:
+                with self._opener.open(req, timeout=timeout) as resp:
+                    if 300 <= getattr(resp, "status", 200) < 400:
+                        raise RuntimeError(
+                            f"Telegram HTTP {resp.status} redirect rejected on {method}"
+                        )
+                    data = json.loads(resp.read().decode("utf-8"))
+                if not data.get("ok"):
+                    raise RuntimeError(self._redact(f"Telegram API {method} failed: {data}"))
+                return data["result"]
+            except urllib.error.HTTPError as exc:
+                err_body = ""
+                try:
+                    err_body = exc.read().decode("utf-8", "replace")
+                except Exception:
+                    err_body = str(exc.reason or "")
+                if exc.code == 429 and attempt < 2:
+                    retry_after = 3
+                    try:
+                        retry_after = int(json.loads(err_body).get("parameters", {}).get("retry_after", 3))
+                    except Exception:
+                        pass
+                    time.sleep(min(retry_after, 15))
+                    continue
+                raise RuntimeError(
+                    self._redact(f"Telegram HTTP {exc.code} on {method}: {err_body}")
+                ) from None
+            except urllib.error.URLError as exc:
+                raise RuntimeError(
+                    self._redact(f"Telegram network error on {method}: {exc.reason}")
+                ) from None
+            except RuntimeError:
+                raise
+            except Exception as exc:
+                raise RuntimeError(
+                    self._redact(f"Telegram API {method} error: {exc}")
+                ) from None
+        raise RuntimeError(f"Telegram API {method} exhausted retries")
+
+    async def call_multipart(
+        self,
+        method: str,
+        fields: dict[str, Any],
+        files: dict[str, tuple[str, bytes, str]],
+        timeout: float = 45.0,
+    ) -> Any:
+        return await asyncio.to_thread(self._post_multipart_sync, method, fields, files, timeout)
+
     async def send_message(
         self,
         chat_id: int,
@@ -785,6 +900,7 @@ class TelegramClient:
         reply_to_message_id: int | None = None,
         thread_id: int | None = None,
         parse_mode: str | None = None,
+        reply_markup: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "chat_id": chat_id,
@@ -797,6 +913,8 @@ class TelegramClient:
             payload["reply_to_message_id"] = reply_to_message_id
         if thread_id is not None:
             payload["message_thread_id"] = thread_id
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
         try:
             return await self.call("sendMessage", payload, timeout=20.0)
         except Exception as exc:
@@ -810,6 +928,88 @@ class TelegramClient:
                 log.warning("Telegram HTML parse error; retrying as plain text: %s", err_s[:200])
                 payload.pop("parse_mode", None)
                 return await self.call("sendMessage", payload, timeout=20.0)
+            raise
+
+    async def send_photo(
+        self,
+        chat_id: int,
+        photo_bytes: bytes,
+        *,
+        filename: str = "image.png",
+        content_type: str = "image/png",
+        caption: str | None = None,
+        reply_to_message_id: int | None = None,
+        thread_id: int | None = None,
+        parse_mode: str | None = None,
+        reply_markup: dict[str, Any] | None = None,
+        timeout: float = 45.0,
+    ) -> dict[str, Any]:
+        fields: dict[str, Any] = {"chat_id": chat_id}
+        if caption:
+            fields["caption"] = caption[:1024]
+        if parse_mode:
+            fields["parse_mode"] = parse_mode
+        if reply_to_message_id is not None:
+            fields["reply_to_message_id"] = reply_to_message_id
+        if thread_id is not None:
+            fields["message_thread_id"] = thread_id
+        if reply_markup is not None:
+            fields["reply_markup"] = reply_markup
+        files = {"photo": (filename, photo_bytes, content_type)}
+        try:
+            return await self.call_multipart("sendPhoto", fields, files, timeout=timeout)
+        except Exception as exc:
+            err_s = str(exc)
+            is_parse = (
+                _IS_PARSE_ERROR(err_s)
+                if _IS_PARSE_ERROR is not None
+                else ("can't parse entities" in err_s.lower() or "parse" in err_s.lower())
+            )
+            if parse_mode and is_parse:
+                log.warning("Telegram sendPhoto parse error; retrying as plain text: %s", err_s[:200])
+                fields.pop("parse_mode", None)
+                return await self.call_multipart("sendPhoto", fields, files, timeout=timeout)
+            raise
+
+    async def send_document(
+        self,
+        chat_id: int,
+        doc_bytes: bytes,
+        *,
+        filename: str = "file.bin",
+        content_type: str = "application/octet-stream",
+        caption: str | None = None,
+        reply_to_message_id: int | None = None,
+        thread_id: int | None = None,
+        parse_mode: str | None = None,
+        reply_markup: dict[str, Any] | None = None,
+        timeout: float = 60.0,
+    ) -> dict[str, Any]:
+        fields: dict[str, Any] = {"chat_id": chat_id}
+        if caption:
+            fields["caption"] = caption[:1024]
+        if parse_mode:
+            fields["parse_mode"] = parse_mode
+        if reply_to_message_id is not None:
+            fields["reply_to_message_id"] = reply_to_message_id
+        if thread_id is not None:
+            fields["message_thread_id"] = thread_id
+        if reply_markup is not None:
+            fields["reply_markup"] = reply_markup
+        files = {"document": (filename, doc_bytes, content_type)}
+        try:
+            return await self.call_multipart("sendDocument", fields, files, timeout=timeout)
+        except Exception as exc:
+            err_s = str(exc)
+            is_parse = (
+                _IS_PARSE_ERROR(err_s)
+                if _IS_PARSE_ERROR is not None
+                else ("can't parse entities" in err_s.lower() or "parse" in err_s.lower())
+            )
+            if parse_mode and is_parse:
+                log.warning("Telegram sendDocument parse error; retrying as plain text: %s", err_s[:200])
+                fields.pop("parse_mode", None)
+                return await self.call_multipart("sendDocument", fields, files, timeout=timeout)
             raise
 
     async def delete_message(self, chat_id: int, message_id: int) -> None:
@@ -1586,6 +1786,32 @@ class Gateway:
             return bool(rt.cfg.allow_legacy_text_approvals)
         return bool(self.cfg.allow_legacy_text_approvals)
 
+    def _native_approval_notices_enabled(self, rt: AccountRuntime) -> bool:
+        if rt.cfg.notify_native_approvals is not None:
+            return bool(rt.cfg.notify_native_approvals)
+        return bool(self.cfg.notify_native_approvals)
+
+    def _make_approval_callback(
+        self,
+        rt: AccountRuntime,
+        chat_id: int,
+        thread_id: int | None,
+        reply_to: int | None,
+    ):
+        if not self._native_approval_notices_enabled(rt):
+            return None
+
+        async def _notify(rec: dict[str, Any]) -> None:
+            notice = format_approval_notice(rec, account=rt.cfg.name)
+            await rt.tg.send_message(
+                chat_id,
+                notice,
+                reply_to_message_id=reply_to,
+                thread_id=thread_id,
+            )
+
+        return _notify
+
     def _is_authorized(
         self, msg: dict[str, Any], rt: AccountRuntime | AccountConfig | None = None
     ) -> bool:
@@ -2352,6 +2578,10 @@ class Gateway:
                                 notifier=notifier,
                                 no_event_stale_sec=self.cfg.no_event_stale_sec,
                                 turn_max_sec=self.cfg.turn_max_sec,
+                                on_approval=self._make_approval_callback(
+                                    rt, chat_id, thread_id, reply_to
+                                ),
+                                lease_store=self.lease_store,
                             )
                             self.store.update(turn_id, status="submitting")
                             log.info("[%s] turn %s start chat=%s session=%s",
@@ -2756,6 +2986,10 @@ class Gateway:
                 channel="telegram",
                 no_event_stale_sec=self.cfg.no_event_stale_sec,
                 turn_max_sec=self.cfg.turn_max_sec,
+                on_approval=self._make_approval_callback(
+                    rt, chat_id, thread_id, None
+                ),
+                lease_store=self.lease_store,
             )
             log.info("[%s] resuming turn %s after restart", rt.cfg.name, turn_id[:8])
             task = asyncio.create_task(self._drive_resumed(driver, rt))

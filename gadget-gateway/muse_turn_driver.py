@@ -16,7 +16,7 @@ import asyncio
 import json
 import logging
 import time
-from typing import Protocol
+from typing import Any, Awaitable, Callable, Protocol
 
 from muse_delivery import (
     DEFAULT_NO_EVENT_STALE_SEC,
@@ -27,6 +27,7 @@ from muse_delivery import (
     ack_ids,
     send_without_wait,
 )
+from runtime_lease import LEASE_APPROVAL_PENDING
 
 log = logging.getLogger("tg_muse_gateway.driver")
 
@@ -79,6 +80,8 @@ class TurnDriver:
         post_terminal_quiet_sec: float = POST_TERMINAL_QUIET_S,
         tail_sec: float = POST_TURN_TAIL_S,
         resume_ready_max_sec: float = 600.0,
+        on_approval: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+        lease_store: Any = None,
     ) -> None:
         self.account = account
         self.turn_id = turn_id
@@ -96,6 +99,12 @@ class TurnDriver:
         self.post_terminal_quiet_sec = post_terminal_quiet_sec
         self.tail_sec = tail_sec
         self.resume_ready_max_sec = resume_ready_max_sec
+        self.on_approval = on_approval
+        self.lease_store = lease_store
+        self._approval_lease_held = False
+        self._approval_lease_heartbeat_at = 0.0
+        self._approval_lease_key = f"{account}:{turn_id}"
+        self._approval_lease_holder = f"turn:{turn_id}"
         self._tail_task: asyncio.Task | None = None
         self._sub = None
         self._resume_pending = False
@@ -511,6 +520,7 @@ class TurnDriver:
                     self.view.last_activity = now
                 self._prev_conn_ok = conn_ok
                 await self._deliver_ready()
+                await self._sync_approval_state(now)
 
                 if self.view.last_activity != last_activity:
                     last_activity = self.view.last_activity
@@ -536,6 +546,7 @@ class TurnDriver:
                     self._subscription_ok()
                     and self.view.task_finished
                     and not self.view.busy
+                    and not self.view.has_pending_approval
                     and not self.view.replies
                     and now - self.view.last_activity >= 30.0
                 ):
@@ -579,7 +590,74 @@ class TurnDriver:
             self.store.event(self.turn_id, "cancelled", {})
             raise
         finally:
+            self._release_approval_lease()
             await self.close_tracking()
+
+    def _release_approval_lease(self) -> None:
+        if not self._approval_lease_held or self.lease_store is None:
+            self._approval_lease_held = False
+            return
+        try:
+            self.lease_store.release(
+                self._approval_lease_key,
+                LEASE_APPROVAL_PENDING,
+                self._approval_lease_holder,
+            )
+        except Exception:
+            log.debug("[%s] approval lease release failed for %s",
+                      self.account, self.turn_id[:8], exc_info=True)
+        finally:
+            self._approval_lease_held = False
+
+    async def _sync_approval_state(self, now: float) -> None:
+        """Hold sleep-blocking lease and emit read-only notices while approvals pend."""
+        pending_map = self.view.approval_observer.active_pending
+        has_pending = self.view.has_pending_approval
+
+        if self.lease_store is not None:
+            if has_pending:
+                if not self._approval_lease_held:
+                    try:
+                        rec = self.lease_store.try_acquire(
+                            self._approval_lease_key,
+                            LEASE_APPROVAL_PENDING,
+                            account=self.account,
+                            holder_id=self._approval_lease_holder,
+                            ttl_sec=120.0,
+                            channel=self.channel,
+                            metadata={"turn_id": self.turn_id, "pending_count": len(pending_map)},
+                        )
+                        if rec is not None:
+                            self._approval_lease_held = True
+                            self._approval_lease_heartbeat_at = now
+                    except Exception:
+                        log.warning("[%s] could not acquire approval lease for %s",
+                                    self.account, self.turn_id[:8], exc_info=True)
+                elif now - self._approval_lease_heartbeat_at >= 45.0:
+                    try:
+                        self.lease_store.heartbeat(
+                            self._approval_lease_key,
+                            LEASE_APPROVAL_PENDING,
+                            self._approval_lease_holder,
+                            ttl_sec=120.0,
+                            metadata={"turn_id": self.turn_id, "pending_count": len(pending_map)},
+                        )
+                        self._approval_lease_heartbeat_at = now
+                    except Exception:
+                        log.debug("[%s] approval lease heartbeat failed for %s",
+                                  self.account, self.turn_id[:8], exc_info=True)
+            elif self._approval_lease_held:
+                self._release_approval_lease()
+
+        if self.on_approval is not None and pending_map:
+            for approval_id, record in list(pending_map.items()):
+                if not self.view.approval_observer.mark_notified(approval_id):
+                    continue
+                try:
+                    await self.on_approval(record.as_safe_dict())
+                except Exception:
+                    log.warning("[%s] approval notice callback failed for %s",
+                                self.account, self.turn_id[:8], exc_info=True)
 
     async def _tail(self) -> None:
         """Keep the view attached after closing, delivering anything late.
