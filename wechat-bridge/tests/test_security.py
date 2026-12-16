@@ -15,6 +15,7 @@ from wechat_bridge.models import Credentials, ILinkMessage
 from wechat_bridge.security import (
     CredentialStore,
     RedactingFilter,
+    SecurityError,
     atomic_write_json,
     redact_text,
     safe_url_for_log,
