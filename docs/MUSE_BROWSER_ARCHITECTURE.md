@@ -1,7 +1,7 @@
 # Muse 云端浏览器架构
 
 更新时间：2026-12-16
-状态：研究与协议门禁阶段；已确认 Muse 内部云端浏览器具备 `look` 和 broker capture 能力，但未验证 VPS 可用的截图传输，功能默认关闭。
+状态：研究与协议门禁阶段；真实实验确认 agent-facing `browser.browse` + `look` 可观察 Muse 云端页面，但未获得可回传 PNG，VPS-facing 截图传输仍阻塞，功能默认关闭。
 
 ## 1. 目标
 
@@ -25,6 +25,8 @@
 - SDK 存在 VM 文件上传 `/fs/upload` 和 Hatch 文件读取 `/fs/raw/<path>`。
 - Linux Gadget SDK 的 `file.read` 是 Muse 读取 VPS/gadget 文件，`file.write` 是 Muse 写入 VPS/gadget 文件；不存在按 VM 路径主动拉取文件的类型化 SDK API。
 - MuseAI-Skills 快照确认服务端浏览器任务模型、Browser V2 `look` 生成 VM PNG、`screenshot_paths` handoff，以及 broker capture 操作和 PNG/base64 响应字段。
+- 2026-12-16 真实 `browser.browse` + `look` 成功观察 `https://example.com/`（1920×959），但 agent 未获得 PNG 路径/字节，未调用 `file.write`，VPS 没有截图工件。
+- 真实 `delta.presentation` 仅包含 browser task 卡片元数据，不包含 PNG/base64 帧字段。
 - broker socket 通过 `SO_PEERCRED`、精确 cgroup 和 `--allowed-peer-uid` 隔离；空允许列表拒绝访问，runtime cell 没有 broker socket 路径。
 - 观看器静态证据支持 WebSocket/websockify，未找到 WebRTC 证据。
 - `protocols/MIRROR.md` 是 Gadget LVGL 屏幕镜像。
@@ -34,13 +36,14 @@
 
 未确认：
 
+- agent-facing `look` 返回的 PNG 路径/字节，以及 SDK-first `file.write` 回传链路。
 - VPS 可调用 Muse 云端浏览器 capture 的官方接口、鉴权和响应传输。
 - 截图与账号、VM、task、session、browser tab 的权威绑定字段。
 - 登录页、验证码页和授权弹窗是否可截图及其脱敏要求。
 - Muse 暂停时是否关闭所有写入口。
 - 是否存在官方人工接管或写锁协议。
 
-因此 B1–B9 真实实验保持 `BLOCKED`，C/D 组不进入实现。内部能力存在不等于 VPS 已获得调用授权。
+因此 B1–B9 真实实验保持 `BLOCKED`，C/D 组不进入实现。真实 `look` 已证明内部观察能力存在，但不能证明 VPS 已获得截图工件或调用授权。
 
 ## 3. 路由优先级
 
@@ -97,7 +100,7 @@
 3. Muse 通过 Gadget SDK `file.write` 将 PNG 写入 VPS/gadget inbox。
 4. Gateway 校验已登记的文件身份、归属、大小和 MIME 后接收。
 
-`file.write` 的方向是 Muse → gadget/VPS；不能把 SDK `file.read` 当作 VPS 读取 VM 文件的 API。该链路依赖 agent 中介，可能增加 LLM/tool 回合和计量成本，必须真实测量后才能作为降级方案。
+`file.write` 的方向是 Muse → gadget/VPS；不能把 SDK `file.read` 当作 VPS 读取 VM 文件的 API。2026-12-16 真实实验中，agent 报告 `look` 只返回截图引用和观察结果，没有 PNG 文件、路径、字节数或 SHA-256，因此该链路在当前工具暴露下为 `BLOCKED`；不得用本地 Chrome 或伪造工件补齐。
 
 ### 路线 6：Muse 生成截图文件
 
@@ -233,4 +236,4 @@
 
 ## 11. 当前实现状态
 
-尚未实现截图、预览或接管代码。静态证据已确认内部 `look`/broker 能力，但未验证授权 VPS-facing 传输；当前不启动替代浏览器，不读取任意路径，不把本地 Chrome、Gadget 镜像、手机视频或 Muse4AI Electron 画面作为 Muse 云端浏览器证据。
+尚未实现截图、预览或接管代码。真实实验已确认内部 `look` 可观察云端页面，但未验证 agent-facing PNG 导出或授权 VPS-facing 传输；当前不启动替代浏览器，不读取任意路径，不把本地 Chrome、Gadget 镜像、手机视频或 Muse4AI Electron 画面作为 Muse 云端浏览器证据。

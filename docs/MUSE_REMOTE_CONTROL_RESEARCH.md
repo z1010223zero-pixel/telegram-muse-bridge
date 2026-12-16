@@ -1,7 +1,7 @@
 # Muse Remote Control 研究报告
 
 更新时间：2026-12-16
-状态：Phase 1 进行中；静态证据已交叉核对，真实协议实验仍受授权门禁阻塞。
+状态：Phase 1 完成；静态证据已交叉核对，并完成家服“多吉咖啡”的受控真实实验。A1 通过，原生决定提交与 VPS-facing 截图传输仍阻塞。
 
 ## 1. 基线与范围
 
@@ -10,7 +10,7 @@
 - 目标基线：`e0ab053a8e745c50d7becd1e74fb95c4b2b563ee`（已交付微信分支 HEAD）
 - 官方 Gadget SDK 审计基线：`d3a8b322a96c455b92a29b43051449f3c6aee52b`
 - 参考仓库：`facebookincubator/muse-gadget-sdk`、`andrew-babo/muse4ai`、`win4r/MuseAI-Skills`
-- 本研究不访问生产账号、不调用 OCI API、不修改生产配置、不重启生产服务。
+- 本研究仅访问用户明确授权的家服账号“多吉咖啡”；受控实验使用独立 UUID 侧会话，未调用 OCI API、未修改生产配置、未重启 Telegram Gateway。实验结束后该账号的 `musegadget@duoji.service` 已恢复为原先的 `inactive` 状态。
 
 ## 2. 方法与证据等级
 
@@ -103,7 +103,7 @@ ESP32 源码 `esp32/components/muse_apps/muse_apps_chat.c:41-49` 记录事件信
 - `home/hatch/docs/browser.md:3,33-51`：浏览器由 Muse 服务端持有，与设备 session/cookie 分离；验证码可暂停任务；下载进入 Muse workspace；实时观看和接管是客户端能力，并非所有客户端都提供。
 - `opt/hatch/skills/muse_db/references/schema.md:2651-2708`：`runtime.browser_tasks` 包含 task、browser session、root session、agent、tab、screenshot、状态、broker instance 和 deadline 等字段。
 - 快照中的浏览器工具和 broker 二进制字符串显示 `browser.spawn_task`、`browser.list_tasks`、`browser.peek_task`、`browser.steer_task`、`browser.transfer_task`、`browser.close_task`。
-- Browser V2 的 `look` 在 Muse VM 保存 PNG 并返回路径；`muse.browser_hand_off` 可通过 `screenshot_paths` 接收成功的 `look` 路径。
+- Browser V2 的静态证据显示 `look` 可在 Muse VM 保存 PNG，`muse.browser_hand_off` 可通过 `screenshot_paths` 接收路径；2026-12-16 的真实 agent-facing `look` 成功观察页面，但未向 agent 返回 PNG 路径或字节，不能据此认定 SDK-first 回传可用。
 - broker 暴露 `surface.capture`、`presentation_capture_start`、`presentation_capture_take`、`presentation_capture_refresh`、`presentation_capture_discard`、`leased_target_capture`、`leased_target_pdf` 等 capture 操作；响应字段包括 `png_base64`、`capture_meta`、`mime_type`、`width`、`height`、`redactions_present`、`observed_page`、`operation_id`、`multi_tab_available`、`sensitive_site_policy`、`admission_revision`、`deferred_boot`、`has_target`。
 
 隔离边界同样明确：
@@ -117,7 +117,7 @@ ESP32 源码 `esp32/components/muse_apps/muse_apps_chat.c:41-49` 记录事件信
 可行性排序因此修正为：
 
 1. **官方 Web 画面通道**：若经授权验证其来源、鉴权和暂停写锁，仍是最直接的实时路线。
-2. **SDK-first 工件回传**：`browser look → VM PNG 路径 → Muse agent 读取 PNG → Muse 调用 gadget file.write → VPS inbox`。该路线符合 SDK 方向，但需要一次 agent/tool 中介，可能增加 LLM 开销，且尚未真实验证。
+2. **SDK-first 工件回传**：`browser look → VM PNG 路径 → Muse agent 读取 PNG → Muse 调用 gadget file.write → VPS inbox`。该路线符合 SDK 方向，但真实 `look` 未暴露 PNG 路径/字节，agent 明确报告无法调用 `file.write`；该路线当前为 `BLOCKED`，且需要额外 LLM/tool 中介。
 3. **受支持 VM 内部 broker/capture 调用**：内部能力存在，但 VPS 不可直连 broker；必须由官方提供受支持的调用入口，不能自行放宽 peer/cgroup 限制。
 4. **授权 CDP**：仅在 Muse 明确支持、端点私有且可绑定 task/browser 时考虑；当前没有可用授权入口。
 5. **Muse 生成截图文件**：仅作为明确标注的降级工件，不得称为实时浏览器画面。
@@ -255,12 +255,12 @@ Muse4AI 仓库没有展示 OS-native 或 Muse 任务原生审批机制。六位 
 | 能力 | 源码证据 | 真实证据 | 当前结论 |
 |---|---|---|---|
 | 观察 Muse 文本/状态事件 | 有 | 基线回归使用 Mock | 可复用 |
-| 观察 `needs_approval` | 有 | 无 | 可识别状态，不能代替审批请求 |
-| 接收 `approvals.snapshot` | 有 | 无 | 可监听，schema 未验证 |
+| 观察 `needs_approval` | 有 | 本次未出现 pending 状态 | 可识别状态，不能代替审批请求 |
+| 接收 `approvals.snapshot` | 有 | A1 `PASS` | 已捕获生产快照；`schema_version=1`，含 `pending_approvals` / `recent_approvals` |
 | 提交原生 approve/deny | 未找到 | `BLOCKED` | 禁止实现猜测性提交 |
 | 读取 VM 文件 | 有 `/fs/raw` 源码路径 | 无 | 需真实授权实验 |
 | 上传 VM 文件 | 有 `/fs/upload` 源码路径 | 无 | 需真实授权实验 |
-| Muse 云端浏览器任务/截图 | SDK 无公共接口；内部快照有 `look`、broker capture | `BLOCKED` | 内部能力存在，VPS 可用传输未验证 |
+| Muse 云端浏览器任务/截图 | SDK 无公共接口；内部快照有 `look`、broker capture | 真实 `browser.browse` + `look` 成功；VPS 工件 `BLOCKED` | 内部能力存在，agent-facing `look` 未返回可回传 PNG |
 | Muse 云端浏览器直播 | 内部观看器有 WebSocket/websockify 证据 | `UNTESTED` | 客户端能力，不是已验证公共 SDK API |
 | 手动接管 | 文档确认部分客户端支持，暂停写锁协议未确认 | `UNTESTED` | 未确认暂停与独占写锁前禁止实现 |
 | Telegram 图片/文件发送 | 当前缺失 | 无 | 可独立实现，但需与工件来源门禁绑定 |
@@ -291,14 +291,19 @@ Agent F 确认四项 P1：
 
 其余风险和完整门禁见 `docs/MUSE_REMOTE_CONTROL_SECURITY_REVIEW.md`。
 
-## 9. 真实实验阻塞
+## 9. 真实实验记录与剩余阻塞
 
-- 授权范围内没有可用 Muse 测试账号/会话。
-- 未执行登录、二维码扫描、验证码处理、生产任务调用或审批提交。
-- 审批 A1–A9 标记 `BLOCKED`。
-- 云端浏览器 B 组已有内部能力静态证据，但授权测试会话、VPS-facing capture 传输和真实截图均缺失，因此保持 `BLOCKED`，不进入 C/D 组实现。
+2026-12-16，用户明确授权使用家服已配对的“多吉咖啡”账号。实验使用独立 UUIDv5 侧会话，未修改配置、未重启 Telegram Gateway、未调用 OCI API，结束后 `musegadget@duoji.service` 恢复为 `inactive`，无 Web Wake Chrome 残留。
 
-## 10. 待补充
+- 非 UUID 侧会话 ID 被服务端 `/chat/subscribe` 拒绝为 HTTP 400；UUIDv5 侧会话可先由发送创建，再成功订阅。该行为与现有 Gateway 的 `make_session_id()` 一致。
+- SDK 首次连接持续返回 HTTP 502；调用现有 Web Wake 兜底返回 `done` 后，SDK 在约 24 秒内报告 `muse_name=多吉咖啡`。
+- 订阅真实捕获 `approvals.snapshot`：`schema_version=1`，包含 `pending_approvals`、`recent_approvals`；本次 `pending_approvals` 为空。A1 因此为 `PASS`，但不证明存在决定提交接口。
+- 真实 `browser.browse` 打开 `https://example.com/`，`look` 返回 1920×959 的 “Example Domain” 观察结果；agent 未获得 PNG 路径/字节，未调用 `file.write`，VPS 没有生成截图工件。B2/B4 因此仍为 `BLOCKED`。
+- `delta.presentation` 真实事件包含 browser task 卡片元数据，但不包含 PNG/base64 帧字段；不能把它当作截图传输。
+- 原始审批快照含历史支付展示元数据。实验产物已替换为仅含字段结构的脱敏证据，后续实现不得记录原始审批 payload。
 
-- 用户提供授权测试会话后的真实协议矩阵结果。
-- 官方确认 VPS-facing 截图、直播与暂停写锁协议后的接口冻结。
+剩余阻塞：
+
+- 未找到 approve/deny 的官方操作路径、鉴权、响应与确认语义，A2–A9 保持 `BLOCKED`。
+- 未获得 VPS-facing screenshot/capture 传输，B1–B9 保持 `BLOCKED`，不进入 C/D 组实现。
+- 未执行登录、验证码处理、购买或任何审批决定。

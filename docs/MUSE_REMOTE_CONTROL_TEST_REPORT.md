@@ -38,14 +38,14 @@ Linux 完整回归已重新执行并通过：
 
 | 实验组 | 状态 | 说明 |
 |---|---|---|
-| A：Muse 原生审批 | BLOCKED | 授权范围内没有可用 Muse 测试账号/会话；A1–A9 未执行真实实验 |
-| B：Muse 云端浏览器截图 | BLOCKED | 已确认内部 `look`/broker capture，但 VPS-facing 传输未验证，且没有授权测试会话；禁止用本地 Chrome 代替 |
+| A：Muse 原生审批 | BLOCKED | A1 `PASS`：真实捕获 `approvals.snapshot`；A2–A9 因决定提交、pending 请求或 App/Web 授权缺失保持 `BLOCKED` |
+| B：Muse 云端浏览器截图 | BLOCKED | 真实 `browser.browse` + `look` 成功观察页面，但未获得 PNG 路径/字节，VPS-facing 传输与 Telegram 投递未验证 |
 | C：实时预览 | UNTESTED | 截图真实验证前不进入实现 |
 | D：手动接管 | UNTESTED | 无法确认 Muse 暂停时不开放写操作 |
 
 ### 审批静态证据（非真实验收）
 
-- 官方 SDK 已审计的聊天事件包括 `agent.status`、`task.status`、`delta.*` 和 `message.assistant`，未发现结构化原生审批事件。
+- 官方 SDK 已审计的聊天事件消费者包括 `agent.status`、`task.status`、`delta.*` 和 `message.assistant`；2026-12-16 真实订阅另行捕获了 `approvals.snapshot`，但 SDK 仍未暴露原生审批决定接口。
 - SDK 进一步确认订阅可携带 `approvals.snapshot` 开场事件，且 `agent.status` 可携带 `activity_code="needs_approval"`；这些是审批信号，不是已确认的审批决定接口。
 - ESP32 测试夹具中的 `approvals.snapshot` 仅用于解析器压力测试，不能作为生产 schema 权威证据；Muse Apps 解析器也主动跳过该事件。
 - SDK 的 `x-request-id` 是传输层 UUID，不是已确认的审批请求 ID。
@@ -84,14 +84,37 @@ SDK 审计基线为 `d3a8b322a96c455b92a29b43051449f3c6aee52b`，目标仓库基
 - 观看器静态证据支持 WebSocket/websockify 与 PNG/base64；未找到 WebRTC 证据。
 - 这些证据来自公开归档的文档、schema 和二进制字符串，不是生产接口契约，也不是真实截图验收。
 
+## 真实实验记录（2026-12-16）
+
+授权：用户明确允许使用家服已配置、已配对的 Muse 账号“多吉咖啡”开展受控功能实验。
+
+边界与恢复：
+
+- 使用独立 UUIDv5 侧会话；未修改生产配置、未重启 `tg-muse-gateway.service`、未调用 OCI API、未执行购买或审批决定。
+- 实验前 `musegadget@duoji.service=inactive`；实验中使用现有 SDK-first/Web Wake 路径唤醒，结束后恢复 `inactive`。
+- 实验后 `tg-muse-gateway.service=active`，`/run/musegadget-duoji` 不存在，无 Web Wake Chrome 残留。
+- 原始审批快照含历史支付展示元数据，已替换为仅含字段结构的脱敏证据；未提交原始 payload。
+
+实测结果：
+
+| 项目 | 结果 |
+|---|---|
+| 非 UUID 侧会话订阅 | HTTP 400；确认服务端要求 UUID 格式 |
+| UUIDv5 侧会话 | 先发送创建，再订阅成功 |
+| SDK 唤醒 | 初次 HTTP 502；现有 Web Wake 返回 `done` 后约 24 秒 `muse_name` 就绪 |
+| 审批快照 | 捕获 `approvals.snapshot`，`schema_version=1`，含 `pending_approvals` / `recent_approvals`；本次 pending 为空 |
+| 云端浏览器 | `browser.browse` 打开 `https://example.com/`，`look` 返回 1920×959 观察结果 |
+| PNG 回传 | agent 未获得 PNG 路径/字节，未调用 `file.write`，VPS 无截图工件 |
+| 浏览器展示事件 | `delta.presentation` 含 task 卡片元数据，不含 PNG/base64 帧 |
+
 ## 真实实验矩阵
 
 ### A：Muse 原生审批
 
 | ID | 实验 | 状态 | 阻塞/证据 |
 |---|---|---|---|
-| A1 | SDK 捕获真实原生审批事件 | BLOCKED | 无授权 Muse 会话；仅静态确认 `approvals.snapshot` / `needs_approval` 信号 |
-| A2 | 官方 Web 获取真实待审批请求 | BLOCKED | 未授权登录；未取得生产 schema |
+| A1 | SDK 捕获真实原生审批事件 | PASS | 真实捕获 `approvals.snapshot`；`schema_version=1`，pending 为空，recent 含已决记录 |
+| A2 | 官方 Web 获取真实待审批请求 | BLOCKED | 未授权登录；真实快照本次无 pending 请求 |
 | A3 | Telegram 单次允许，Muse 确认并恢复任务 | BLOCKED | 未找到原生决定提交接口 |
 | A4 | Telegram 拒绝，Muse 确认拒绝结果 | BLOCKED | 未找到原生决定提交接口 |
 | A5 | 重复点击及审批过期 | BLOCKED | 无真实请求和过期语义 |
@@ -105,14 +128,14 @@ SDK 审计基线为 `d3a8b322a96c455b92a29b43051449f3c6aee52b`，目标仓库基
 | ID | 实验 | 状态 | 阻塞/证据 |
 |---|---|---|---|
 | B1 | 获取真实 Muse 云端浏览器列表 | BLOCKED | SDK 无公共接口；内部工具存在，但无授权调用入口 |
-| B2 | 获取当前页面截图 | BLOCKED | 内部 `look`/broker capture 存在；VPS-facing 传输未验证 |
+| B2 | 获取当前页面截图 | BLOCKED | 真实 `look` 观察成功，但未返回 PNG 路径/字节，VPS-facing 传输未验证 |
 | B3 | 获取指定标签页截图 | BLOCKED | schema 有 tab 字段；无真实 task/tab 绑定实验 |
 | B4 | 截图正确发送至 Telegram | BLOCKED | 真实截图来源未验证；Telegram multipart 尚未实现 |
 | B5 | 截图期间原任务正常运行 | BLOCKED | 无真实截图调用 |
 | B6 | 验证截图是否需要额外 LLM 推理 | BLOCKED | SDK-first 回传依赖 agent 中介；无真实计量证据 |
-| B7 | 验证无浏览器或 VM 休眠时的行为 | BLOCKED | 无授权 VM 和云端浏览器状态 |
+| B7 | 验证无浏览器或 VM 休眠时的行为 | BLOCKED | 已验证 SDK 休眠时 HTTP 502 与 Web Wake 恢复；未验证截图请求本身的休眠行为 |
 | B8 | 验证多账号浏览器隔离 | BLOCKED | 无多账号测试授权 |
-| B9 | 验证浏览器截图失败及恢复 | BLOCKED | 无真实失败模型 |
+| B9 | 验证浏览器截图失败及恢复 | BLOCKED | 真实出现“look 成功但 PNG 工件不可得”；尚未验证替代传输或恢复路径 |
 
 ### C：实时预览
 

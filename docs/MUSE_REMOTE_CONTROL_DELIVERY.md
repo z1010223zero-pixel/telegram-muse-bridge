@@ -9,9 +9,10 @@
 - Muse 原生审批、云端浏览器、Muse4AI 与目标仓库的源码审计结果。
 - 审批与浏览器架构、真实实验矩阵和安全发布门禁。
 - 旧 Telegram 审批回调的 P1 幂等修复及回归测试。
+- 用户授权家服“多吉咖啡”的受控真实实验：A1 `PASS`，真实 `look` 观察成功但 VPS PNG 回传 `BLOCKED`。
 - Windows/Linux 离线回归和 Linux A–E 进程故障注入证据。
 
-本分支**没有交付可启用的原生审批、截图、实时预览或人工接管功能**。A/B 组真实实验为 `BLOCKED`，C/D 组为 `UNTESTED`。不得把研究文档或 mock 测试描述为功能验收。
+本分支**没有交付可启用的原生审批、截图、实时预览或人工接管功能**。A1 为 `PASS`，A2–A9 与 B 组为 `BLOCKED`，C/D 组为 `UNTESTED`。不得把研究文档或 mock 测试描述为功能验收。
 
 ## 2. 配置模板
 
@@ -22,7 +23,7 @@
 - 不启用本地 Chrome、Electron、公网 CDP/VNC/WebSocket 或 broker socket 挂载来替代缺失的官方通道。
 - 保留现有账号绑定、Web Wake Profile、SQLite Turn Ledger 和 SDK-first 休眠配置。
 
-授权真实会话到位后，先冻结生产 schema 和决定/capture 传输，再新增默认关闭配置及迁移测试。
+决定提交与 VPS-facing capture 传输冻结后，再新增默认关闭配置及迁移测试。
 
 ## 3. 升级前检查
 
@@ -45,7 +46,7 @@
 - 审批提交失败仍沿用既有错误提示，不自动批准。
 - `/sleep`、空闲休眠和跨渠道 open-turn 计数行为未回归。
 
-真实 Telegram/Muse 验证需要单独授权；不得为了完成验收而调用生产账号或 OCI API。
+真实 Telegram/微信投递仍需单独授权；不得为了完成验收而调用未授权账号或 OCI API。
 
 ## 5. 回滚
 

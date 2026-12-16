@@ -11,6 +11,7 @@
 - Upgrades the ledger additively to schema v3 and fixes Telegram/WeChat recovery and delivery-ID isolation.
 - Hardens legacy Telegram approval callbacks so the first verdict for an approval wins across distinct callback IDs and concurrent SQLite connections.
 - Adds Muse remote-control research, approval/browser architecture and release gates. Native approval, cloud-browser capture, preview and takeover remain disabled pending authorized real-session verification.
+- Adds authorized real-session evidence for Muse approval snapshots and cloud-browser `look`; native approval submission and VPS screenshot transfer remain blocked.
 - Offline suites pass: 100 gateway, 96 WeChat and 39 legacy bridge tests, plus Linux A–E fault injection. Real-account and production acceptance remain pending.
 
 ### 中文
@@ -22,6 +23,7 @@
 - 账本加性升级到 schema v3，修复 Telegram/微信恢复与投递 ID 隔离问题。
 - 加固旧 Telegram 审批回调：同一审批在不同 callback ID 和并发 SQLite 连接下只接受第一个决定。
 - 新增 Muse 远程控制研究、审批/浏览器架构与发布门禁；原生审批、云端浏览器截图、预览和接管在授权真实会话验证前保持关闭。
+- 新增经授权的真实会话证据：可捕获 Muse 审批快照，云端浏览器 `look` 可观察页面；原生审批提交与 VPS 截图回传仍阻塞。
 - 离线测试通过：网关 100 项、微信 96 项、旧桥接 39 项，以及 Linux A–E 故障注入。真实账号和生产验收仍待完成。
 
 ## v3.2.0 · 2026-12-14

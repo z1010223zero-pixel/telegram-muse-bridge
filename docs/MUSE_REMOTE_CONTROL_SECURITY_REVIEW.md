@@ -8,8 +8,8 @@
 - 目标仓库：`z1010223zero-pixel/telegram-muse-bridge`
 - 目标基线：`e0ab053a8e745c50d7becd1e74fb95c4b2b563ee`
 - 官方 SDK：`d3a8b322a96c455b92a29b43051449f3c6aee52b`
-- 审计方式：源码阅读、离线测试、只读 fake Telegram/Muse 探针。
-- 未访问生产账号、未重启服务、未修改生产配置、未调用 OCI API。
+- 审计方式：源码阅读、离线测试、只读 fake Telegram/Muse 探针，以及用户明确授权的家服“多吉咖啡”受控真实实验。
+- 真实实验未修改生产配置、未重启 Telegram Gateway、未调用 OCI API；仅按需启动并在结束后停止 `musegadget@duoji.service`，恢复原始 `inactive` 状态。
 
 ## 2. 总体结论
 
@@ -134,6 +134,17 @@ fallback 哈希未包含 sender 和媒体身份。不同授权用户的相同文
 
 建议：拒绝非 HTTPS/非预期 host，禁用重定向，启动时拒绝 group/other-readable token 配置，并做 canary token 扫描。
 
+### P2-5：原生审批快照含敏感展示元数据
+
+真实 `approvals.snapshot` 的 `recent_approvals[].display` 与 `payload` 可包含支付方式、金额、交易页 URL、截图引用和请求作用域等敏感元数据。当前 Gateway 会丢弃未知事件，但未来审批观察器不得记录原始 payload。
+
+建议：
+
+- 仅持久化白名单字段；展示文本单独脱敏，支付字段默认不进入日志。
+- 原始事件仅可在私有、短期、显式审计目录中处理，并设置权限与保留期。
+- 对审批卡片、截图和网络请求执行 canary secret 扫描。
+- 未完成字段级脱敏测试前，不向 Telegram/微信渲染原生审批详情。
+
 ### 潜在危险 API
 
 `WeChatMediaManager._read_upload_file` 接受任意普通非符号链接路径；`WeChatNotifier.publish_file` 可发送文件。当前未找到生产调用链，因此不是已证明的可达任意文件泄露。启用文件回复前必须限制允许根目录并防 TOCTOU。
@@ -146,7 +157,8 @@ MuseAI-Skills 静态证据确认内部 `look`、broker capture 与观看器能�
 - runtime cell 没有 broker socket 路径；不得通过挂载 socket、放宽 peer 校验或公网转发绕过隔离。
 - CDP methods/targets 受 allowlist 和 task ownership 限制，不能把内部 CDP 当作任意 VPS 调试入口。
 - Gadget SDK `file.read` 是 Muse 读取 gadget/VPS 文件，`file.write` 是 Muse 写入 gadget/VPS 文件；不能把 VM 路径事件交给宿主机任意文件读取。
-- SDK-first 截图需要 `look → agent 读取 → file.write → VPS inbox`，必须验证中间 agent 身份、artifact 归属和额外推理成本。
+- SDK-first 截图需要 `look → agent 读取 → file.write → VPS inbox`，必须验证中间 agent 身份、artifact 归属和额外推理成本。真实 `look` 未返回 PNG 路径/字节，因此该链路当前不可用。
+- 真实 `delta.presentation` 仅含 browser task 卡片元数据，不含 PNG/base64 帧；不得将卡片事件当作截图工件。
 
 在实现前必须满足：
 
@@ -169,7 +181,9 @@ MuseAI-Skills 静态证据确认内部 `look`、broker capture 与观看器能�
 | `compileall` | 通过 |
 | Linux 旧桥接层 | 39 tests，OK |
 | Linux A–E 进程故障注入 | A–E 全部 PASS |
-| 真实 Telegram/WeChat/Muse | 未执行 |
+| 真实 Muse 审批快照 | A1 `PASS`；仅脱敏结构证据 |
+| 真实 Muse 云端浏览器 | `look` 观察成功；VPS PNG 工件 `BLOCKED` |
+| 真实 Telegram/WeChat 投递 | 未执行 |
 | 生产环境 | 未操作 |
 
 Linux 旧桥接层与故障注入使用 `/tmp/repo` 临时副本并规范化脚本 CRLF；未修改目标工作树。Windows 跳过项为符号链接权限；旧桥接层和 Unix socket 测试需 Linux/WSL。Mock 测试不计入真实端到端验收。
