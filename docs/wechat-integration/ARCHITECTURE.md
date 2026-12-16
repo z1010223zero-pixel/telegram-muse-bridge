@@ -8,6 +8,16 @@
 
 首版不改造 Mode 1 Hook 桥，不部署 OpenClaw，不引入 GUI/Electron/Windows VM/桌面 Hook。
 
+## 进程边界
+
+Telegram 与微信使用独立 systemd unit 和进程，避免微信协议异常或停止影响 Telegram 生产链路。两个进程共享：
+
+- 同一 SQLite turn/delivery 账本；
+- 同一 Muse account 的 socket、systemd unit 与 SDK-first/Web Wake 配置；
+- `TurnDriver`、`TaskStore`、`SubscriptionHub` 和 `TurnView` 等核心组件。
+
+微信进程不读取 Telegram bot token。微信会话默认按渠道隔离；跨进程共享同一 Muse session 前必须增加显式绑定和跨进程锁。首版通过共享账本的 open-turn 计数避免 Telegram 空闲休眠误停正在执行的微信任务。
+
 ## 分层
 
 ```text
