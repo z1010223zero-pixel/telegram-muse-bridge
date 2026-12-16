@@ -57,12 +57,16 @@ TelegramAdapter              WeChatAdapter
 新增 `wechat-bridge/`：
 
 - `ilink_client.py`：二维码登录状态机、公共请求头、长轮询、文本发送、typing、错误分类。
-- `context_store.py`：按账号/用户持久化 context token，记录刷新时间和失效状态。
+- `context_store.py`：按账号/用户持久化 context token，记录失效状态；未假设 TTL。
 - `security.py`：HTTPS/主机/IP/端口/重定向校验、日志脱敏、原子凭据写入。
 - `models.py`：协议 DTO 与渠道模型映射。
-- `tests/`：离线协议、状态机、安全和故障注入测试。
+- `media.py`：图片/视频/文件 AES-128-ECB、CDN 上传下载、大小限制与安全本地路径。
+- `notifier.py`：持久文本/文件出站、回执、刷新补发和恢复扫描。
+- `service.py`：入站 journal、burst merge、授权、会话命令、任务调度与恢复。
+- `login.py`：QR/PIN/redirect 登录 CLI。
+- `tests/`：离线协议、状态机、媒体、安全和故障注入测试。
 
-协议基线为官方稳定版 `2.4.10`，选择性吸收 beta 的入站 journal 设计。媒体 AES/CDN 在文本闭环后实现，默认限制 20 MiB、24 小时清理，并与 Telegram File Inbox 策略对齐。
+协议基线为官方稳定版 `2.4.10`，选择性吸收 beta 的入站 journal 设计。媒体默认限制 20 MiB、24 小时清理，并与 Telegram File Inbox 策略对齐。语音下载和语音发送明确不支持。
 
 ## 入站可靠性
 
@@ -98,7 +102,11 @@ cursor 只能在消息持久化后推进；进程崩溃后从 journal 恢复，�
 
 - `schema_migrations`：迁移版本与校验和。
 - `inbound_events`：渠道事件 journal、cursor、状态与去重。
-- `outbound_deliveries`：跨渠道投递、幂等键、状态、错误与补发。
+- `outbound_deliveries`：跨渠道投递、幂等键、状态、错误、文本/文件 payload 与补发。
+- `channel_turn_replies`：微信 reply 与已发送前缀。
+- `channel_delivered_messages`：按渠道隔离的 Muse message ID 投递记录。
+
+当前 schema 版本为 3。v2 数据库加性迁移到 v3，旧行默认 `channel='telegram'`。
 
 迁移必须：
 
@@ -119,12 +127,20 @@ cursor 只能在消息持久化后推进；进程崩溃后从 journal 恢复，�
 
 ## 共享 Muse 运行时
 
-渠道可映射到同一 Muse socket/systemd unit。唤醒与休眠按底层 Muse 账号聚合：
+渠道可映射到同一 Muse socket/systemd unit。当前实现：
 
-- 任一线程有任务时不休眠。
-- 唤醒锁和 Web Wake 按 Muse 账号共享，避免双渠道同时唤醒。
+- Telegram idle watchdog 使用跨渠道 open-turn 计数，避免微信任务执行期间误休眠。
+- 微信 `/sleep` 不直接停机，避免影响 Telegram。
 - 订阅按 session 隔离；不同渠道默认不共享 session。
-- 同一 session 的 turn 串行，避免回复串线。
+- 微信进程内同一 session 的 turn 串行。
+
+尚未实现跨进程共享 session 锁、共享唤醒锁和 Web Wake 聚合。因此当前安全边界是不同渠道使用不同 session；同一渠道双进程或显式共享 session 不属于已交付能力。
+
+## 主聊天文件转发边界
+
+官方 Muse Gadget SDK 当前只确认 `delta.text_append`、`delta.message_done` 和 `message.assistant` 的文本字段，未找到可验证的结构化附件/文件传输事件。因此“主聊天生成文件后自动投递到当前 Telegram 会话”尚未实现。
+
+桥接层不会从回复文本猜测文件路径，也不会读取任意宿主机路径。需要官方附件 schema 或明确授权的文件传输接口后才能实现；当前仅支持用户主动上传附件到私有 inbox，以及已验证本地路径的微信文件出站 API。
 
 ## 实施顺序
 

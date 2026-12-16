@@ -14,8 +14,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+      - name: Install WeChat dependencies
+        run: python3 -m pip install -r wechat-bridge/requirements.txt
       - name: Check Python syntax
-        run: python3 -m compileall -q telegram-bridge gadget-gateway custom-connectors tests
+        run: python3 -m compileall -q telegram-bridge gadget-gateway custom-connectors tests wechat-bridge
       - name: Run gateway tests (offline)
         run: python3 -m unittest discover -s gadget-gateway/tests -v
       - name: Run bridge test suite
@@ -30,3 +32,7 @@ jobs:
         env:
           PYTHONPATH: gadget-gateway
         run: python3 gadget-gateway/tests/test_socket_io.py
+      - name: Run WeChat offline suite
+        env:
+          PYTHONPATH: gadget-gateway
+        run: python3 -m unittest discover -s wechat-bridge/tests -v

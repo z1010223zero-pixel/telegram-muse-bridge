@@ -4,7 +4,7 @@
 
 ## 当前阶段
 
-P0 已完成源码审计与技术路线确认；进入 P1 协议层与渠道账本并行开发。
+P0–P3 的离线实现已完成，P4 回归与安全加固已完成首轮，P5 部署模板和文档已准备。真实微信账号、真实 Muse 任务和生产部署尚未验证，因此不宣称功能已交付。
 
 ## Git 基线
 
@@ -12,74 +12,65 @@ P0 已完成源码审计与技术路线确认；进入 P1 协议层与渠道账�
 - 基线分支：`main`
 - 基线提交：`3397234`（tag `v3.2.0`）
 - 开发分支：`feat/wechat-multi-channel`
-- 工作区起点：干净；未修改生产服务。
-- 本机 Git 代理 `127.0.0.1:7892` 不可用；本次克隆使用命令级直连，未修改全局 Git 配置。
+- 已提交检查点：`53800a0`（共享账本 `6e9e813`，微信运行时 `53800a0`）
+- 未修改生产服务、生产数据库或 OCI 资源。
 
 ## 已完成
 
-- 克隆目标仓库并创建独立开发分支。
-- 建立隔离研究目录 `research/`，研究产物不进入发布包。
-- 并行启动第一批五个研究 Agent：
-  - Agent A：腾讯官方微信插件与 iLink 协议。
-  - Agent B：`wechat-ilink-demo` 与轻量/备选实现。
-  - Agent C：`wx-cli` 业务架构。
-  - Agent D：现有 Telegram Muse Bridge 全量源码审计。
-  - Agent E：安全、账号风控、许可证与 Linux 部署风险。
-- 执行 Python 语法检查：`telegram-bridge`、`gadget-gateway`、`custom-connectors`、`tests` 全部通过 `compileall`。
-- 执行 Gadget Gateway 测试基线：56 项全部通过。
-- 执行桥接层测试基线：39 项中 10 项通过、6 项失败、23 项错误。失败集中于 Windows 环境缺少 `fcntl`、测试调用 WSL 失败及 POSIX 文件权限断言；不是本次改动引入。完整输出保存于本机会话工具输出目录。
-- 通过 GitHub API 核实基线提交 `3397234` 的 CI 为 `completed/success`。
-- 启动本机 Docker Desktop，并在 `python:3.11` 容器内从 Git 对象干净检出：Gateway 56/56、桥接层 39/39 全部通过，与 CI 一致。
-
-## 正在执行
-
-- Agent A/B/C/D/E 全部完成，主 Agent 已交叉核验关键版本、commit、LICENSE、协议字段、授权顺序与现有核心边界。
-- P0 文档已完成：`RESEARCH.md`、`ARCHITECTURE.md`、`CAPABILITY_MATRIX.md`、`SECURITY_REVIEW.md`、`TEST_REPORT.md`、`DEPLOYMENT.md`、`ROLLBACK.md`。
-- 确定最小改造路径：新增 Python iLink 协议层与渠道账本，复用现有 `TurnDriver/Notifier`、SQLite turn ledger、Muse socket 和唤醒逻辑。
-- Agent F 在独立 worktree `worktrees/wechat-ilink-client` 实现 iLink 协议客户端、凭据/游标持久化与离线测试。
-- Agent G 在独立 worktree `worktrees/wechat-channel-store` 实现渠道模型、加性 SQLite 迁移、入站 journal、出站投递账本与备份测试。
+- 五个研究 Agent 完成官方插件、轻量实现、wx-cli、现有网关与安全/许可证审计。
+- 确认腾讯官方 `@tencent-weixin/openclaw-weixin` 稳定版 `2.4.10` 为协议基线；不部署 OpenClaw。
+- 实现 iLink HTTPS 客户端、QR/PIN/redirect 登录、长轮询、文本发送、typing 与错误分类。
+- 实现公共请求头、无损字符串 ID、调用方持有 cursor、响应大小限制和 DNS 连接固定。
+- 实现 owner-only 授权、授权前媒体处理、日志脱敏、私有原子凭据写入。
+- 实现渠道中立模型和加性 SQLite v3 迁移，保留 Telegram 旧查询与投影字段。
+- 实现入站 journal、cursor 后置确认、burst merge、任务上限、会话命令幂等和数量上限。
+- 实现微信独立 side session、`/new`、`/sessions`、`/use`、`/rename`、`/status`；`/main` 和 `/sleep` 明确降级。
+- 实现持久出站账本、文本分片、回执、context token 失效后的 `pending_refresh` 补发。
+- 实现图片/视频/文件 AES-128-ECB 上传下载、20 MiB 限制、私有 inbox、24 小时清理；语音明确不支持。
+- 实现入站媒体下载到私有 inbox，并将本地附件路径交给 Muse；不实现任意路径读取。
+- 修复 Telegram 恢复误读微信 turn、跨渠道 Muse message ID 误去重、未确认投递被标记完成等缺陷。
+- 修复会话命令缓存在进程重启后无法重放的问题。
+- 最终审查修复迟到回复后缀丢失、临时 journal 故障终止轮询、v2 非 Telegram 回复迁移遗漏、不确定分片后继续发送和恢复任务突破上限。
+- `--check` 增加 SQLite 完整性与按账号队列状态计数。
+- 增加 Telegram/微信恢复隔离、投递确认、媒体集成、会话幂等、队列上限、inbox 清理和 v2→v3 迁移回归测试。
+- 准备独立 systemd unit、配置模板、部署/回滚文档和 CI 微信套件。
 
 ## 实际测试证据
 
-```text
-python -X utf8 -m compileall -q telegram-bridge gadget-gateway custom-connectors tests
-# 通过，无输出
+| 环境 | 套件 | 结果 |
+|---|---|---|
+| Windows Python 3.13 | Gadget Gateway | 97 项，OK，1 skipped |
+| Windows Python 3.13 | WeChat | 96 项，OK，1 skipped |
+| Linux `python:3.11` 容器 | Gadget Gateway | 97 项，OK |
+| Linux `python:3.11` 容器 | WeChat | 96 项，OK，1 skipped |
+| Linux `python:3.11` 容器 + jq | 旧桥接层 | 39 项，OK |
+| Linux 容器 | `compileall` 全目录 | 通过 |
 
-python -X utf8 -m unittest discover -s gadget-gateway/tests -v
-# Ran 56 tests / OK
+Windows 跳过项为符号链接权限；Linux 跳过项为符号链接创建权限。Mock 测试不计入真实端到端验收。
 
-PYTHONPATH=gadget-gateway python -X utf8 -m unittest discover -s tests -v
-# Ran 39 tests / FAILED (failures=6, errors=23)
-# 主要环境原因：ModuleNotFoundError: fcntl；WSL execvpe(/bin/bash) failed；Windows 权限模型
+## 已验证的协议事实
 
-# Linux 容器（python:3.11，从 Git 对象干净检出）
-python3 -m unittest discover -s gadget-gateway/tests -v
-# Ran 56 tests / OK
-PYTHONPATH=gadget-gateway python3 -m unittest discover -s tests -v
-# Ran 39 tests / OK
-PYTHONPATH=gadget-gateway python3 gadget-gateway/tests/test_turn_driver.py
-# 35/35 checks passed
-PYTHONPATH=gadget-gateway python3 gadget-gateway/tests/test_socket_io.py
-# 5/5 socket checks passed
-```
+- 官方文本上限基线 4000 字符，桥接层按 3500 分片。
+- 入站文本/图片/语音/文件/视频 item type 分别为 `1/2/3/4/5`。
+- 上传媒体类型 image/video/file 为 `1/2/3`，出站图片/文件/视频为 `2/4/5`。
+- 上传要求明文 MD5/大小、填充后密文大小、随机 filekey/AES key，并读取 `x-encrypted-param`。
+- `ret=-2` 需要刷新 context token；`ret=-14` 表示会话失效。
+- 未核实 context token TTL、主动发送窗口、真实媒体限制和账号资格。
 
-## 已知问题与阻塞
+## 明确未完成
 
-- 真实微信扫码、ClawBot 账号资格和 Muse 生产凭据必须由用户完成或授权；在其他工作完成后统一提供扫码入口，不阻塞并行开发。
-- 已建立本机 Linux 容器测试环境，可执行离线单测；P4/P5 仍需独立 Linux 无头实例和真实账号验证。
-- 未获得生产环境变更授权；不会修改现有 Telegram 生产服务或生产数据库。
-- 研究 Agent 仍在运行，尚不对协议细节和最终技术路线下结论。
+- 真实微信扫码、PIN/redirect、消息收发、媒体上传下载。
+- 真实 Muse 任务、Telegram 与微信同时运行的生产证据。
+- Telegram 生产服务回归和 Linux 无头生产部署。
+- 跨进程共享 session 锁；当前默认不共享 session。
+- 跨进程共享唤醒锁和 Web Wake 聚合；Telegram 侧只通过跨渠道 open-turn 计数避免误休眠。
+- 主聊天文件自动转发到当前 Telegram 会话：官方 Muse Gadget SDK 只确认文本事件，未提供可验证的结构化附件 schema。未添加猜测性路径解析或任意文件读取。
+- 24 小时压力测试、生产数据库迁移/恢复、PR 与发布。
 
-## 下一步
+## 下一步门禁
 
-1. 完成并审查 Agent F/G 的独立 worktree 产物，合入渠道模型、iLink 客户端与账本。
-2. 实现微信 adapter/notifier、QR login CLI 与 Gateway 入站/出站集成。
-3. 完成共享账号唤醒聚合、会话隔离、命令、burst merge、幂等恢复与 context-token 补发。
-4. 完成离线故障注入与 Telegram 回归后，准备真实扫码入口。
-5. 在用户扫码与授权后推进 P1 真实端到端闭环。
-
-## 提交记录
-
-- `cd6dcba`：初始任务检查点与研究目录隔离。
-- `5310fa1`：测试基线与 Linux 环境证据。
-- 待提交：P0 源码研究、架构、能力矩阵与安全评审。
+1. 推送审查分支并创建 PR；不直接合并或发布。
+2. 由用户扫码并提供真实账号测试授权。
+3. 验证真实微信文本、媒体、会话和 Muse 任务闭环。
+4. 验证 Telegram/微信同时运行、重启恢复和渠道隔离。
+5. 获得明确授权后才进行生产部署或数据库迁移演练。
