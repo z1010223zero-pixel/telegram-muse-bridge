@@ -30,6 +30,7 @@ class ApprovalSweepTest(unittest.IsolatedAsyncioTestCase):
         self.cfg = gw.GatewayConfig(
             {1}, {7}, [], state_file=str(Path(self.tmp) / "state.json"),
             turn_db=str(Path(self.tmp) / "turns.sqlite3"),
+            allow_legacy_text_approvals=True,
         )
         self.tg = AsyncMock()
         self.sock = AsyncMock()
@@ -70,6 +71,13 @@ class ApprovalSweepTest(unittest.IsolatedAsyncioTestCase):
         self.g = gw.Gateway(self.cfg)
         self.g.runtimes = [self.rt]
         self.addCleanup(self.g.store.close)
+
+    def issue(self, approval_id="approval-tap", *, account="bot", chat_id=7,
+              thread_id=9, card=44, ttl_sec=900):
+        return self.g.store.register_approval(
+            approval_id=approval_id, account=account, chat_id=chat_id,
+            thread_id=thread_id, card_message_id=card, ttl_sec=ttl_sec,
+        )
 
     def seed(self, cq="tap", *, account="bot", card=44):
         self.g.store.note_callback(account, cq, "approval-" + cq, "approve",
@@ -125,6 +133,7 @@ class ApprovalSweepTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.tg.send_message.await_args.kwargs["thread_id"], 9)
 
     async def test_rejected_retries_are_bounded_and_duplicate_taps_respect_backoff(self):
+        self.issue("approval-tap")
         self.results = ["rejected"] * ledger.CALLBACK_MAX_ATTEMPTS
         # A real fresh callback and subsequent sweeps share the same budget.
         await self.g._process_callback(self.rt, self.tap())
@@ -149,6 +158,7 @@ class ApprovalSweepTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("已停止自动重试", self.tg.send_message.await_args.args[1])
 
     async def test_distinct_callback_ids_for_same_approval_submit_once(self):
+        self.issue("approval-shared")
         first = self.tap("click-1")
         first["data"] = "approve:approval-shared"
         second = self.tap("click-2")
@@ -160,6 +170,7 @@ class ApprovalSweepTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.row("click-2"))
 
     async def test_conflicting_verdict_for_same_approval_is_ignored(self):
+        self.issue("approval-shared")
         approve = self.tap("click-approve")
         approve["data"] = "approve:approval-shared"
         deny = self.tap("click-deny")
@@ -277,6 +288,7 @@ class ApprovalSweepTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.g.store.get(commit_turn)["user_tg_msg_id"], commit_claim["dedup_id"])
 
     async def test_overlapping_sweeps_and_foreground_tap_have_one_dispatch(self):
+        self.issue("approval-tap")
         self.seed()
         gate = asyncio.Event()
         entered = asyncio.Event()
@@ -439,6 +451,45 @@ class ApprovalSweepTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(migrated.pending_callbacks(), [])
         self.assertEqual(migrated.pending_callback_notices(), [])
         self.assertFalse(migrated.note_callback("bot", "old", "a", "deny"))
+
+
+    def test_concurrent_same_callback_id_consumption_has_single_winner(self):
+        self.issue("approval-same-cq")
+        other = ledger.TaskStore(self.cfg.turn_db)
+        self.addCleanup(other.close)
+        barrier = threading.Barrier(2)
+
+        def consume(store):
+            barrier.wait()
+            return store.consume_approval_callback(
+                account="bot", callback_query_id="same-cq", approval_id="approval-same-cq",
+                verdict="approve", chat_id=7, thread_id=9, msg_id=44, actor="1",
+            )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(consume, [self.g.store, other]))
+        self.assertEqual(sorted(r.first_claim for r in results), [False, True])
+        self.assertEqual(len(self.g.store.pending_callbacks()), 1)
+
+    def test_concurrent_distinct_callback_ids_consumption_has_single_winner(self):
+        self.issue("approval-distinct-cq")
+        other = ledger.TaskStore(self.cfg.turn_db)
+        self.addCleanup(other.close)
+        barrier = threading.Barrier(2)
+
+        def consume(store, cq_id):
+            barrier.wait()
+            return store.consume_approval_callback(
+                account="bot", callback_query_id=cq_id, approval_id="approval-distinct-cq",
+                verdict="approve", chat_id=7, thread_id=9, msg_id=44, actor="1",
+            )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda item: consume(*item), [
+                (self.g.store, "cq-a"), (other, "cq-b"),
+            ]))
+        self.assertEqual(sorted(r.first_claim for r in results), [False, True])
+        self.assertEqual(len(self.g.store.pending_callbacks()), 1)
 
 
 if __name__ == "__main__":

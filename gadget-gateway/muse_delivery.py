@@ -557,6 +557,41 @@ SCHEMA_STATEMENTS = (
     " ON outbound_deliveries(status, created_at)",
 )
 SCHEMA_CHECKSUM = hashlib.sha256("\n".join(SCHEMA_STATEMENTS).encode("utf-8")).hexdigest()
+
+DEFAULT_APPROVAL_TTL_SEC = 900
+ISSUED_APPROVAL_STATUSES = frozenset(("pending", "approved", "denied", "expired", "revoked"))
+ISSUED_APPROVALS_MIGRATION_STATEMENTS = (
+    """
+    CREATE TABLE IF NOT EXISTS issued_approvals (
+        approval_id          TEXT PRIMARY KEY,
+        account              TEXT NOT NULL,
+        channel              TEXT NOT NULL DEFAULT 'telegram',
+        bot_id               INTEGER,
+        chat_id              INTEGER NOT NULL,
+        thread_id            INTEGER,
+        card_message_id      INTEGER,
+        payload_hash         TEXT,
+        status               TEXT NOT NULL DEFAULT 'pending',
+        created_at           REAL NOT NULL,
+        expires_at           REAL NOT NULL,
+        consumed_callback_id TEXT,
+        consumed_at          REAL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_issued_approvals_account_status"
+    " ON issued_approvals(account, status, expires_at)",
+)
+
+
+@dataclass(frozen=True)
+class ApprovalConsumeResult:
+    """Outcome of an atomic bound-approval callback consumption attempt."""
+
+    accepted: bool
+    first_claim: bool
+    reason: str
+    status: str
+    approval: dict[str, Any] | None = None
 OUTBOUND_STATUSES = frozenset(status.value for status in DeliveryStatus)
 INBOUND_STATUSES = frozenset(status.value for status in InboundEventStatus)
 
@@ -623,7 +658,7 @@ class TaskStore:
         self._lock = threading.Lock()
         if self.path != ":memory:":
             _ensure_private_database_file(self.path)
-        self._db = sqlite3.connect(self.path, check_same_thread=False)
+        self._db = sqlite3.connect(self.path, timeout=15.0, check_same_thread=False)
         self._db.row_factory = sqlite3.Row
         try:
             with self._lock:
@@ -649,6 +684,7 @@ class TaskStore:
             )
         if version == SCHEMA_VERSION:
             self._verify_schema()
+            self._ensure_issued_approvals_table()
             return
 
         for statement in SCHEMA_STATEMENTS:
@@ -734,6 +770,7 @@ class TaskStore:
                          " ON callbacks(submitted, next_check, ts)")
         self._db.execute("CREATE INDEX IF NOT EXISTS idx_callback_notices"
                          " ON callbacks(notice_due) WHERE notice_due IS NOT NULL")
+        self._ensure_issued_approvals_table()
 
         recorded = self._db.execute(
             "SELECT checksum FROM schema_migrations WHERE version=?", (SCHEMA_VERSION,)
@@ -747,6 +784,11 @@ class TaskStore:
                 (SCHEMA_VERSION, time.time(), SCHEMA_CHECKSUM),
             )
         self._db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+    def _ensure_issued_approvals_table(self) -> None:
+        """Idempotently ensure the issued_approvals registry exists on v3+ ledgers."""
+        for statement in ISSUED_APPROVALS_MIGRATION_STATEMENTS:
+            self._db.execute(statement)
 
     def _verify_schema(self) -> None:
         recorded = self._db.execute(
@@ -1328,6 +1370,236 @@ class TaskStore:
                 + " ORDER BY created_at, rowid LIMIT ?", args,
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def register_approval(
+        self,
+        *,
+        approval_id: str,
+        account: str,
+        chat_id: int | str,
+        channel: str = "telegram",
+        bot_id: int | str | None = None,
+        thread_id: int | None = None,
+        card_message_id: int | None = None,
+        payload_hash: str | None = None,
+        ttl_sec: float | None = None,
+        expires_at: float | None = None,
+        created_at: float | None = None,
+    ) -> dict[str, Any]:
+        """Register an issued approval card bound to its account/chat/card context."""
+        for name, value in (
+            ("approval_id", approval_id),
+            ("account", account),
+            ("channel", channel),
+        ):
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{name} must be a non-empty string")
+        if chat_id is None:
+            raise ValueError("chat_id is required")
+        now = time.time() if created_at is None else float(created_at)
+        if expires_at is None:
+            ttl = DEFAULT_APPROVAL_TTL_SEC if ttl_sec is None else float(ttl_sec)
+            exp = now + ttl
+        else:
+            exp = float(expires_at)
+        with self._lock, self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            self._db.execute(
+                "INSERT INTO issued_approvals ("
+                " approval_id, account, channel, bot_id, chat_id, thread_id,"
+                " card_message_id, payload_hash, status, created_at, expires_at,"
+                " consumed_callback_id, consumed_at"
+                ") VALUES (?,?,?,?,?,?,?,?,'pending',?,?,NULL,NULL)",
+                (
+                    approval_id,
+                    account,
+                    channel,
+                    bot_id,
+                    chat_id,
+                    thread_id,
+                    card_message_id,
+                    payload_hash,
+                    now,
+                    exp,
+                ),
+            )
+            row = self._db.execute(
+                "SELECT * FROM issued_approvals WHERE approval_id=?",
+                (approval_id,),
+            ).fetchone()
+            return dict(row)
+
+    def get_issued_approval(self, approval_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT * FROM issued_approvals WHERE approval_id=?",
+                (approval_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def revoke_approval(self, approval_id: str, *, account: str | None = None) -> bool:
+        with self._lock, self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            if account is None:
+                cur = self._db.execute(
+                    "UPDATE issued_approvals SET status='revoked'"
+                    " WHERE approval_id=? AND status='pending'",
+                    (approval_id,),
+                )
+            else:
+                cur = self._db.execute(
+                    "UPDATE issued_approvals SET status='revoked'"
+                    " WHERE approval_id=? AND account=? AND status='pending'",
+                    (approval_id, account),
+                )
+            return cur.rowcount == 1
+
+    def consume_approval_callback(
+        self,
+        *,
+        account: str,
+        callback_query_id: str,
+        approval_id: str,
+        verdict: str,
+        channel: str = "telegram",
+        bot_id: int | str | None = None,
+        chat_id: int | str | None = None,
+        thread_id: int | None = None,
+        msg_id: int | None = None,
+        actor: str = "",
+        payload_hash: str | None = None,
+    ) -> ApprovalConsumeResult:
+        """Atomically validate and consume a bound issued approval in one transaction.
+
+        Guarantees via BEGIN IMMEDIATE + PRIMARY KEY / CAS predicates that at most
+        one caller wins (first_claim=True) across concurrent SQLite connections for
+        either the same callback_query_id or distinct callback_query_ids targeting
+        the same approval_id.
+        """
+        if verdict not in ("approve", "deny"):
+            return ApprovalConsumeResult(False, False, "invalid_verdict", "rejected", None)
+        if (
+            not isinstance(account, str) or not account
+            or not isinstance(callback_query_id, str) or not callback_query_id
+            or not isinstance(approval_id, str) or not approval_id
+        ):
+            return ApprovalConsumeResult(False, False, "invalid_input", "rejected", None)
+
+        now = time.time()
+        target_status = "approved" if verdict == "approve" else "denied"
+        with self._lock, self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            issued = self._db.execute(
+                "SELECT * FROM issued_approvals WHERE approval_id=?",
+                (approval_id,),
+            ).fetchone()
+            if issued is None:
+                return ApprovalConsumeResult(False, False, "unknown_approval", "unknown", None)
+
+            issued_dict = dict(issued)
+            if issued["account"] != account:
+                return ApprovalConsumeResult(False, False, "cross_account", "rejected", issued_dict)
+            if issued["channel"] != channel:
+                return ApprovalConsumeResult(False, False, "wrong_channel", "rejected", issued_dict)
+            if issued["bot_id"] is not None and (
+                bot_id is None or str(issued["bot_id"]) != str(bot_id)
+            ):
+                return ApprovalConsumeResult(False, False, "wrong_bot", "rejected", issued_dict)
+            if issued["chat_id"] is not None and (
+                chat_id is None or str(issued["chat_id"]) != str(chat_id)
+            ):
+                return ApprovalConsumeResult(False, False, "wrong_chat", "rejected", issued_dict)
+            if issued["thread_id"] is not None and issued["thread_id"] != thread_id:
+                return ApprovalConsumeResult(False, False, "wrong_thread", "rejected", issued_dict)
+            if issued["card_message_id"] is not None and (
+                msg_id is None or int(issued["card_message_id"]) != int(msg_id)
+            ):
+                return ApprovalConsumeResult(False, False, "wrong_message", "rejected", issued_dict)
+            if issued["payload_hash"] is not None and issued["payload_hash"] != payload_hash:
+                return ApprovalConsumeResult(
+                    False, False, "payload_mismatch", "rejected", issued_dict
+                )
+
+            if issued["status"] != "pending":
+                reason = (
+                    issued["status"]
+                    if issued["status"] in ("expired", "revoked")
+                    else "already_consumed"
+                )
+                return ApprovalConsumeResult(False, False, reason, issued["status"], issued_dict)
+
+            if now > float(issued["expires_at"]):
+                self._db.execute(
+                    "UPDATE issued_approvals SET status='expired'"
+                    " WHERE approval_id=? AND status='pending'",
+                    (approval_id,),
+                )
+                expired_row = self._db.execute(
+                    "SELECT * FROM issued_approvals WHERE approval_id=?",
+                    (approval_id,),
+                ).fetchone()
+                return ApprovalConsumeResult(
+                    False, False, "expired", "expired", dict(expired_row) if expired_row else issued_dict
+                )
+
+            existing_cb = self._db.execute(
+                "SELECT 1 FROM callbacks WHERE account=? AND callback_query_id=?",
+                (account, callback_query_id),
+            ).fetchone()
+            if existing_cb is not None:
+                return ApprovalConsumeResult(
+                    False, False, "duplicate_callback_id", issued["status"], issued_dict
+                )
+
+            existing_ap = self._db.execute(
+                "SELECT 1 FROM callbacks WHERE account=? AND approval_id=? LIMIT 1",
+                (account, approval_id),
+            ).fetchone()
+            if existing_ap is not None:
+                return ApprovalConsumeResult(
+                    False, False, "already_consumed", issued["status"], issued_dict
+                )
+
+            cur = self._db.execute(
+                "UPDATE issued_approvals"
+                " SET status=?, consumed_callback_id=?, consumed_at=?"
+                " WHERE approval_id=? AND account=? AND status='pending' AND expires_at >= ?",
+                (target_status, callback_query_id, now, approval_id, account, now),
+            )
+            if cur.rowcount != 1:
+                latest = self._db.execute(
+                    "SELECT * FROM issued_approvals WHERE approval_id=?",
+                    (approval_id,),
+                ).fetchone()
+                latest_dict = dict(latest) if latest else issued_dict
+                return ApprovalConsumeResult(
+                    False, False, "already_consumed", latest_dict["status"], latest_dict
+                )
+
+            self._db.execute(
+                "INSERT INTO callbacks (account, callback_query_id, approval_id,"
+                " verdict, ts, chat_id, thread_id, msg_id, actor, next_check)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (
+                    account,
+                    callback_query_id,
+                    approval_id,
+                    verdict,
+                    now,
+                    chat_id,
+                    thread_id,
+                    msg_id,
+                    actor,
+                    now,
+                ),
+            )
+            updated = self._db.execute(
+                "SELECT * FROM issued_approvals WHERE approval_id=?",
+                (approval_id,),
+            ).fetchone()
+            return ApprovalConsumeResult(
+                True, True, "ok", target_status, dict(updated) if updated else issued_dict
+            )
 
     def note_callback(
         self, account: str, callback_query_id: str, approval_id: str, verdict: str,

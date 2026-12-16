@@ -1,5 +1,7 @@
 {
-  "allowed_user_ids": [123456789],
+  "allowed_user_ids": [
+    123456789
+  ],
   "allowed_chat_ids": [],
   "state_file": "/var/lib/tg-muse-gateway/state.json",
   "inbox_dir": "/var/lib/tg-muse-inbox",
@@ -16,7 +18,8 @@
     "notify_on_wake": true,
     "parse_mode": "HTML",
     "ambient_max": 30,
-    "ambient_window_sec": 86400
+    "ambient_window_sec": 86400,
+    "allow_legacy_text_approvals": false
   },
   "accounts": [
     {
