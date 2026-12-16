@@ -22,9 +22,30 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import secrets
 from dataclasses import dataclass, field
 from typing import Any, Mapping
 from urllib.parse import urlsplit
+
+STATE_WAITING_APPROVAL = "WAITING_APPROVAL"
+STATE_APPROVAL_SUBMITTING = "APPROVAL_SUBMITTING"
+STATE_APPROVAL_CONFIRMED = "APPROVAL_CONFIRMED"
+STATE_APPROVAL_DENIED = "APPROVAL_DENIED"
+STATE_APPROVAL_EXPIRED = "APPROVAL_EXPIRED"
+STATE_APPROVAL_UNKNOWN = "APPROVAL_UNKNOWN"
+
+NATIVE_APPROVAL_STATES = frozenset(
+    {
+        STATE_WAITING_APPROVAL,
+        STATE_APPROVAL_SUBMITTING,
+        STATE_APPROVAL_CONFIRMED,
+        STATE_APPROVAL_DENIED,
+        STATE_APPROVAL_EXPIRED,
+        STATE_APPROVAL_UNKNOWN,
+    }
+)
+ALLOWED_NATIVE_DECISIONS = frozenset({"allow_once", "deny_once"})
+NATIVE_CALLBACK_RE = re.compile(r"^ma:([A-Za-z0-9_-]{16,40}):([ad])$")
 
 _CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\ud800-\udfff]")
 _BEARER_RE = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{6,}")
@@ -248,7 +269,9 @@ def _parse_approval_item(raw: Any, *, default_status: str = "unknown") -> Native
     if status == "unknown" and default_status in _ALLOWED_STATUSES:
         status = _normalize_status(default_status)
 
-    kind = _normalize_kind(raw.get("kind") or raw.get("type") or raw.get("category"))
+    kind = _normalize_kind(
+        raw.get("kind") or raw.get("approval_type") or raw.get("type") or raw.get("category")
+    )
     sensitive = _detect_sensitive_payment(raw, kind)
 
     # Extract host from allowlisted top-level or nested safe fields only.
@@ -403,6 +426,78 @@ def format_approval_notice(
             lines.append(f"说明：{reason}")
     lines.append("请打开 Muse App 或 https://muse.ai 网页端处理（网关当前为只读提醒，不会自动批准）。")
     return "\n".join(lines)
+
+
+def generate_callback_token() -> tuple[str, str]:
+    """Generate a short opaque Telegram callback token and its SHA-256 hex digest."""
+    token = secrets.token_urlsafe(18)  # 24 URL-safe chars; fits well within TG 64-byte cap
+    token_hash = hashlib.sha256(token.encode("ascii")).hexdigest()
+    return token, token_hash
+
+
+def hash_callback_token(token: str) -> str:
+    return hashlib.sha256(str(token).encode("ascii", "ignore")).hexdigest()
+
+
+def parse_native_callback_data(data: str) -> tuple[str, str] | None:
+    """Parse ``ma:<opaque-token>:a|d`` into ``(token, 'allow_once'|'deny_once')``."""
+    if not isinstance(data, str):
+        return None
+    m = NATIVE_CALLBACK_RE.fullmatch(data.strip())
+    if not m:
+        return None
+    token, action = m.group(1), m.group(2)
+    return token, ("allow_once" if action == "a" else "deny_once")
+
+
+def format_native_approval_card(
+    record: NativeApprovalRecord | Mapping[str, Any],
+    *,
+    account: str,
+    callback_token: str,
+) -> tuple[str, dict[str, Any]]:
+    """Render an interactive sanitized Telegram native approval card.
+
+    Payment/checkout approvals never expose an inline Allow button on Telegram
+    (only Deny + reminder to review on Muse App/Web), preventing blind payment
+    approvals without full official UI verification.
+    """
+    if isinstance(record, Mapping):
+        kind = _normalize_kind(record.get("kind"))
+        sensitive = bool(record.get("is_sensitive_payment"))
+        display_name = redact_approval_text(str(record.get("display_name") or ""), max_chars=120)
+        host = _safe_host(record.get("host"))
+        reason = redact_approval_text(str(record.get("reason") or ""), max_chars=240)
+    else:
+        kind = record.kind
+        sensitive = record.is_sensitive_payment
+        display_name = record.display_name
+        host = record.host
+        reason = record.reason
+
+    safe_account = redact_approval_text(account, max_chars=64) or "Muse"
+    lines = [f"🔐 Muse「{safe_account}」原生审批请求"]
+    if sensitive:
+        lines.append("类别：涉及支付/结账或敏感授权（详情已脱敏）")
+        lines.append("出于安全策略，支付类审批不在 Telegram 提供一键允许，请在 Muse App/Web 核对后处理，或点击下方拒绝。")
+        buttons = [[{"text": "❌ 拒绝", "callback_data": f"ma:{callback_token}:d"}]]
+    else:
+        if kind != "unknown":
+            lines.append(f"类别：{kind}")
+        if display_name:
+            lines.append(f"事项：{display_name}")
+        if host:
+            lines.append(f"目标主机：{host}")
+        if reason:
+            lines.append(f"说明：{reason}")
+        lines.append("请选择处理方式（单次消费，仅对本次请求有效）：")
+        buttons = [
+            [
+                {"text": "✅ 仅此次允许", "callback_data": f"ma:{callback_token}:a"},
+                {"text": "❌ 拒绝", "callback_data": f"ma:{callback_token}:d"},
+            ]
+        ]
+    return "\n".join(lines), {"inline_keyboard": buttons}
 
 
 @dataclass

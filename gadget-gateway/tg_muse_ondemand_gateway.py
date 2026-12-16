@@ -56,8 +56,21 @@ from muse_delivery import (
     TaskStore,
     TurnView,
 )
-from muse_native_approvals import format_approval_notice
+from muse_artifacts import ArtifactStore, deliver_telegram_artifact
+from muse_native_approvals import (
+    STATE_APPROVAL_CONFIRMED,
+    STATE_APPROVAL_DENIED,
+    STATE_APPROVAL_EXPIRED,
+    format_approval_notice,
+    format_native_approval_card,
+    parse_native_callback_data,
+)
 from muse_turn_driver import TurnDriver
+from muse_web_bridge import (
+    capture_browser_screenshot,
+    list_native_approvals,
+    submit_native_approval,
+)
 from muse_web_wake import wake_vm, wake_profile
 from runtime_lease import (
     DEFAULT_SESSION_LEASE_TTL_SEC,
@@ -315,6 +328,8 @@ class AccountConfig:
     allowed_chats: set[int] | None = None
     allow_legacy_text_approvals: bool | None = None
     notify_native_approvals: bool | None = None
+    enable_native_approvals: bool | None = None
+    enable_browser_screenshots: bool | None = None
 
     def get_start_cmd(self) -> list[str]:
         return self.start_cmd or ["systemctl", "start", self.systemd_unit]
@@ -349,6 +364,8 @@ class GatewayConfig:
     inbox_group: str | None = None
     allow_legacy_text_approvals: bool = False
     notify_native_approvals: bool = False
+    enable_native_approvals: bool = False
+    enable_browser_screenshots: bool = False
 
 
 def sanitize_inbox_filename(raw: str, fallback: str = "file.bin", max_len: int = 96) -> str:
@@ -460,6 +477,18 @@ def load_config(path: str | Path, *, check_permissions: bool = True) -> GatewayC
             defaults.get("notify_native_approvals", False),
         )
     )
+    global_enable_native_approvals = bool(
+        raw.get(
+            "enable_native_approvals",
+            defaults.get("enable_native_approvals", False),
+        )
+    )
+    global_enable_browser_screenshots = bool(
+        raw.get(
+            "enable_browser_screenshots",
+            defaults.get("enable_browser_screenshots", False),
+        )
+    )
     accounts: list[AccountConfig] = []
     names: set[str] = set()
     tokens: set[str] = set()
@@ -531,6 +560,8 @@ def load_config(path: str | Path, *, check_permissions: bool = True) -> GatewayC
             cookie_files.add(norm_cookie)
         item_legacy = item.get("allow_legacy_text_approvals")
         item_notify_native = item.get("notify_native_approvals")
+        item_enable_native = item.get("enable_native_approvals")
+        item_enable_screen = item.get("enable_browser_screenshots")
         accounts.append(
             AccountConfig(
                 name=name,
@@ -579,6 +610,12 @@ def load_config(path: str | Path, *, check_permissions: bool = True) -> GatewayC
                 allow_legacy_text_approvals=None if item_legacy is None else bool(item_legacy),
                 notify_native_approvals=(
                     None if item_notify_native is None else bool(item_notify_native)
+                ),
+                enable_native_approvals=(
+                    None if item_enable_native is None else bool(item_enable_native)
+                ),
+                enable_browser_screenshots=(
+                    None if item_enable_screen is None else bool(item_enable_screen)
                 ),
                 start_cmd=item.get("start_cmd"),
                 stop_cmd=item.get("stop_cmd"),
@@ -632,6 +669,8 @@ def load_config(path: str | Path, *, check_permissions: bool = True) -> GatewayC
         inbox_group=raw.get("inbox_group") or None,
         allow_legacy_text_approvals=global_legacy_approvals,
         notify_native_approvals=global_notify_native_approvals,
+        enable_native_approvals=global_enable_native_approvals,
+        enable_browser_screenshots=global_enable_browser_screenshots,
     )
 
 
@@ -1581,6 +1620,10 @@ class Gateway:
         self.lease_store = RuntimeLeaseStore(
             default_lease_db_path(cfg.turn_db), turn_db_path=cfg.turn_db
         )
+        self.artifact_store = ArtifactStore(Path(cfg.inbox_dir) / "_artifacts")
+        self._list_native_approvals = list_native_approvals
+        self._submit_native_approval = submit_native_approval
+        self._capture_browser_screenshot = capture_browser_screenshot
         self.session_locks: dict[str, asyncio.Lock] = {}
         self._callback_claims: dict[tuple[str, str], str] = {}
         self._handler_tasks: set[asyncio.Task] = set()
@@ -1791,23 +1834,97 @@ class Gateway:
             return bool(rt.cfg.notify_native_approvals)
         return bool(self.cfg.notify_native_approvals)
 
+    def _native_approvals_enabled(self, rt: AccountRuntime) -> bool:
+        if rt.cfg.enable_native_approvals is not None:
+            return bool(rt.cfg.enable_native_approvals)
+        return bool(self.cfg.enable_native_approvals)
+
+    def _browser_screenshots_enabled(self, rt: AccountRuntime) -> bool:
+        if rt.cfg.enable_browser_screenshots is not None:
+            return bool(rt.cfg.enable_browser_screenshots)
+        return bool(self.cfg.enable_browser_screenshots)
+
+    async def _send_native_approval_card_or_notice(
+        self,
+        rt: AccountRuntime,
+        rec: dict[str, Any],
+        *,
+        chat_id: int,
+        thread_id: int | None,
+        reply_to: int | None,
+        turn_id: str | None = None,
+        session_id: str | None = None,
+    ) -> None:
+        if self._native_approvals_enabled(rt):
+            aid = str(rec.get("approval_id") or "").strip()
+            rhash = str(rec.get("request_hash") or "").strip()
+            if aid and rhash:
+                exp_ms = rec.get("expires_at_ms")
+                exp_sec = (float(exp_ms) / 1000.0) if isinstance(exp_ms, (int, float)) and exp_ms > 0 else None
+                summary = format_approval_notice(rec, account=rt.cfg.name)
+                _row, created, raw_token = self.store.upsert_native_approval(
+                    account=rt.cfg.name,
+                    native_approval_id=aid,
+                    request_hash=rhash,
+                    sanitized_summary=summary,
+                    channel="telegram",
+                    turn_id=turn_id,
+                    session_id=session_id,
+                    expires_at=exp_sec,
+                    is_sensitive_payment=bool(rec.get("is_sensitive_payment")),
+                )
+                if created and raw_token:
+                    card_text, markup = format_native_approval_card(
+                        rec, account=rt.cfg.name, callback_token=raw_token
+                    )
+                    sent = await rt.tg.send_message(
+                        chat_id,
+                        card_text,
+                        reply_to_message_id=reply_to,
+                        thread_id=thread_id,
+                        reply_markup=markup,
+                    )
+                    msg_id = sent.get("message_id") if isinstance(sent, dict) else None
+                    if isinstance(msg_id, int):
+                        self.store.bind_native_approval_card(
+                            rt.cfg.name,
+                            aid,
+                            chat_id=chat_id,
+                            thread_id=thread_id,
+                            message_id=msg_id,
+                        )
+                return
+
+        notice = format_approval_notice(rec, account=rt.cfg.name)
+        await rt.tg.send_message(
+            chat_id,
+            notice,
+            reply_to_message_id=reply_to,
+            thread_id=thread_id,
+        )
+
     def _make_approval_callback(
         self,
         rt: AccountRuntime,
         chat_id: int,
         thread_id: int | None,
         reply_to: int | None,
+        *,
+        turn_id: str | None = None,
+        session_id: str | None = None,
     ):
-        if not self._native_approval_notices_enabled(rt):
+        if not self._native_approval_notices_enabled(rt) and not self._native_approvals_enabled(rt):
             return None
 
         async def _notify(rec: dict[str, Any]) -> None:
-            notice = format_approval_notice(rec, account=rt.cfg.name)
-            await rt.tg.send_message(
-                chat_id,
-                notice,
-                reply_to_message_id=reply_to,
+            await self._send_native_approval_card_or_notice(
+                rt,
+                rec,
+                chat_id=chat_id,
                 thread_id=thread_id,
+                reply_to=reply_to,
+                turn_id=turn_id,
+                session_id=session_id,
             )
 
         return _notify
@@ -2140,14 +2257,120 @@ class Gateway:
             return True
 
         if base_cmd == "/sleep":
-            if rt.in_flight > 0:
+            pending_native = self.store.list_pending_native_approvals(rt.cfg.name)
+            if rt.in_flight > 0 or pending_native:
                 await rt.tg.send_message(
-                    chat_id, "⏳ 当前还有回复在进行中，结束后会自动休眠。", reply_to_message_id=reply_to, thread_id=thread_id
+                    chat_id,
+                    "⏳ 当前还有回复或待处理原生审批进行中，完成后再休眠。",
+                    reply_to_message_id=reply_to,
+                    thread_id=thread_id,
                 )
             else:
                 stopped = await rt.sleep_now(reason="manual /sleep")
                 reply = "💤 已立即休眠，已断开 Muse 连接。" if stopped else "💤 本来就处于休眠状态。"
                 await rt.tg.send_message(chat_id, reply, reply_to_message_id=reply_to, thread_id=thread_id)
+            return True
+
+        if base_cmd == "/approvals":
+            if not self._native_approvals_enabled(rt) and not self._native_approval_notices_enabled(rt):
+                await rt.tg.send_message(
+                    chat_id,
+                    "当前未启用原生审批查询（enable_native_approvals / notify_native_approvals 均为 false）。",
+                    reply_to_message_id=reply_to,
+                    thread_id=thread_id,
+                )
+                return True
+            if not rt.cfg.web_wake_profile or not rt.cfg.web_wake_vm_sha256:
+                await rt.tg.send_message(
+                    chat_id,
+                    "⚠️ 当前账号未配置隔离 Web Profile，无法查询原生审批列表。",
+                    reply_to_message_id=reply_to,
+                    thread_id=thread_id,
+                )
+                return True
+            res = await self._list_native_approvals(
+                rt.cfg.name, rt.cfg.web_wake_profile, rt.cfg.web_wake_vm_sha256
+            )
+            if not res.get("ok"):
+                code = str(res.get("code") or "unavailable")
+                msg_text = (
+                    "💤 Muse VM 当前处于休眠状态（/approvals 默认不自动唤醒）。"
+                    if code == "vm_sleeping"
+                    else f"⚠️ 无法获取原生审批列表（{code}）。"
+                )
+                await rt.tg.send_message(chat_id, msg_text, reply_to_message_id=reply_to, thread_id=thread_id)
+                return True
+            pending_items = res.get("pending") or []
+            self.store.sync_native_approval_snapshot(
+                rt.cfg.name,
+                [str(item.get("approval_id") or "") for item in pending_items if isinstance(item, dict)],
+            )
+            if not pending_items:
+                await rt.tg.send_message(
+                    chat_id, "✅ 当前没有待处理的 Muse 原生审批。", reply_to_message_id=reply_to, thread_id=thread_id
+                )
+                return True
+            for item in pending_items[:5]:
+                if isinstance(item, dict):
+                    await self._send_native_approval_card_or_notice(
+                        rt, item, chat_id=chat_id, thread_id=thread_id, reply_to=reply_to
+                    )
+            return True
+
+        if base_cmd == "/screen":
+            if not self._browser_screenshots_enabled(rt):
+                await rt.tg.send_message(
+                    chat_id,
+                    "当前未启用云端浏览器截图（enable_browser_screenshots=false）。",
+                    reply_to_message_id=reply_to,
+                    thread_id=thread_id,
+                )
+                return True
+            if not rt.cfg.web_wake_profile or not rt.cfg.web_wake_vm_sha256:
+                await rt.tg.send_message(
+                    chat_id,
+                    "⚠️ 当前账号未配置隔离 Web Profile，无法获取云端浏览器截图。",
+                    reply_to_message_id=reply_to,
+                    thread_id=thread_id,
+                )
+                return True
+            parts = cmd.split()
+            task_arg = parts[1].strip() if len(parts) >= 2 else None
+            turn_tag = f"screen-{int(time.time())}-{msg_id or 0}"
+            artifact, meta = await self._capture_browser_screenshot(
+                rt.cfg.name,
+                rt.cfg.web_wake_profile,
+                rt.cfg.web_wake_vm_sha256,
+                artifact_store=self.artifact_store,
+                channel="telegram",
+                turn_id=turn_tag,
+                session_id=rt.resolve_session_id(chat_id, thread_id),
+                task_id=task_arg,
+            )
+            if artifact is None:
+                code = str(meta.get("code") or "unavailable")
+                if code == "vm_sleeping":
+                    err_msg = "💤 Muse VM 当前处于休眠状态（/screen 默认不唤醒休眠 VM）。"
+                elif code == "no_active_browser_task":
+                    err_msg = "🌐 当前没有活跃的 Muse 云端浏览器任务画面。"
+                else:
+                    err_msg = f"⚠️ 暂未获取到云端浏览器截图（{code}）。"
+                await rt.tg.send_message(chat_id, err_msg, reply_to_message_id=reply_to, thread_id=thread_id)
+                return True
+            caption = (
+                f"🖥 Muse「{rt.cfg.name}」云端浏览器截图 "
+                f"({artifact.width}×{artifact.height})"
+            )
+            await deliver_telegram_artifact(
+                rt.tg,
+                self.store,
+                self.artifact_store,
+                artifact,
+                chat_id=chat_id,
+                thread_id=thread_id,
+                reply_to_message_id=reply_to,
+                caption=caption,
+            )
             return True
 
         if base_cmd == "/new":
@@ -2579,7 +2802,8 @@ class Gateway:
                                 no_event_stale_sec=self.cfg.no_event_stale_sec,
                                 turn_max_sec=self.cfg.turn_max_sec,
                                 on_approval=self._make_approval_callback(
-                                    rt, chat_id, thread_id, reply_to
+                                    rt, chat_id, thread_id, reply_to,
+                                    turn_id=turn_id, session_id=session_id,
                                 ),
                                 lease_store=self.lease_store,
                             )
@@ -2675,6 +2899,120 @@ class Gateway:
                 rt.in_flight -= 1
                 rt.last_active_at = time.monotonic()
 
+    async def _process_native_approval_callback(
+        self,
+        rt: AccountRuntime,
+        cq: dict[str, Any],
+        callback_token: str,
+        decision: str,
+        *,
+        upd_id: int | None = None,
+    ) -> None:
+        """Handle ``ma:<opaque-token>:a|d`` native Muse approval callback.
+
+        Runs strictly outside ``_process_message`` and never acquires an
+        originating session lock, avoiding deadlock when a turn is paused on
+        approval. Single-use atomic CAS prevents duplicate/cross-card replay.
+        """
+        cq_id = cq.get("id")
+        origin = cq.get("message") or {}
+        chat = origin.get("chat") or {}
+        chat_id = chat.get("id")
+        msg_id = origin.get("message_id")
+        thread_id = origin.get("message_thread_id")
+        actor = (cq.get("from") or {}).get("id")
+
+        if not self._native_approvals_enabled(rt):
+            if cq_id:
+                await rt.tg.answer_callback_query(
+                    cq_id, "当前未启用原生审批提交（enable_native_approvals=false）", show_alert=True
+                )
+            self._confirm_update(rt.cfg.name, upd_id)
+            return
+
+        if not cq_id or chat_id is None or not rt.cfg.web_wake_profile or not rt.cfg.web_wake_vm_sha256:
+            if cq_id:
+                await rt.tg.answer_callback_query(cq_id, "原生审批上下文或隔离 Profile 缺失", show_alert=True)
+            self._confirm_update(rt.cfg.name, upd_id)
+            return
+
+        rec, status_code = self.store.claim_native_approval_decision(
+            account=rt.cfg.name,
+            callback_token=callback_token,
+            chat_id=chat_id,
+            thread_id=thread_id,
+            message_id=msg_id,
+            decision=decision,
+            actor_id=actor if actor is not None else "unknown",
+        )
+        self._confirm_update(rt.cfg.name, upd_id)
+
+        if status_code != "claimed" or rec is None:
+            reason_map = {
+                "not_found": "未找到对应的审批记录或已失效",
+                "chat_mismatch": "审批卡片与当前会话不匹配",
+                "thread_mismatch": "审批卡片与当前话题不匹配",
+                "message_mismatch": "审批卡片消息不匹配",
+                "payment_allow_blocked": "支付类审批不允许在 Telegram 一键允许，请在 Muse 官方端处理",
+                "expired": "该审批请求已过期",
+            }
+            notice = reason_map.get(status_code, f"该审批已处理或正在处理（{status_code}）")
+            await rt.tg.answer_callback_query(cq_id, notice, show_alert=True)
+            if status_code in ("expired",) or status_code.startswith("already_"):
+                if msg_id is not None:
+                    await rt.tg.clear_inline_keyboard(chat_id, msg_id)
+            return
+
+        await rt.tg.answer_callback_query(
+            cq_id,
+            "⏳ 正在向 Muse 提交允许…" if decision == "allow_once" else "⏳ 正在向 Muse 提交拒绝…",
+        )
+        if msg_id is not None:
+            await rt.tg.clear_inline_keyboard(chat_id, msg_id)
+
+        native_id = str(rec["native_approval_id"])
+        try:
+            result = await self._submit_native_approval(
+                rt.cfg.name,
+                rt.cfg.web_wake_profile,
+                rt.cfg.web_wake_vm_sha256,
+                native_id,
+                decision,
+            )
+            outcome = str(result.get("outcome") or ("accepted" if result.get("ok") else "unknown"))
+            remote_status = str(result.get("remote_status") or "")
+            err = str(result.get("code") or "")
+        except Exception as exc:
+            outcome = "unknown"
+            remote_status = ""
+            err = type(exc).__name__
+
+        final_row = self.store.finalize_native_approval_decision(
+            rt.cfg.name,
+            native_id,
+            outcome=outcome,
+            remote_status=remote_status,
+            error=err,
+        )
+        final_state = (final_row or {}).get("state", "APPROVAL_UNKNOWN")
+        if final_state == STATE_APPROVAL_CONFIRMED:
+            reply_text = f"✅ Muse「{rt.cfg.name}」已确认允许该审批请求。"
+        elif final_state == STATE_APPROVAL_DENIED:
+            reply_text = f"❌ Muse「{rt.cfg.name}」已确认拒绝该审批请求。"
+        elif final_state == STATE_APPROVAL_EXPIRED:
+            reply_text = f"⌛ Muse「{rt.cfg.name}」该审批请求已过期，无法执行。"
+        else:
+            reply_text = (
+                f"⚠️ Muse「{rt.cfg.name}」审批提交结果未知（{err or 'unknown'}）。"
+                "为防重复执行，网关未自动重试，请在 Muse App/Web 核实状态。"
+            )
+        await rt.tg.send_message(
+            chat_id,
+            reply_text,
+            reply_to_message_id=msg_id,
+            thread_id=thread_id,
+        )
+
     async def _process_callback(
         self, rt: AccountRuntime, cq: dict[str, Any], upd_id: int | None = None
     ) -> None:
@@ -2703,6 +3041,13 @@ class Gateway:
             if cq_id:
                 await rt.tg.answer_callback_query(cq_id, "无权操作", show_alert=True)
             self._confirm_update(rt.cfg.name, upd_id)
+            return
+
+        native_parsed = parse_native_callback_data(data)
+        if native_parsed is not None:
+            await self._process_native_approval_callback(
+                rt, cq, native_parsed[0], native_parsed[1], upd_id=upd_id
+            )
             return
 
         match = re.match(r"^(approve|deny)[:/](.+)$", data)
@@ -2987,7 +3332,8 @@ class Gateway:
                 no_event_stale_sec=self.cfg.no_event_stale_sec,
                 turn_max_sec=self.cfg.turn_max_sec,
                 on_approval=self._make_approval_callback(
-                    rt, chat_id, thread_id, None
+                    rt, chat_id, thread_id, None,
+                    turn_id=turn_id, session_id=row.get("session_id"),
                 ),
                 lease_store=self.lease_store,
             )
