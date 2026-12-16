@@ -28,6 +28,8 @@ P0：源码审计与技术可行性验证。
 - 执行 Python 语法检查：`telegram-bridge`、`gadget-gateway`、`custom-connectors`、`tests` 全部通过 `compileall`。
 - 执行 Gadget Gateway 测试基线：56 项全部通过。
 - 执行桥接层测试基线：39 项中 10 项通过、6 项失败、23 项错误。失败集中于 Windows 环境缺少 `fcntl`、测试调用 WSL 失败及 POSIX 文件权限断言；不是本次改动引入。完整输出保存于本机会话工具输出目录。
+- 通过 GitHub API 核实基线提交 `3397234` 的 CI 为 `completed/success`。
+- 检查 Linux 隔离环境：Docker CLI 已安装但 daemon 未运行；WSL 仅存在已停止的 `docker-desktop`，不能执行 Linux 测试。
 
 ## 正在执行
 
