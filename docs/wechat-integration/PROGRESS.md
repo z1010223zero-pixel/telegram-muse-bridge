@@ -34,8 +34,10 @@ P0 已完成源码审计与技术路线确认；进入 P1 协议层与渠道账�
 ## 正在执行
 
 - Agent A/B/C/D/E 全部完成，主 Agent 已交叉核验关键版本、commit、LICENSE、协议字段、授权顺序与现有核心边界。
-- P0 文档已完成：`RESEARCH.md`、`ARCHITECTURE.md`、`CAPABILITY_MATRIX.md`、`SECURITY_REVIEW.md`、`TEST_REPORT.md`。
+- P0 文档已完成：`RESEARCH.md`、`ARCHITECTURE.md`、`CAPABILITY_MATRIX.md`、`SECURITY_REVIEW.md`、`TEST_REPORT.md`、`DEPLOYMENT.md`、`ROLLBACK.md`。
 - 确定最小改造路径：新增 Python iLink 协议层与渠道账本，复用现有 `TurnDriver/Notifier`、SQLite turn ledger、Muse socket 和唤醒逻辑。
+- Agent F 在独立 worktree `worktrees/wechat-ilink-client` 实现 iLink 协议客户端、凭据/游标持久化与离线测试。
+- Agent G 在独立 worktree `worktrees/wechat-channel-store` 实现渠道模型、加性 SQLite 迁移、入站 journal、出站投递账本与备份测试。
 
 ## 实际测试证据
 
@@ -70,10 +72,11 @@ PYTHONPATH=gadget-gateway python3 gadget-gateway/tests/test_socket_io.py
 
 ## 下一步
 
-1. 创建隔离 worktree，并行开发 iLink 协议层与 SQLite 渠道账本。
-2. 实现微信 adapter/notifier，并接入现有 Gateway 的共享 turn 编排。
-3. 完成离线故障注入与 Telegram 回归后，准备真实扫码入口。
-4. 在用户扫码与授权后推进 P1 真实端到端闭环。
+1. 完成并审查 Agent F/G 的独立 worktree 产物，合入渠道模型、iLink 客户端与账本。
+2. 实现微信 adapter/notifier、QR login CLI 与 Gateway 入站/出站集成。
+3. 完成共享账号唤醒聚合、会话隔离、命令、burst merge、幂等恢复与 context-token 补发。
+4. 完成离线故障注入与 Telegram 回归后，准备真实扫码入口。
+5. 在用户扫码与授权后推进 P1 真实端到端闭环。
 
 ## 提交记录
 
