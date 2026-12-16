@@ -43,6 +43,7 @@ being silently papered over.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -54,6 +55,9 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable
+
+from channel_models import DeliveryStatus, InboundEventStatus, legacy_int_id
+from channel_store import backup_database
 
 log = logging.getLogger("tg_muse_gateway.delivery")
 
@@ -388,78 +392,141 @@ class TurnView:
 # Durable ledger
 # ---------------------------------------------------------------------------
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS turns (
-    turn_id           TEXT PRIMARY KEY,
-    account           TEXT NOT NULL,
-    session_id        TEXT,
-    session_key       TEXT NOT NULL,
-    chat_id           INTEGER NOT NULL,
-    thread_id         INTEGER,
-    user_tg_msg_id    INTEGER,
-    muse_user_msg_ids TEXT NOT NULL DEFAULT '',
-    submit_state      TEXT NOT NULL DEFAULT 'pending',
-    status            TEXT NOT NULL DEFAULT 'submitting',
-    task_id           TEXT,
-    task_result       TEXT,
-    activity_text     TEXT,
-    reply_text        TEXT NOT NULL DEFAULT '',
-    delivered_msgs    TEXT NOT NULL DEFAULT '',
-    delivered_tg_ids  TEXT NOT NULL DEFAULT '',
-    meta              TEXT NOT NULL DEFAULT '{}',
-    created_at        REAL NOT NULL,
-    updated_at        REAL NOT NULL,
-    last_event_at     REAL
-);
-CREATE INDEX IF NOT EXISTS idx_turns_open ON turns(account, status);
-CREATE TABLE IF NOT EXISTS turn_events (
-    id      INTEGER PRIMARY KEY AUTOINCREMENT,
-    turn_id TEXT NOT NULL,
-    ts      REAL NOT NULL,
-    kind    TEXT NOT NULL,
-    detail  TEXT NOT NULL DEFAULT ''
-);
-CREATE INDEX IF NOT EXISTS idx_turn_events ON turn_events(turn_id, id);
-CREATE TABLE IF NOT EXISTS delivered_messages (
-    account      TEXT NOT NULL,
-    muse_msg_id  TEXT NOT NULL,
-    turn_id      TEXT NOT NULL,
-    ts           REAL NOT NULL,
-    PRIMARY KEY (account, muse_msg_id)
-);
-CREATE TABLE IF NOT EXISTS subscription_gaps (
-    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    account    TEXT NOT NULL,
-    session_id TEXT,
-    started_at REAL NOT NULL,
-    ended_at   REAL,
-    reason     TEXT NOT NULL DEFAULT ''
-);
-CREATE TABLE IF NOT EXISTS turn_replies (
-    account     TEXT NOT NULL,
-    turn_id     TEXT NOT NULL,
-    muse_msg_id TEXT NOT NULL,
-    text        TEXT NOT NULL DEFAULT '',
-    done        INTEGER NOT NULL DEFAULT 0,
-    updated_at  REAL NOT NULL,
-    PRIMARY KEY (account, muse_msg_id)
-);
-CREATE INDEX IF NOT EXISTS idx_turn_replies_turn ON turn_replies(turn_id);
-CREATE TABLE IF NOT EXISTS processed_updates (
-    account TEXT NOT NULL,
-    upd_id  INTEGER NOT NULL,
-    ts      REAL NOT NULL,
-    PRIMARY KEY (account, upd_id)
-);
-CREATE TABLE IF NOT EXISTS callbacks (
-    account           TEXT NOT NULL,
-    callback_query_id TEXT NOT NULL,
-    approval_id       TEXT NOT NULL DEFAULT '',
-    verdict           TEXT NOT NULL DEFAULT '',
-    ts                REAL NOT NULL,
-    PRIMARY KEY (account, callback_query_id)
-);
-"""
+SCHEMA_VERSION = 1
+SCHEMA_STATEMENTS = (
+    """
+    CREATE TABLE IF NOT EXISTS turns (
+        turn_id             TEXT PRIMARY KEY,
+        account             TEXT NOT NULL,
+        channel             TEXT NOT NULL DEFAULT 'telegram',
+        external_chat_id    TEXT,
+        external_message_id TEXT,
+        session_id          TEXT,
+        session_key         TEXT NOT NULL,
+        chat_id             INTEGER NOT NULL,
+        thread_id           INTEGER,
+        user_tg_msg_id      INTEGER,
+        muse_user_msg_ids   TEXT NOT NULL DEFAULT '',
+        submit_state        TEXT NOT NULL DEFAULT 'pending',
+        status              TEXT NOT NULL DEFAULT 'submitting',
+        task_id             TEXT,
+        task_result         TEXT,
+        activity_text       TEXT,
+        reply_text          TEXT NOT NULL DEFAULT '',
+        delivered_msgs      TEXT NOT NULL DEFAULT '',
+        delivered_tg_ids    TEXT NOT NULL DEFAULT '',
+        meta                TEXT NOT NULL DEFAULT '{}',
+        created_at          REAL NOT NULL,
+        updated_at          REAL NOT NULL,
+        last_event_at       REAL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_turns_open ON turns(account, status)",
+    """
+    CREATE TABLE IF NOT EXISTS turn_events (
+        id      INTEGER PRIMARY KEY AUTOINCREMENT,
+        turn_id TEXT NOT NULL,
+        ts      REAL NOT NULL,
+        kind    TEXT NOT NULL,
+        detail  TEXT NOT NULL DEFAULT ''
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_turn_events ON turn_events(turn_id, id)",
+    """
+    CREATE TABLE IF NOT EXISTS delivered_messages (
+        account      TEXT NOT NULL,
+        muse_msg_id  TEXT NOT NULL,
+        turn_id      TEXT NOT NULL,
+        ts           REAL NOT NULL,
+        PRIMARY KEY (account, muse_msg_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS subscription_gaps (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        account    TEXT NOT NULL,
+        session_id TEXT,
+        started_at REAL NOT NULL,
+        ended_at   REAL,
+        reason     TEXT NOT NULL DEFAULT ''
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS turn_replies (
+        account     TEXT NOT NULL,
+        turn_id     TEXT NOT NULL,
+        muse_msg_id TEXT NOT NULL,
+        text        TEXT NOT NULL DEFAULT '',
+        done        INTEGER NOT NULL DEFAULT 0,
+        updated_at  REAL NOT NULL,
+        PRIMARY KEY (account, muse_msg_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_turn_replies_turn ON turn_replies(turn_id)",
+    """
+    CREATE TABLE IF NOT EXISTS processed_updates (
+        account TEXT NOT NULL,
+        upd_id  INTEGER NOT NULL,
+        ts      REAL NOT NULL,
+        PRIMARY KEY (account, upd_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS callbacks (
+        account           TEXT NOT NULL,
+        callback_query_id TEXT NOT NULL,
+        approval_id       TEXT NOT NULL DEFAULT '',
+        verdict           TEXT NOT NULL DEFAULT '',
+        ts                REAL NOT NULL,
+        PRIMARY KEY (account, callback_query_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+        version    INTEGER PRIMARY KEY,
+        applied_at REAL NOT NULL,
+        checksum   TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS inbound_events (
+        channel            TEXT NOT NULL,
+        account            TEXT NOT NULL,
+        external_event_id  TEXT NOT NULL,
+        external_message_id TEXT,
+        cursor             TEXT,
+        payload_json       TEXT NOT NULL DEFAULT '{}',
+        status             TEXT NOT NULL DEFAULT 'pending',
+        created_at         REAL NOT NULL,
+        updated_at         REAL NOT NULL,
+        PRIMARY KEY (channel, account, external_event_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_inbound_pending"
+    " ON inbound_events(status, created_at)",
+    """
+    CREATE TABLE IF NOT EXISTS outbound_deliveries (
+        channel         TEXT NOT NULL,
+        account         TEXT NOT NULL,
+        destination     TEXT NOT NULL,
+        muse_msg_id     TEXT,
+        turn_id         TEXT,
+        idempotency_key TEXT NOT NULL,
+        chunk_index     INTEGER NOT NULL DEFAULT 0,
+        status          TEXT NOT NULL DEFAULT 'pending',
+        attempts        INTEGER NOT NULL DEFAULT 0,
+        last_error      TEXT NOT NULL DEFAULT '',
+        created_at      REAL NOT NULL,
+        updated_at      REAL NOT NULL,
+        PRIMARY KEY (channel, account, destination, idempotency_key, chunk_index)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_outbound_pending"
+    " ON outbound_deliveries(status, created_at)",
+)
+SCHEMA_CHECKSUM = hashlib.sha256("\n".join(SCHEMA_STATEMENTS).encode("utf-8")).hexdigest()
+OUTBOUND_STATUSES = frozenset(status.value for status in DeliveryStatus)
+INBOUND_STATUSES = frozenset(status.value for status in InboundEventStatus)
 
 OPEN_STATUSES = ("submitting", "submitted", "resumed", "unknown", "running")
 ACTIVE_STATUSES = ("submitting", "submitted", "resumed", "running")
@@ -484,6 +551,20 @@ class StaleCallbackClaim(Exception):
     """An expired dispatcher was superseded before it could create a turn."""
 
 
+class LegacyIdCollision(Exception):
+    """Two different external IDs produced the same legacy integer projection."""
+
+
+def _ensure_private_database_file(path: str) -> None:
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    os.close(fd)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        # Windows does not expose POSIX mode bits.
+        pass
+
+
 def submit_outcome(state: str | None, status: str | None) -> str:
     """Require positive evidence for retry; contradictions never justify replay."""
     delivered = status in ("submitted", "running", "resumed", "finished", "empty")
@@ -503,27 +584,56 @@ class TaskStore:
         self.path = str(path)
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
+        if self.path != ":memory:":
+            _ensure_private_database_file(self.path)
         self._db = sqlite3.connect(self.path, check_same_thread=False)
         self._db.row_factory = sqlite3.Row
-        with self._lock:
-            self._db.executescript(SCHEMA)
-            with self._db:
-                self._db.execute("BEGIN IMMEDIATE")  # serialize column inspection/ALTERs across upgraders
-                self._migrate()
+        try:
+            with self._lock:
+                # DDL, column inspection, version stamping and migration metadata
+                # commit atomically.  A failed upgrade leaves the old DB intact.
+                self._db.execute("BEGIN IMMEDIATE")
                 try:
-                    os.chmod(self.path, 0o600)
-                except OSError:
-                    pass
+                    self._migrate()
+                    self._db.commit()
+                except Exception:
+                    self._db.rollback()
+                    raise
+        except Exception:
+            self._db.close()
+            raise
 
     def _migrate(self) -> None:
-        """Add columns introduced after a ledger was first created."""
+        """Upgrade an unversioned Telegram ledger to the channel-aware schema."""
+        version = int(self._db.execute("PRAGMA user_version").fetchone()[0])
+        if version > SCHEMA_VERSION:
+            raise RuntimeError(
+                f"ledger schema version {version} is newer than supported {SCHEMA_VERSION}"
+            )
+        if version == SCHEMA_VERSION:
+            return
+
+        for statement in SCHEMA_STATEMENTS:
+            self._db.execute(statement)
+
         cols = {row[1] for row in self._db.execute("PRAGMA table_info(turns)")}
-        if "task_id" not in cols:
-            self._db.execute("ALTER TABLE turns ADD COLUMN task_id TEXT")
+        for col, decl in (
+            ("task_id", "TEXT"),
+            ("channel", "TEXT NOT NULL DEFAULT 'telegram'"),
+            ("external_chat_id", "TEXT"),
+            ("external_message_id", "TEXT"),
+        ):
+            if col not in cols:
+                self._db.execute(f"ALTER TABLE turns ADD COLUMN {col} {decl}")
         self._db.execute(
             "CREATE INDEX IF NOT EXISTS idx_turns_dedup"
             " ON turns(account, chat_id, user_tg_msg_id)"
         )
+        self._db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_turns_external"
+            " ON turns(channel, account, external_chat_id, external_message_id)"
+        )
+
         rcols = {row[1] for row in self._db.execute("PRAGMA table_info(turn_replies)")}
         if "sent_chars" not in rcols:
             self._db.execute(
@@ -534,6 +644,7 @@ class TaskStore:
                 "ALTER TABLE turn_replies ADD COLUMN sent_prefix TEXT NOT NULL DEFAULT ''"
             )
         ccols = {row[1] for row in self._db.execute("PRAGMA table_info(callbacks)")}
+        had_next_check = "next_check" in ccols
         for col, decl in (
             ("submitted", "INTEGER NOT NULL DEFAULT 0"),
             ("chat_id", "INTEGER"),
@@ -548,12 +659,19 @@ class TaskStore:
         ):
             if col not in ccols:
                 self._db.execute(f"ALTER TABLE callbacks ADD COLUMN {col} {decl}")
-        if "next_check" not in ccols:
+        if not had_next_check:
             self._db.execute("UPDATE callbacks SET next_check = ts WHERE submitted = 0")
         self._db.execute("CREATE INDEX IF NOT EXISTS idx_callbacks_due"
                          " ON callbacks(submitted, next_check, ts)")
         self._db.execute("CREATE INDEX IF NOT EXISTS idx_callback_notices"
                          " ON callbacks(notice_due) WHERE notice_due IS NOT NULL")
+
+        self._db.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at, checksum)"
+            " VALUES (?,?,?)",
+            (SCHEMA_VERSION, time.time(), SCHEMA_CHECKSUM),
+        )
+        self._db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     # -- writes -------------------------------------------------------------
     def create_turn(
@@ -586,6 +704,80 @@ class TaskStore:
                 " VALUES (?,?,?,?,?,?,?,?,?)",
                 (turn_id, account, session_id, session_key, chat_id, thread_id,
                  user_tg_msg_id, now, now),
+            )
+        return turn_id
+
+    def create_channel_turn(
+        self,
+        *,
+        channel: str,
+        account: str,
+        session_id: str | None,
+        session_key: str,
+        external_chat_id: str,
+        external_message_id: str,
+        external_thread_id: str | None = None,
+        callback_claim: tuple[str, str] | None = None,
+    ) -> str:
+        """Create a turn and its Telegram-compatible projection atomically.
+
+        The full ``(channel, account, external_chat_id, external_message_id)``
+        key is authoritative and idempotent.  Legacy integer columns are only a
+        projection; a detected projection collision fails closed instead of
+        allowing ``turn_by_user_msg`` to confuse two external messages.
+        """
+        for name, value in (
+            ("channel", channel), ("account", account),
+            ("external_chat_id", external_chat_id),
+            ("external_message_id", external_message_id),
+        ):
+            if not isinstance(value, str) or not value:
+                raise ValueError(f"{name} must be a non-empty string")
+        chat_projection = legacy_int_id(channel, external_chat_id)
+        message_projection = legacy_int_id(channel, external_message_id)
+        thread_projection = legacy_int_id(channel, external_thread_id)
+        assert chat_projection is not None and message_projection is not None
+        now = time.time()
+        with self._lock, self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            existing = self._db.execute(
+                "SELECT turn_id FROM turns WHERE channel=? AND account=?"
+                " AND external_chat_id=? AND external_message_id=?"
+                " ORDER BY created_at DESC LIMIT 1",
+                (channel, account, external_chat_id, external_message_id),
+            ).fetchone()
+            if existing:
+                return existing["turn_id"]
+
+            projected = self._db.execute(
+                "SELECT external_chat_id, external_message_id FROM turns"
+                " WHERE channel=? AND account=? AND chat_id=? AND user_tg_msg_id=?",
+                (channel, account, chat_projection, message_projection),
+            ).fetchall()
+            if any(
+                row["external_chat_id"] != external_chat_id
+                or row["external_message_id"] != external_message_id
+                for row in projected
+            ):
+                raise LegacyIdCollision(
+                    "legacy integer projection collision; use full external IDs"
+                )
+
+            if callback_claim is not None:
+                live = self._db.execute(
+                    "SELECT 1 FROM callbacks WHERE account=? AND callback_query_id=?"
+                    " AND submitted=0 AND claim=?", (account, *callback_claim),
+                ).fetchone()
+                if not live:
+                    raise StaleCallbackClaim()
+            turn_id = uuid.uuid4().hex
+            self._db.execute(
+                "INSERT INTO turns (turn_id, account, channel, external_chat_id,"
+                " external_message_id, session_id, session_key, chat_id, thread_id,"
+                " user_tg_msg_id, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (turn_id, account, channel, external_chat_id, external_message_id,
+                 session_id, session_key, chat_projection, thread_projection,
+                 message_projection, now, now),
             )
         return turn_id
 
@@ -705,6 +897,20 @@ class TaskStore:
             ).fetchone()
         return dict(row) if row else None
 
+    def turn_by_external_message(
+        self, channel: str, account: str, external_chat_id: str,
+        external_message_id: str,
+    ) -> dict[str, Any] | None:
+        """Find a turn by its authoritative channel-neutral external key."""
+        with self._lock:
+            row = self._db.execute(
+                "SELECT * FROM turns WHERE channel=? AND account=?"
+                " AND external_chat_id=? AND external_message_id=?"
+                " ORDER BY created_at DESC LIMIT 1",
+                (channel, account, external_chat_id, external_message_id),
+            ).fetchone()
+        return dict(row) if row else None
+
     # -- durable inbound dedup ----------------------------------------------
     def was_processed(self, account: str, upd_id: int) -> bool:
         with self._lock:
@@ -721,6 +927,197 @@ class TaskStore:
                 " VALUES (?,?,?)",
                 (account, upd_id, time.time()),
             )
+
+    # -- channel-neutral inbound journal -----------------------------------
+    def record_inbound_event(
+        self, *, channel: str, account: str, external_event_id: str,
+        external_message_id: str | None = None, cursor: str | None = None,
+        payload: Any = None, status: str | InboundEventStatus = InboundEventStatus.PENDING,
+    ) -> bool:
+        """Persist an inbound event before any side effect; duplicates are ignored.
+
+        ``payload`` is serialized only to SQLite and is deliberately never
+        included in logs or exception messages by this ledger.
+        """
+        for name, value in (
+            ("channel", channel), ("account", account),
+            ("external_event_id", external_event_id),
+        ):
+            if not isinstance(value, str) or not value:
+                raise ValueError(f"{name} must be a non-empty string")
+        status_value = status.value if isinstance(status, InboundEventStatus) else str(status)
+        if status_value not in INBOUND_STATUSES:
+            raise ValueError(f"invalid inbound status: {status_value}")
+        payload_json = json.dumps(
+            {} if payload is None else payload, ensure_ascii=False, sort_keys=True,
+            separators=(",", ":"), default=str,
+        )
+        now = time.time()
+        with self._lock, self._db:
+            cur = self._db.execute(
+                "INSERT OR IGNORE INTO inbound_events (channel, account, external_event_id,"
+                " external_message_id, cursor, payload_json, status, created_at, updated_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?)",
+                (channel, account, external_event_id, external_message_id,
+                 None if cursor is None else str(cursor), payload_json, status_value, now, now),
+            )
+            return cur.rowcount == 1
+
+    def get_inbound_event(
+        self, channel: str, account: str, external_event_id: str,
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT * FROM inbound_events WHERE channel=? AND account=?"
+                " AND external_event_id=?",
+                (channel, account, external_event_id),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def mark_inbound_processed(
+        self, channel: str, account: str, external_event_id: str,
+    ) -> bool:
+        with self._lock, self._db:
+            cur = self._db.execute(
+                "UPDATE inbound_events SET status='processed', updated_at=?"
+                " WHERE channel=? AND account=? AND external_event_id=?",
+                (time.time(), channel, account, external_event_id),
+            )
+            return cur.rowcount == 1
+
+    def mark_inbound_failed(
+        self, channel: str, account: str, external_event_id: str,
+    ) -> bool:
+        with self._lock, self._db:
+            cur = self._db.execute(
+                "UPDATE inbound_events SET status='failed', updated_at=?"
+                " WHERE channel=? AND account=? AND external_event_id=?",
+                (time.time(), channel, account, external_event_id),
+            )
+            return cur.rowcount == 1
+
+    def pending_inbound_events(
+        self, limit: int = 100, *, channel: str | None = None,
+        account: str | None = None,
+    ) -> list[dict[str, Any]]:
+        if limit < 1:
+            return []
+        where = ["status='pending'"]
+        args: list[Any] = []
+        if channel is not None:
+            where.append("channel=?")
+            args.append(channel)
+        if account is not None:
+            where.append("account=?")
+            args.append(account)
+        args.append(limit)
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT * FROM inbound_events WHERE " + " AND ".join(where)
+                + " ORDER BY created_at, rowid LIMIT ?", args,
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    # -- channel-neutral outbound delivery ledger ---------------------------
+    def record_outbound_delivery(
+        self, *, channel: str, account: str, destination: str,
+        muse_msg_id: str | None = None, turn_id: str | None = None,
+        idempotency_key: str, chunk_index: int = 0,
+        status: str | DeliveryStatus = DeliveryStatus.PENDING,
+        attempts: int = 0, last_error: str = "",
+    ) -> bool:
+        """Record a delivery intent once; duplicate keys never reset its state."""
+        for name, value in (
+            ("channel", channel), ("account", account),
+            ("destination", destination), ("idempotency_key", idempotency_key),
+        ):
+            if not isinstance(value, str) or not value:
+                raise ValueError(f"{name} must be a non-empty string")
+        if not isinstance(chunk_index, int) or chunk_index < 0:
+            raise ValueError("chunk_index must be a non-negative integer")
+        if not isinstance(attempts, int) or attempts < 0:
+            raise ValueError("attempts must be a non-negative integer")
+        status_value = status.value if isinstance(status, DeliveryStatus) else str(status)
+        if status_value not in OUTBOUND_STATUSES:
+            raise ValueError(f"invalid outbound status: {status_value}")
+        now = time.time()
+        with self._lock, self._db:
+            cur = self._db.execute(
+                "INSERT OR IGNORE INTO outbound_deliveries (channel, account, destination,"
+                " muse_msg_id, turn_id, idempotency_key, chunk_index, status, attempts,"
+                " last_error, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (channel, account, destination, muse_msg_id, turn_id, idempotency_key,
+                 chunk_index, status_value, attempts, last_error, now, now),
+            )
+            return cur.rowcount == 1
+
+    def get_outbound_delivery(
+        self, channel: str, account: str, destination: str,
+        idempotency_key: str, chunk_index: int = 0,
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT * FROM outbound_deliveries WHERE channel=? AND account=?"
+                " AND destination=? AND idempotency_key=? AND chunk_index=?",
+                (channel, account, destination, idempotency_key, chunk_index),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def update_outbound_delivery(
+        self, channel: str, account: str, destination: str,
+        idempotency_key: str, chunk_index: int = 0, *,
+        status: str | DeliveryStatus | None = None, attempts: int | None = None,
+        last_error: str | None = None,
+    ) -> bool:
+        fields: list[str] = []
+        args: list[Any] = []
+        if status is not None:
+            status_value = status.value if isinstance(status, DeliveryStatus) else str(status)
+            if status_value not in OUTBOUND_STATUSES:
+                raise ValueError(f"invalid outbound status: {status_value}")
+            fields.append("status=?")
+            args.append(status_value)
+        if attempts is not None:
+            if not isinstance(attempts, int) or attempts < 0:
+                raise ValueError("attempts must be a non-negative integer")
+            fields.append("attempts=?")
+            args.append(attempts)
+        if last_error is not None:
+            fields.append("last_error=?")
+            args.append(last_error)
+        if not fields:
+            return False
+        args.extend((time.time(), channel, account, destination, idempotency_key, chunk_index))
+        with self._lock, self._db:
+            cur = self._db.execute(
+                "UPDATE outbound_deliveries SET " + ",".join(fields)
+                + ", updated_at=? WHERE channel=? AND account=? AND destination=?"
+                " AND idempotency_key=? AND chunk_index=?",
+                args,
+            )
+            return cur.rowcount == 1
+
+    def pending_outbound_deliveries(
+        self, limit: int = 100, *, channel: str | None = None,
+        account: str | None = None,
+    ) -> list[dict[str, Any]]:
+        if limit < 1:
+            return []
+        where = ["status='pending'"]
+        args: list[Any] = []
+        if channel is not None:
+            where.append("channel=?")
+            args.append(channel)
+        if account is not None:
+            where.append("account=?")
+            args.append(account)
+        args.append(limit)
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT * FROM outbound_deliveries WHERE " + " AND ".join(where)
+                + " ORDER BY created_at, rowid LIMIT ?", args,
+            ).fetchall()
+        return [dict(row) for row in rows]
 
     def note_callback(
         self, account: str, callback_query_id: str, approval_id: str, verdict: str,
