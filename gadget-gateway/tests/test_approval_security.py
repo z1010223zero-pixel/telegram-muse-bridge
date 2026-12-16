@@ -269,7 +269,7 @@ class ApprovalSecurityTest(unittest.IsolatedAsyncioTestCase):
     # --- Fail-closed default for legacy text approvals ----------------------
     async def test_legacy_text_approvals_disabled_by_default(self):
         # Template config must also keep legacy text approvals disabled by default.
-        tpl_cfg = gw.load_config(_HERE.parent / "config.template.json")
+        tpl_cfg = gw.load_config(_HERE.parent / "config.template.json", check_permissions=False)
         self.assertFalse(tpl_cfg.allow_legacy_text_approvals)
 
         g, rts = self.make_gateway()  # default allow_legacy_text_approvals=False
@@ -370,6 +370,7 @@ class ApprovalSecurityTest(unittest.IsolatedAsyncioTestCase):
             ),
             encoding="utf-8",
         )
+        cfg_path.chmod(0o600)
         cfg = gw.load_config(cfg_path)
         cfg.turn_db = str(Path(self.tmp) / "acl.sqlite3")
         cfg.state_file = str(Path(self.tmp) / "acl-state.json")
