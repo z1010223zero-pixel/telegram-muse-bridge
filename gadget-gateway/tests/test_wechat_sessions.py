@@ -6,7 +6,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT.parent / "wechat-bridge"))
-from sessions import MainSessionUnsupported, WeChatSessionStore
+from sessions import MainSessionUnsupported, SessionLimitError, WeChatSessionStore
 
 
 class WeChatSessionTests(unittest.TestCase):
@@ -34,6 +34,52 @@ class WeChatSessionTests(unittest.TestCase):
         reloaded = WeChatSessionStore(self.path)
         self.assertEqual(reloaded.resolve("wechat1", "owner"), session_one)
         self.assertEqual(reloaded.list_sessions("wechat1", "owner")[0]["label"], "work")
+
+    def test_command_replay_is_idempotent_across_restart(self):
+        epoch, session_id = self.store.new_session("wechat1", "owner", event_id="event-new")
+        self.assertEqual(
+            WeChatSessionStore(self.path).new_session(
+                "wechat1", "owner", event_id="event-new"
+            ),
+            (epoch, session_id),
+        )
+        self.assertEqual(len(self.store.list_sessions("wechat1", "owner")), 1)
+        self.assertTrue(self.store.rename_session(
+            "wechat1", "owner", epoch, "first", event_id="event-rename"
+        ))
+        self.assertTrue(self.store.rename_session(
+            "wechat1", "owner", epoch, "second", event_id="event-rename-2"
+        ))
+        reloaded = WeChatSessionStore(self.path)
+        self.assertTrue(reloaded.rename_session(
+            "wechat1", "owner", epoch, "replayed", event_id="event-rename"
+        ))
+        self.assertEqual(reloaded.list_sessions("wechat1", "owner")[0]["label"], "second")
+
+    def test_session_limit_and_command_cache_are_bounded(self):
+        for epoch in range(1, 101):
+            self.assertEqual(
+                self.store.new_session("wechat1", "owner", event_id=f"event-{epoch}")[0],
+                epoch,
+            )
+        with self.assertRaises(SessionLimitError):
+            self.store.new_session("wechat1", "owner", event_id="overflow")
+        state = json.loads(self.path.read_text(encoding="utf-8"))
+        commands = state["chats"]["wechat1:owner"]["commands"]
+        self.assertEqual(len(commands), 100)
+        for index in range(300):
+            self.assertTrue(self.store.rename_session(
+                "wechat1", "owner", 1, f"label-{index}", event_id=f"rename-{index}"
+            ))
+        commands = json.loads(self.path.read_text(encoding="utf-8"))["chats"][
+            "wechat1:owner"
+        ]["commands"]
+        self.assertEqual(len(commands), 256)
+        self.assertNotIn("event-1", commands)
+        self.assertNotIn("event-100", commands)
+        self.assertNotIn("rename-0", commands)
+        self.assertIn("rename-299", commands)
+        self.assertNotIn("overflow", commands)
 
     def test_invalid_selection_does_not_advance_state(self):
         _, session_one = self.store.new_session("wechat1", "owner")

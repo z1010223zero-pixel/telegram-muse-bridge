@@ -1,0 +1,625 @@
+"""Bounded, DNS-pinned WeChat iLink media upload and download support."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import binascii
+import hashlib
+import os
+import secrets
+import socket
+import stat
+import tempfile
+from contextlib import suppress
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Awaitable, Iterable, Mapping, TypeVar
+from urllib.parse import urlencode, urlsplit, urlunsplit
+
+import httpx
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+from .ilink_client import ILinkClient
+from .models import ILinkError, MessageItem, SendResult, SendStatus
+from .security import (
+    Resolver,
+    SecurityError,
+    ensure_private_directory,
+    validate_service_url,
+)
+
+DEFAULT_CDN_BASE_URL = "https://novac2c.cdn.weixin.qq.com/c2c"
+ILINK_HOST = "ilinkai.weixin.qq.com"
+DEFAULT_CDN_HOST = "novac2c.cdn.weixin.qq.com"
+DEFAULT_MAX_BYTES = 20 * 1024 * 1024
+_AES_BLOCK_BYTES = 16
+_UPLOAD_MEDIA_TYPES = {"image": 1, "video": 2, "file": 3}
+_T = TypeVar("_T")
+
+
+class MediaError(Exception):
+    """A sanitized media failure that never contains URLs, tokens, or bodies."""
+
+    def __init__(self, message: str, *, kind: str = "media") -> None:
+        super().__init__(message)
+        self.kind = kind
+
+
+@dataclass(frozen=True, slots=True)
+class UploadedMedia:
+    """CDN reference and sizes needed to construct an outbound media item."""
+
+    filekey: str = field(repr=False)
+    encrypt_query_param: str = field(repr=False)
+    aeskey: str = field(repr=False)
+    size: int
+    encrypted_size: int
+
+    @property
+    def file_size(self) -> int:
+        return self.size
+
+    @property
+    def file_size_ciphertext(self) -> int:
+        return self.encrypted_size
+
+
+def _check_abort(abort_signal: asyncio.Event | None) -> None:
+    if abort_signal is not None and abort_signal.is_set():
+        raise asyncio.CancelledError
+
+
+def _pkcs7_pad(value: bytes) -> bytes:
+    padding = _AES_BLOCK_BYTES - len(value) % _AES_BLOCK_BYTES
+    return value + bytes([padding]) * padding
+
+
+def _encrypt_aes_ecb(plaintext: bytes, key: bytes) -> bytes:
+    encryptor = Cipher(algorithms.AES(key), modes.ECB()).encryptor()
+    return encryptor.update(_pkcs7_pad(plaintext)) + encryptor.finalize()
+
+
+def _decrypt_aes_ecb(ciphertext: bytes, key: bytes) -> bytes:
+    if not ciphertext or len(ciphertext) % _AES_BLOCK_BYTES:
+        raise MediaError("invalid encrypted media length")
+    try:
+        decryptor = Cipher(algorithms.AES(key), modes.ECB()).decryptor()
+        plaintext = decryptor.update(ciphertext) + decryptor.finalize()
+    except ValueError:
+        raise MediaError("media decryption failed") from None
+    if not plaintext:
+        raise MediaError("invalid encrypted media padding")
+    padding = plaintext[-1]
+    if padding < 1 or padding > _AES_BLOCK_BYTES or plaintext[-padding:] != bytes([padding]) * padding:
+        raise MediaError("invalid encrypted media padding")
+    return plaintext[:-padding]
+
+
+def _parse_base64_aes_key(value: Any) -> bytes:
+    if not isinstance(value, str) or not value:
+        raise MediaError("invalid media AES key")
+    try:
+        decoded = base64.b64decode(value.encode("ascii"), validate=True)
+    except (UnicodeError, binascii.Error, ValueError):
+        raise MediaError("invalid media AES key") from None
+    if len(decoded) == _AES_BLOCK_BYTES:
+        return decoded
+    if len(decoded) == 32:
+        try:
+            text = decoded.decode("ascii")
+        except UnicodeError:
+            raise MediaError("invalid media AES key") from None
+        if all(character in "0123456789abcdefABCDEF" for character in text):
+            return bytes.fromhex(text)
+    raise MediaError("invalid media AES key")
+
+
+def _parse_hex_aes_key(value: Any) -> bytes:
+    if (
+        not isinstance(value, str)
+        or len(value) != 32
+        or not all(character in "0123456789abcdefABCDEF" for character in value)
+    ):
+        raise MediaError("invalid media AES key")
+    return bytes.fromhex(value)
+
+
+def _safe_basename(value: str) -> str:
+    # Treat both separator styles as separators even when running on POSIX.
+    name = str(value).replace("\\", "/").rsplit("/", 1)[-1]
+    name = "".join(character for character in name if ord(character) >= 32)
+    name = "".join(character for character in name if character not in '<>:"/\\|?*').strip()
+    if name in ("", ".", ".."):
+        return "file.bin"
+    encoded = name.encode("utf-8")[:240]
+    return encoded.decode("utf-8", errors="ignore") or "file.bin"
+
+
+def _wire_int(value: Any) -> int | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        raise ValueError("boolean is not an integer")
+    return int(value)
+
+
+class WeChatMediaManager:
+    """Upload local files and download inbound image/file/video items."""
+
+    def __init__(
+        self,
+        client: ILinkClient,
+        cdn_base_url: str = DEFAULT_CDN_BASE_URL,
+        *,
+        allowed_hosts: Iterable[str] | None = None,
+        max_bytes: int = DEFAULT_MAX_BYTES,
+        resolver: Resolver | None = None,
+    ) -> None:
+        if not isinstance(cdn_base_url, str) or not cdn_base_url:
+            raise MediaError("invalid CDN base URL")
+        if "#" in cdn_base_url:
+            raise MediaError("invalid CDN base URL")
+        try:
+            parsed_base = urlsplit(cdn_base_url)
+            base_host = parsed_base.hostname
+            parsed_base.port
+        except ValueError:
+            raise MediaError("invalid CDN base URL") from None
+        if parsed_base.query or not base_host:
+            raise MediaError("invalid CDN base URL")
+        if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 1:
+            raise MediaError("invalid media size limit")
+        if allowed_hosts is None:
+            allowed_hosts = {ILINK_HOST, DEFAULT_CDN_HOST}
+        self.client = client
+        self.cdn_base_url = cdn_base_url.rstrip("/")
+        self.allowed_hosts = frozenset(
+            str(host).rstrip(".").lower() for host in allowed_hosts if str(host).strip()
+        )
+        self.max_bytes = max_bytes
+        self.resolver = resolver if resolver is not None else client.config.resolver
+
+    def _resolve(self, host: str, port: int) -> Iterable[tuple[Any, ...]]:
+        if self.resolver is not None:
+            return self.resolver(host, port)
+        return socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+
+    def _validated_pinned_target(
+        self, url: str, headers: Mapping[str, str]
+    ) -> tuple[str, dict[str, str], dict[str, Any]]:
+        # Capture the exact DNS answers used by validation so the connection is
+        # pinned to that answer rather than performing a second, rebindable lookup.
+        captured: list[list[tuple[Any, ...]]] = []
+
+        def capturing_resolver(host: str, port: int) -> list[tuple[Any, ...]]:
+            answers = list(self._resolve(host, port))
+            captured.append(answers)
+            return answers
+
+        try:
+            if "#" in url:
+                raise SecurityError("fragments are not allowed")
+            validate_service_url(
+                url,
+                allowed_hosts=self.allowed_hosts,
+                resolver=capturing_resolver,
+                allow_query=True,
+            )
+            parsed = urlsplit(url)
+            host = parsed.hostname
+            if host is None or not captured or not captured[0]:
+                raise SecurityError("service host has no addresses")
+            address = str(captured[0][0][4][0]).split("%", 1)[0]
+        except (SecurityError, TypeError, ValueError, IndexError):
+            raise MediaError("unsafe CDN URL", kind="security") from None
+
+        pinned_host = f"[{address}]" if ":" in address else address
+        pinned_url = urlunsplit(
+            (parsed.scheme.lower(), pinned_host, parsed.path, parsed.query, "")
+        )
+        pinned_headers = dict(headers)
+        pinned_headers["Host"] = host
+        return pinned_url, pinned_headers, {"sni_hostname": host}
+
+    async def _with_abort(
+        self,
+        awaitable: Awaitable[_T],
+        abort_signal: asyncio.Event | None,
+    ) -> _T:
+        operation = asyncio.ensure_future(awaitable)
+        abort_waiter = (
+            asyncio.create_task(abort_signal.wait()) if abort_signal is not None else None
+        )
+        wait_set = {operation}
+        if abort_waiter is not None:
+            wait_set.add(abort_waiter)
+        try:
+            done, _ = await asyncio.wait(
+                wait_set,
+                timeout=self.client.config.request_timeout_seconds,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if abort_waiter is not None and abort_waiter in done:
+                raise asyncio.CancelledError
+            if operation not in done:
+                raise MediaError("CDN request timed out", kind="timeout")
+            return operation.result()
+        finally:
+            for task in wait_set:
+                if not task.done():
+                    task.cancel()
+            for task in wait_set:
+                with suppress(asyncio.CancelledError, Exception):
+                    await task
+
+    async def _cdn_request(
+        self,
+        method: str,
+        url: str,
+        *,
+        content: bytes | None = None,
+        abort_signal: asyncio.Event | None = None,
+    ) -> tuple[bytes, httpx.Headers]:
+        _check_abort(abort_signal)
+        headers = {"Accept": "application/octet-stream"}
+        if content is not None:
+            headers["Content-Type"] = "application/octet-stream"
+        pinned_url, pinned_headers, extensions = self._validated_pinned_target(url, headers)
+        try:
+            async def operation() -> tuple[bytes, httpx.Headers]:
+                async with self.client._client.stream(
+                    method,
+                    pinned_url,
+                    headers=pinned_headers,
+                    content=content,
+                    extensions=extensions,
+                    follow_redirects=False,
+                ) as response:
+                    if 300 <= response.status_code < 400:
+                        raise MediaError("CDN redirects are not allowed", kind="redirect")
+                    if response.status_code != 200:
+                        raise MediaError(f"CDN HTTP {response.status_code}", kind="http")
+                    declared = response.headers.get("content-length")
+                    if declared is not None:
+                        if not declared.isdigit() or int(declared) > self.max_bytes:
+                            raise MediaError(
+                                "CDN response exceeds size limit", kind="response_too_large"
+                            )
+                    chunks: list[bytes] = []
+                    total = 0
+                    async for chunk in response.aiter_bytes():
+                        total += len(chunk)
+                        if total > self.max_bytes:
+                            raise MediaError(
+                                "CDN response exceeds size limit", kind="response_too_large"
+                            )
+                        chunks.append(chunk)
+                    return b"".join(chunks), response.headers
+
+            return await self._with_abort(operation(), abort_signal)
+        except MediaError:
+            raise
+        except asyncio.CancelledError:
+            raise
+        except httpx.TimeoutException:
+            raise MediaError("CDN request timed out", kind="timeout") from None
+        except (httpx.HTTPError, OSError, ValueError):
+            raise MediaError("CDN transport request failed", kind="transport") from None
+
+    async def _read_upload_file(self, path: str | os.PathLike[str]) -> tuple[bytes, str]:
+        try:
+            candidate = Path(os.path.abspath(os.fspath(path)))
+            # Reject symlinks in every existing path component, not only the
+            # final file, so a symlinked parent cannot redirect the read.
+            for component in (candidate, *candidate.parents):
+                try:
+                    mode = component.lstat().st_mode
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISLNK(mode):
+                    raise MediaError("upload path must be a regular non-symlink file")
+            file_stat = candidate.lstat()
+            if not stat.S_ISREG(file_stat.st_mode):
+                raise MediaError("upload path must be a regular non-symlink file")
+            flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+            descriptor = os.open(candidate, flags)
+            with os.fdopen(descriptor, "rb") as handle:
+                if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                    raise MediaError("upload path must be a regular non-symlink file")
+                plaintext = handle.read(self.max_bytes + 1)
+        except MediaError:
+            raise
+        except (OSError, TypeError, ValueError):
+            raise MediaError("unable to read upload file") from None
+        if len(plaintext) > self.max_bytes:
+            raise MediaError("upload file exceeds size limit", kind="file_too_large")
+        return plaintext, _safe_basename(candidate.name)
+
+    def _build_cdn_url(self, endpoint: str, **parameters: str) -> str:
+        query = urlencode(parameters)
+        return f"{self.cdn_base_url}/{endpoint}?{query}"
+
+    async def upload_file(
+        self,
+        to_user_id: str,
+        path: str | os.PathLike[str],
+        *,
+        media_type: str = "file",
+        abort_signal: asyncio.Event | None = None,
+    ) -> UploadedMedia:
+        _check_abort(abort_signal)
+        if not isinstance(to_user_id, str) or not to_user_id.strip():
+            raise MediaError("to_user_id is required")
+        if not isinstance(media_type, str) or media_type not in _UPLOAD_MEDIA_TYPES:
+            raise MediaError("unsupported upload media type")
+        plaintext, _ = await self._read_upload_file(path)
+        _check_abort(abort_signal)
+
+        filekey = secrets.token_hex(16)
+        aeskey = secrets.token_bytes(16)
+        rawsize = len(plaintext)
+        filesize = rawsize + (_AES_BLOCK_BYTES - rawsize % _AES_BLOCK_BYTES)
+        try:
+            rawfilemd5 = hashlib.md5(plaintext, usedforsecurity=False).hexdigest()
+        except TypeError:  # Python builds without the usedforsecurity keyword.
+            rawfilemd5 = hashlib.md5(plaintext).hexdigest()
+        payload = {
+            "filekey": filekey,
+            "media_type": _UPLOAD_MEDIA_TYPES[media_type],
+            "to_user_id": to_user_id,
+            "rawsize": rawsize,
+            "rawfilemd5": rawfilemd5,
+            "filesize": filesize,
+            "no_need_thumb": True,
+            "aeskey": aeskey.hex(),
+            "base_info": self.client._base_info(),
+        }
+        try:
+            credentials = self.client._credentials()
+            value = await self.client._request(
+                "POST",
+                base_url=credentials.baseurl,
+                endpoint="ilink/bot/getuploadurl",
+                credentials=credentials,
+                json_body=payload,
+                abort_signal=abort_signal,
+            )
+        except asyncio.CancelledError:
+            raise
+        except ILinkError as exc:
+            raise MediaError("iLink upload URL request failed", kind=exc.kind) from None
+        _check_abort(abort_signal)
+
+        full_url = value.get("upload_full_url")
+        upload_param = value.get("upload_param")
+        if isinstance(full_url, str) and full_url.strip():
+            upload_url = full_url.strip()
+        elif isinstance(upload_param, str) and upload_param:
+            upload_url = self._build_cdn_url(
+                "upload", encrypted_query_param=upload_param, filekey=filekey
+            )
+        else:
+            raise MediaError("iLink upload response has no CDN URL")
+
+        ciphertext = _encrypt_aes_ecb(plaintext, aeskey)
+        _, response_headers = await self._cdn_request(
+            "POST", upload_url, content=ciphertext, abort_signal=abort_signal
+        )
+        encrypt_query_param = response_headers.get("x-encrypted-param")
+        if not isinstance(encrypt_query_param, str) or not encrypt_query_param:
+            raise MediaError("CDN upload response is missing x-encrypted-param")
+        _check_abort(abort_signal)
+        return UploadedMedia(
+            filekey=filekey,
+            encrypt_query_param=encrypt_query_param,
+            aeskey=aeskey.hex(),
+            size=rawsize,
+            encrypted_size=filesize,
+        )
+
+    async def send_file(
+        self,
+        to_user_id: str,
+        path: str | os.PathLike[str],
+        text: str = "",
+        *,
+        context_token: str,
+        client_id: str | None = None,
+        abort_signal: asyncio.Event | None = None,
+    ) -> SendResult:
+        if not isinstance(to_user_id, str) or not to_user_id.strip():
+            raise MediaError("to_user_id is required")
+        if not isinstance(text, str):
+            raise MediaError("text must be a string")
+        if not isinstance(context_token, str) or not context_token:
+            raise MediaError("context_token is required")
+        client_id = client_id or f"wechat-{secrets.token_hex(16)}"
+        uploaded = await self.upload_file(
+            to_user_id, path, media_type="file", abort_signal=abort_signal
+        )
+        _check_abort(abort_signal)
+        file_name = _safe_basename(Path(os.fspath(path)).name)
+        media_item = {
+            "type": 4,
+            "file_item": {
+                "media": {
+                    "encrypt_query_param": uploaded.encrypt_query_param,
+                    "aes_key": base64.b64encode(bytes.fromhex(uploaded.aeskey)).decode("ascii"),
+                    "encrypt_type": 1,
+                },
+                "file_name": file_name,
+                "len": str(uploaded.size),
+            },
+        }
+        items: list[dict[str, Any]] = []
+        if text:
+            items.append({"type": 1, "text_item": {"text": text}})
+        items.append(media_item)
+        try:
+            credentials = self.client._credentials()
+            value = await self.client._request(
+                "POST",
+                base_url=credentials.baseurl,
+                endpoint="ilink/bot/sendmessage",
+                credentials=credentials,
+                json_body={
+                    "msg": {
+                        "from_user_id": "",
+                        "to_user_id": to_user_id,
+                        "client_id": client_id,
+                        "message_type": 2,
+                        "message_state": 2,
+                        "item_list": items,
+                        "context_token": context_token,
+                    },
+                    "base_info": self.client._base_info(),
+                },
+                abort_signal=abort_signal,
+            )
+        except asyncio.CancelledError:
+            raise
+        except ILinkError as exc:
+            code = exc.code
+            if code == -14:
+                status = SendStatus.SESSION_EXPIRED
+            elif code == -2:
+                status = SendStatus.PENDING_REFRESH
+            elif exc.kind == "api_error" or (
+                exc.status_code is not None and 400 <= exc.status_code < 500
+            ):
+                status = SendStatus.REJECTED
+            else:
+                status = SendStatus.UNCERTAIN
+            return SendResult(
+                status,
+                client_id,
+                ret=exc.ret,
+                errcode=exc.errcode,
+                reason=exc.kind,
+            )
+        try:
+            ret = _wire_int(value.get("ret"))
+            errcode = _wire_int(value.get("errcode"))
+        except (TypeError, ValueError):
+            return SendResult(
+                SendStatus.UNCERTAIN,
+                client_id,
+                reason="server omitted delivery status",
+            )
+        if ret is None and errcode is None:
+            return SendResult(
+                SendStatus.UNCERTAIN,
+                client_id,
+                reason="server omitted delivery status",
+            )
+        if ret not in (None, 0) or errcode not in (None, 0):
+            code = errcode if errcode not in (None, 0) else ret
+            status = (
+                SendStatus.PENDING_REFRESH
+                if code == -2
+                else SendStatus.SESSION_EXPIRED
+                if code == -14
+                else SendStatus.REJECTED
+            )
+            return SendResult(status, client_id, ret=ret, errcode=errcode)
+        message_id = value.get("message_id")
+        if message_id is not None and not isinstance(message_id, str):
+            message_id = str(message_id)
+        return SendResult(
+            SendStatus.DELIVERED,
+            client_id,
+            message_id=message_id,
+            ret=ret,
+            errcode=errcode,
+        )
+
+    @staticmethod
+    def _media_parts(item: MessageItem) -> tuple[int, Mapping[str, Any], Mapping[str, Any]]:
+        if not isinstance(item, MessageItem):
+            raise MediaError("invalid media item")
+        if item.type == 3:
+            raise MediaError("voice media download is not supported")
+        if item.type not in (2, 4, 5):
+            raise MediaError("unsupported media item type")
+        reference = item.media_reference
+        if not isinstance(reference, Mapping):
+            raise MediaError("media item has no CDN reference")
+        media = reference.get("media")
+        if media is None:
+            media = {}
+        if not isinstance(media, Mapping):
+            raise MediaError("invalid media CDN reference")
+        return item.type, reference, media
+
+    def _download_url(self, media: Mapping[str, Any]) -> str:
+        full_url = media.get("full_url")
+        if full_url is not None and not isinstance(full_url, str):
+            raise MediaError("invalid media download URL")
+        if isinstance(full_url, str) and full_url.strip():
+            return full_url.strip()
+        parameter = media.get("encrypt_query_param")
+        if not isinstance(parameter, str) or not parameter:
+            raise MediaError("media item has no CDN download reference")
+        return self._build_cdn_url("download", encrypted_query_param=parameter)
+
+    @staticmethod
+    def _write_private_atomic(directory: Path, content: bytes) -> Path:
+        try:
+            if directory.is_symlink():
+                raise MediaError("unsafe media destination directory")
+            private_directory = ensure_private_directory(directory)
+            if private_directory.is_symlink():
+                raise MediaError("unsafe media destination directory")
+            destination = private_directory / f"{secrets.token_hex(16)}.bin"
+            descriptor, temporary = tempfile.mkstemp(prefix=".wechat-media-", dir=private_directory)
+            try:
+                os.fchmod(descriptor, 0o600)
+                with os.fdopen(descriptor, "wb") as handle:
+                    descriptor = -1
+                    handle.write(content)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(temporary, destination)
+                try:
+                    destination.chmod(0o600)
+                except OSError:
+                    pass
+                return destination
+            finally:
+                if descriptor >= 0:
+                    os.close(descriptor)
+                with suppress(FileNotFoundError):
+                    os.unlink(temporary)
+        except MediaError:
+            raise
+        except OSError:
+            raise MediaError("unable to save downloaded media") from None
+
+    async def download_item(
+        self,
+        item: MessageItem,
+        destination_dir: Path,
+        *,
+        abort_signal: asyncio.Event | None = None,
+    ) -> Path:
+        _check_abort(abort_signal)
+        item_type, reference, media = self._media_parts(item)
+        url = self._download_url(media)
+
+        if item_type == 2 and "aeskey" in reference and reference.get("aeskey") is not None:
+            key: bytes | None = _parse_hex_aes_key(reference.get("aeskey"))
+        elif media.get("aes_key") is not None:
+            key = _parse_base64_aes_key(media.get("aes_key"))
+        else:
+            key = None
+        if key is None and item_type != 2:
+            raise MediaError("media encryption key is required")
+
+        encrypted, _ = await self._cdn_request("GET", url, abort_signal=abort_signal)
+        _check_abort(abort_signal)
+        plaintext = encrypted if key is None else _decrypt_aes_ecb(encrypted, key)
+        if len(plaintext) > self.max_bytes:
+            raise MediaError("downloaded media exceeds size limit", kind="response_too_large")
+        _check_abort(abort_signal)
+        return self._write_private_atomic(Path(destination_dir), plaintext)

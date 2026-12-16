@@ -38,7 +38,7 @@ def resolve_public_addresses(
     resolve = resolver or _default_resolver
     try:
         answers = list(resolve(host, port))
-    except OSError as exc:
+    except (OSError, TypeError, ValueError) as exc:
         raise SecurityError("service host could not be resolved") from exc
     if not answers:
         raise SecurityError("service host has no addresses")
@@ -46,7 +46,7 @@ def resolve_public_addresses(
     for answer in answers:
         try:
             address = ipaddress.ip_address(str(answer[4][0]).split("%", 1)[0])
-        except (IndexError, ValueError) as exc:
+        except (IndexError, TypeError, ValueError) as exc:
             raise SecurityError("invalid DNS answer") from exc
         if not address.is_global:
             raise SecurityError("service host resolves to a non-public IP")

@@ -14,6 +14,14 @@ class MainSessionUnsupported(RuntimeError):
     pass
 
 
+class SessionLimitError(RuntimeError):
+    pass
+
+
+MAX_SESSIONS_PER_CHAT = 100
+MAX_COMMAND_RESULTS_PER_CHAT = 256
+
+
 class WeChatSessionStore:
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
@@ -53,10 +61,35 @@ class WeChatSessionStore:
         chat.setdefault("epoch", 0)
         chat.setdefault("created", {})
         chat.setdefault("labels", {})
+        chat.setdefault("commands", {})
         return chat
 
+    @staticmethod
+    def _cache_command(
+        chat: dict[str, Any], event_id: str | None, operation: str, result: Any
+    ) -> None:
+        if not event_id:
+            return
+        commands = chat["commands"]
+        commands[event_id] = {"operation": operation, "result": result}
+        while len(commands) > MAX_COMMAND_RESULTS_PER_CHAT:
+            commands.pop(next(iter(commands)))
+
+    @staticmethod
+    def _cached_command(chat: dict[str, Any], event_id: str | None, operation: str) -> Any:
+        if not event_id:
+            return None
+        cached = chat["commands"].get(event_id)
+        if isinstance(cached, dict) and cached.get("operation") == operation:
+            return cached.get("result")
+        return None
+
     def _save_locked(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            self.path.parent.chmod(0o700)
+        except OSError:
+            pass
         payload = json.dumps(self._data, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8")
         fd, tmp_name = tempfile.mkstemp(prefix=f".{self.path.name}.", dir=str(self.path.parent))
         try:
@@ -94,32 +127,57 @@ class WeChatSessionStore:
             epoch = int(chat.get("epoch", 0)) if isinstance(chat, dict) else 0
             return self._session_id(account, external_chat_id, epoch)
 
-    def new_session(self, account: str, external_chat_id: str) -> tuple[int, str]:
+    def new_session(
+        self, account: str, external_chat_id: str, *, event_id: str | None = None
+    ) -> tuple[int, str]:
         with self._lock:
             chat = self._chat(account, external_chat_id)
+            cached = self._cached_command(chat, event_id, "new")
+            if cached is not None:
+                return int(cached["epoch"]), str(cached["session_id"])
             epoch = int(chat.get("epoch", 0)) + 1
+            if epoch > MAX_SESSIONS_PER_CHAT:
+                raise SessionLimitError(f"at most {MAX_SESSIONS_PER_CHAT} sessions are retained")
             chat["epoch"] = epoch
             chat["mode"] = "side"
             chat["created"][str(epoch)] = time.time()
+            session_id = self._session_id(account, external_chat_id, epoch)
+            self._cache_command(
+                chat, event_id, "new", {"epoch": epoch, "session_id": session_id}
+            )
             self._save_locked()
-            return epoch, self._session_id(account, external_chat_id, epoch)
+            return epoch, session_id
 
-    def select_session(self, account: str, external_chat_id: str, epoch: int) -> str | None:
+    def select_session(
+        self, account: str, external_chat_id: str, epoch: int, *, event_id: str | None = None
+    ) -> str | None:
         with self._lock:
             chat = self._chat(account, external_chat_id)
+            cached = self._cached_command(chat, event_id, "use")
+            if cached is not None:
+                return cached
             if epoch < 1 or epoch > int(chat.get("epoch", 0)):
                 return None
             chat["epoch"] = epoch
             chat["mode"] = "side"
+            session_id = self._session_id(account, external_chat_id, epoch)
+            self._cache_command(chat, event_id, "use", session_id)
             self._save_locked()
-            return self._session_id(account, external_chat_id, epoch)
+            return session_id
 
-    def rename_session(self, account: str, external_chat_id: str, epoch: int, label: str) -> bool:
+    def rename_session(
+        self, account: str, external_chat_id: str, epoch: int, label: str,
+        *, event_id: str | None = None,
+    ) -> bool:
         with self._lock:
             chat = self._chat(account, external_chat_id)
+            cached = self._cached_command(chat, event_id, "rename")
+            if cached is not None:
+                return bool(cached)
             if epoch < 1 or epoch > int(chat.get("epoch", 0)):
                 return False
             chat["labels"][str(epoch)] = label.strip()[:40]
+            self._cache_command(chat, event_id, "rename", True)
             self._save_locked()
             return True
 

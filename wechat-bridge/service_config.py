@@ -120,6 +120,12 @@ def load_wechat_config(path: str | Path) -> WeChatGatewayConfig:
         muse_account = str(item.get("muse_account") or "").strip()
         if not name or name in names:
             raise ValueError(f"accounts[{index}].name must be non-empty and unique")
+        if (
+            len(name) > 128
+            or name in {".", ".."}
+            or any(character in name for character in ("/", "\\", "\x00", ":"))
+        ):
+            raise ValueError(f"accounts[{index}].name is not path-safe")
         if not muse_account or muse_account in muse_accounts:
             raise ValueError(f"accounts[{index}].muse_account must be non-empty and unique")
         names.add(name)

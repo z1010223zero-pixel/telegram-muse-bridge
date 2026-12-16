@@ -1,7 +1,6 @@
-"""WeChat iLink protocol client for telegram-muse-bridge.
+"""WeChat iLink channel client for telegram-muse-bridge.
 
-The public surface is intentionally independent of OpenClaw.  Media encryption
-and CDN transfer are deliberately out of scope for the P1 text client.
+The public surface is intentionally independent of OpenClaw.
 """
 
 from .ilink_client import ILinkClient, ILinkClientConfig, QRLoginSession
