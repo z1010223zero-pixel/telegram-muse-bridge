@@ -307,6 +307,155 @@ class ChannelStoreTest(unittest.TestCase):
                     external_message_id="123",
                 )
 
+    def test_channel_reply_and_delivery_ids_are_isolated(self) -> None:
+        store = self.open_store()
+        telegram = store.create_turn(
+            account="bot", session_id=None, session_key="7", chat_id=7,
+            thread_id=None, user_tg_msg_id=11,
+        )
+        wechat = store.create_channel_turn(
+            channel="wechat", account="bot", session_id="side", session_key="wechat:7",
+            external_chat_id="7", external_message_id="11",
+        )
+        from muse_delivery import Reply
+
+        store.save_reply("bot", telegram, Reply("same-id", "telegram text", "", True, True))
+        store.save_reply(
+            "bot", wechat, Reply("same-id", "wechat text", "", True, True), channel="wechat"
+        )
+        self.assertTrue(store.note_delivered("bot", "same-id", telegram))
+        self.assertFalse(store.was_delivered("bot", "same-id", channel="wechat"))
+        self.assertEqual(store.load_replies(telegram)[0]["text"], "telegram text")
+        self.assertEqual(store.load_replies(wechat, channel="wechat")[0]["text"], "wechat text")
+        store.update(wechat, status="finished")
+        self.assertEqual(store.undelivered_channel_replies("wechat")[0]["text"], "wechat text")
+
+    def test_open_turn_and_reply_queries_are_channel_scoped(self) -> None:
+        store = self.open_store()
+        telegram = store.create_turn(
+            account="bot", session_id=None, session_key="7", chat_id=7,
+            thread_id=None, user_tg_msg_id=11,
+        )
+        wechat = store.create_channel_turn(
+            channel="wechat", account="bot", session_id="side", session_key="wechat:7",
+            external_chat_id="7", external_message_id="11",
+        )
+        from muse_delivery import Reply
+
+        store.save_reply("bot", telegram, Reply("same-id", "private Telegram text", "", True, True))
+        store.save_reply(
+            "bot", wechat, Reply("same-id", "private WeChat text", "", True, True),
+            channel="wechat",
+        )
+        self.assertEqual(
+            [row["turn_id"] for row in store.open_turns(channel="telegram")], [telegram]
+        )
+        self.assertEqual(
+            [row["turn_id"] for row in store.open_turns(channel="wechat")], [wechat]
+        )
+        self.assertTrue(store.has_replies(telegram, channel="telegram"))
+        self.assertFalse(store.has_replies(wechat, channel="telegram"))
+        self.assertTrue(store.has_replies(wechat, channel="wechat"))
+        self.assertFalse(store.has_replies(telegram, channel="wechat"))
+
+        store.update(
+            telegram, status="finished", submit_state="acked", reply_text="Telegram fallback"
+        )
+        store.update(
+            wechat, status="finished", submit_state="acked", reply_text="private WeChat text"
+        )
+        telegram_fallback = store.undelivered_finished()
+        self.assertEqual([row["turn_id"] for row in telegram_fallback], [telegram])
+        store.note_delivered("bot", "same-id", telegram)
+        self.assertEqual(store.undelivered_finished(), [])
+
+    def test_v2_database_migrates_to_v3_without_losing_outbox_rows(self) -> None:
+        from muse_delivery import Reply
+
+        store = self.open_store()
+        wechat = store.create_channel_turn(
+            channel="wechat", account="bot", session_id="side", session_key="wechat:user",
+            external_chat_id="user", external_message_id="incoming",
+        )
+        store.save_reply(
+            "bot", wechat, Reply("old-message", "old reply", "", False, False),
+            channel="wechat",
+        )
+        store.note_delivered("bot", "already-sent", wechat, channel="wechat")
+        store.update(wechat, status="finished", submit_state="acked")
+        store.record_outbound_delivery(
+            channel="wechat", account="bot", destination="user", turn_id="old-turn",
+            muse_msg_id="old-message", idempotency_key="old-key", payload_text="old payload",
+        )
+        store.close()
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute(
+                "INSERT INTO turn_replies SELECT account, turn_id, muse_msg_id, text, done,"
+                " sent_chars, sent_prefix, updated_at FROM channel_turn_replies"
+            )
+            db.execute(
+                "INSERT INTO delivered_messages SELECT account, muse_msg_id, turn_id, ts"
+                " FROM channel_delivered_messages"
+            )
+            db.execute("ALTER TABLE outbound_deliveries DROP COLUMN payload_kind")
+            db.execute("ALTER TABLE outbound_deliveries DROP COLUMN media_path")
+            db.execute("ALTER TABLE outbound_deliveries DROP COLUMN media_name")
+            db.execute("DROP TABLE channel_turn_replies")
+            db.execute("DROP TABLE channel_delivered_messages")
+            db.execute("DELETE FROM schema_migrations")
+            db.execute("PRAGMA user_version=2")
+
+        migrated = self.open_store()
+        row = migrated.get_outbound_delivery("wechat", "bot", "user", "old-key")
+        self.assertEqual(row["payload_text"], "old payload")
+        self.assertEqual(row["payload_kind"], "text")
+        self.assertIsNone(row["media_path"])
+        self.assertEqual(self.scalar("PRAGMA user_version"), 3)
+        self.assertEqual(self.scalar("SELECT COUNT(*) FROM schema_migrations"), 1)
+        self.assertEqual(migrated.load_replies(wechat, channel="wechat")[0]["text"], "old reply")
+        self.assertTrue(migrated.was_delivered("bot", "already-sent", channel="wechat"))
+        self.assertEqual(
+            migrated.undelivered_channel_replies("wechat")[0]["muse_msg_id"], "old-message"
+        )
+
+    def test_database_health_reports_integrity_and_scoped_queue_counts(self) -> None:
+        store = self.open_store()
+        store.record_inbound_event(
+            channel="wechat", account="bot", external_event_id="pending",
+        )
+        store.record_inbound_event(
+            channel="wechat", account="other", external_event_id="other",
+        )
+        store.record_outbound_delivery(
+            channel="wechat", account="bot", destination="user",
+            idempotency_key="pending", payload_text="pending",
+        )
+        store.record_outbound_delivery(
+            channel="wechat", account="bot", destination="user",
+            idempotency_key="sent", payload_text="sent", status=DeliveryStatus.DELIVERED,
+        )
+
+        self.assertEqual(store.database_health(channel="wechat", account="bot"), {
+            "integrity": ["ok"],
+            "inbound": {"pending": 1},
+            "outbound": {"pending": 1, "delivered": 1},
+        })
+
+    def test_outbound_payload_and_receipt_persist(self) -> None:
+        store = self.open_store()
+        kwargs = dict(
+            channel="wechat", account="bot", destination="user", turn_id="turn",
+            idempotency_key="key", muse_msg_id="muse-1",
+        )
+        self.assertTrue(store.record_outbound_delivery(**kwargs, payload_text="hello"))
+        self.assertTrue(store.update_outbound_delivery(
+            "wechat", "bot", "user", "key", status=DeliveryStatus.DELIVERED,
+            attempts=1, receipt_id="receipt-1",
+        ))
+        row = store.get_outbound_delivery("wechat", "bot", "user", "key")
+        self.assertEqual(row["payload_text"], "hello")
+        self.assertEqual(row["receipt_id"], "receipt-1")
+
     def test_inbound_processing_claim_and_restart_reset(self) -> None:
         store = self.open_store()
         store.record_inbound_event(
@@ -315,6 +464,11 @@ class ChannelStoreTest(unittest.TestCase):
         self.assertTrue(store.mark_inbound_processing("wechat", "account-a", "event-1"))
         self.assertFalse(store.mark_inbound_processing("wechat", "account-a", "event-1"))
         self.assertEqual(store.pending_inbound_events(), [])
+        self.assertTrue(store.release_inbound_event("wechat", "account-a", "event-1"))
+        self.assertEqual(
+            store.pending_inbound_events()[0]["external_event_id"], "event-1"
+        )
+        self.assertTrue(store.mark_inbound_processing("wechat", "account-a", "event-1"))
         self.assertEqual(store.reset_inbound_processing(
             channel="wechat", account="account-a"
         ), 1)

@@ -131,8 +131,9 @@ class TurnView:
     by parent binding, exactly like ``MuseTurn._message`` does.
     """
 
-    def __init__(self, session_id: str | None) -> None:
+    def __init__(self, session_id: str | None, *, channel: str = "telegram") -> None:
         self.session_id = session_id
+        self.channel = channel
         self.user_ids: set[str] = set()
         self.acknowledged = False
         self.pending: list[dict[str, Any]] = []
@@ -392,7 +393,7 @@ class TurnView:
 # Durable ledger
 # ---------------------------------------------------------------------------
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 3
 SCHEMA_STATEMENTS = (
     """
     CREATE TABLE IF NOT EXISTS turns (
@@ -464,6 +465,32 @@ SCHEMA_STATEMENTS = (
     """,
     "CREATE INDEX IF NOT EXISTS idx_turn_replies_turn ON turn_replies(turn_id)",
     """
+    CREATE TABLE IF NOT EXISTS channel_turn_replies (
+        channel     TEXT NOT NULL,
+        account     TEXT NOT NULL,
+        turn_id     TEXT NOT NULL,
+        muse_msg_id TEXT NOT NULL,
+        text        TEXT NOT NULL DEFAULT '',
+        done        INTEGER NOT NULL DEFAULT 0,
+        sent_chars  INTEGER NOT NULL DEFAULT 0,
+        sent_prefix TEXT NOT NULL DEFAULT '',
+        updated_at  REAL NOT NULL,
+        PRIMARY KEY (channel, account, muse_msg_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_channel_turn_replies_turn"
+    " ON channel_turn_replies(turn_id)",
+    """
+    CREATE TABLE IF NOT EXISTS channel_delivered_messages (
+        channel     TEXT NOT NULL,
+        account     TEXT NOT NULL,
+        muse_msg_id TEXT NOT NULL,
+        turn_id     TEXT NOT NULL,
+        ts          REAL NOT NULL,
+        PRIMARY KEY (channel, account, muse_msg_id)
+    )
+    """,
+    """
     CREATE TABLE IF NOT EXISTS processed_updates (
         account TEXT NOT NULL,
         upd_id  INTEGER NOT NULL,
@@ -516,6 +543,11 @@ SCHEMA_STATEMENTS = (
         status          TEXT NOT NULL DEFAULT 'pending',
         attempts        INTEGER NOT NULL DEFAULT 0,
         last_error      TEXT NOT NULL DEFAULT '',
+        payload_text    TEXT NOT NULL DEFAULT '',
+        payload_kind    TEXT NOT NULL DEFAULT 'text',
+        media_path      TEXT,
+        media_name      TEXT,
+        receipt_id      TEXT,
         created_at      REAL NOT NULL,
         updated_at      REAL NOT NULL,
         PRIMARY KEY (channel, account, destination, idempotency_key, chunk_index)
@@ -582,7 +614,12 @@ class TaskStore:
 
     def __init__(self, path: str | Path) -> None:
         self.path = str(path)
-        Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+        Path(self.path).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if self.path != ":memory:":
+            try:
+                Path(self.path).parent.chmod(0o700)
+            except OSError:
+                pass
         self._lock = threading.Lock()
         if self.path != ":memory:":
             _ensure_private_database_file(self.path)
@@ -634,6 +671,21 @@ class TaskStore:
             "CREATE INDEX IF NOT EXISTS idx_turns_external"
             " ON turns(channel, account, external_chat_id, external_message_id)"
         )
+        ocols = {row[1] for row in self._db.execute("PRAGMA table_info(outbound_deliveries)")}
+        if "payload_text" not in ocols:
+            self._db.execute(
+                "ALTER TABLE outbound_deliveries ADD COLUMN"
+                " payload_text TEXT NOT NULL DEFAULT ''"
+            )
+        if "receipt_id" not in ocols:
+            self._db.execute("ALTER TABLE outbound_deliveries ADD COLUMN receipt_id TEXT")
+        for col, decl in (
+            ("payload_kind", "TEXT NOT NULL DEFAULT 'text'"),
+            ("media_path", "TEXT"),
+            ("media_name", "TEXT"),
+        ):
+            if col not in ocols:
+                self._db.execute(f"ALTER TABLE outbound_deliveries ADD COLUMN {col} {decl}")
 
         rcols = {row[1] for row in self._db.execute("PRAGMA table_info(turn_replies)")}
         if "sent_chars" not in rcols:
@@ -644,6 +696,22 @@ class TaskStore:
             self._db.execute(
                 "ALTER TABLE turn_replies ADD COLUMN sent_prefix TEXT NOT NULL DEFAULT ''"
             )
+        self._db.execute(
+            "INSERT OR IGNORE INTO channel_turn_replies"
+            " (channel, account, turn_id, muse_msg_id, text, done, sent_chars,"
+            " sent_prefix, updated_at)"
+            " SELECT t.channel, r.account, r.turn_id, r.muse_msg_id, r.text, r.done,"
+            " r.sent_chars, r.sent_prefix, r.updated_at"
+            " FROM turn_replies r JOIN turns t ON t.turn_id=r.turn_id"
+            " WHERE t.channel <> 'telegram'"
+        )
+        self._db.execute(
+            "INSERT OR IGNORE INTO channel_delivered_messages"
+            " (channel, account, muse_msg_id, turn_id, ts)"
+            " SELECT t.channel, d.account, d.muse_msg_id, d.turn_id, d.ts"
+            " FROM delivered_messages d JOIN turns t ON t.turn_id=d.turn_id"
+            " WHERE t.channel <> 'telegram'"
+        )
         ccols = {row[1] for row in self._db.execute("PRAGMA table_info(callbacks)")}
         had_next_check = "next_check" in ccols
         for col, decl in (
@@ -689,9 +757,14 @@ class TaskStore:
         required = {
             "turns": {"channel", "external_chat_id", "external_message_id"},
             "turn_replies": {"sent_chars", "sent_prefix"},
+            "channel_turn_replies": {"channel", "sent_prefix"},
+            "channel_delivered_messages": {"channel", "turn_id"},
             "callbacks": {"submitted", "claim", "notice_due"},
             "inbound_events": {"payload_json", "status"},
-            "outbound_deliveries": {"idempotency_key", "chunk_index", "status"},
+            "outbound_deliveries": {
+                "idempotency_key", "chunk_index", "status", "payload_text", "receipt_id",
+                "payload_kind", "media_path", "media_name",
+            },
         }
         for table, columns in required.items():
             present = {
@@ -842,35 +915,55 @@ class TaskStore:
                 (now, now, turn_id),
             )
 
-    def was_delivered(self, account: str, muse_msg_id: str) -> bool:
+    def was_delivered(
+        self, account: str, muse_msg_id: str, *, channel: str = "telegram"
+    ) -> bool:
+        table = "delivered_messages" if channel == "telegram" else "channel_delivered_messages"
+        channel_filter = "" if channel == "telegram" else " AND channel=?"
+        args = (account, muse_msg_id) if channel == "telegram" else (account, muse_msg_id, channel)
         with self._lock:
             row = self._db.execute(
-                "SELECT 1 FROM delivered_messages WHERE account = ? AND muse_msg_id = ?",
-                (account, muse_msg_id),
+                f"SELECT 1 FROM {table} WHERE account=? AND muse_msg_id=?"
+                f"{channel_filter}",
+                args,
             ).fetchone()
         return row is not None
 
-    def note_delivered(self, account: str, muse_msg_id: str, turn_id: str) -> bool:
+    def note_delivered(
+        self, account: str, muse_msg_id: str, turn_id: str, *, channel: str = "telegram"
+    ) -> bool:
         """Record a message as delivered, after the send actually returned."""
         with self._lock:
             try:
                 with self._db:
-                    self._db.execute(
-                        "INSERT INTO delivered_messages (account, muse_msg_id, turn_id, ts)"
-                        " VALUES (?,?,?,?)",
-                        (account, muse_msg_id, turn_id, time.time()),
-                    )
+                    if channel == "telegram":
+                        self._db.execute(
+                            "INSERT INTO delivered_messages (account, muse_msg_id, turn_id, ts)"
+                            " VALUES (?,?,?,?)",
+                            (account, muse_msg_id, turn_id, time.time()),
+                        )
+                    else:
+                        self._db.execute(
+                            "INSERT INTO channel_delivered_messages"
+                            " (channel, account, muse_msg_id, turn_id, ts) VALUES (?,?,?,?,?)",
+                            (channel, account, muse_msg_id, turn_id, time.time()),
+                        )
                 return True
             except sqlite3.IntegrityError:
                 # The connection context rolls back duplicate-key and any other
                 # failed write before a later BEGIN IMMEDIATE on this connection.
                 return False
 
-    def forget_delivery(self, account: str, muse_msg_id: str) -> None:
+    def forget_delivery(
+        self, account: str, muse_msg_id: str, *, channel: str = "telegram"
+    ) -> None:
+        table = "delivered_messages" if channel == "telegram" else "channel_delivered_messages"
+        channel_filter = "" if channel == "telegram" else " AND channel=?"
+        args = (account, muse_msg_id) if channel == "telegram" else (account, muse_msg_id, channel)
         with self._lock, self._db:
             self._db.execute(
-                "DELETE FROM delivered_messages WHERE account = ? AND muse_msg_id = ?",
-                (account, muse_msg_id),
+                f"DELETE FROM {table} WHERE account=? AND muse_msg_id=?{channel_filter}",
+                args,
             )
 
     def gap_open(self, account: str, session_id: str | None, reason: str) -> int:
@@ -1034,6 +1127,17 @@ class TaskStore:
             )
             return cur.rowcount
 
+    def release_inbound_event(
+        self, channel: str, account: str, external_event_id: str,
+    ) -> bool:
+        with self._lock, self._db:
+            cur = self._db.execute(
+                "UPDATE inbound_events SET status='pending', updated_at=?"
+                " WHERE channel=? AND account=? AND external_event_id=? AND status='processing'",
+                (time.time(), channel, account, external_event_id),
+            )
+            return cur.rowcount == 1
+
     def mark_inbound_processed(
         self, channel: str, account: str, external_event_id: str,
     ) -> bool:
@@ -1055,6 +1159,33 @@ class TaskStore:
                 (time.time(), channel, account, external_event_id),
             )
             return cur.rowcount == 1
+
+    def database_health(
+        self, *, channel: str, account: str,
+    ) -> dict[str, Any]:
+        with self._lock:
+            integrity = [row[0] for row in self._db.execute("PRAGMA integrity_check")]
+            inbound = {
+                row[0]: row[1]
+                for row in self._db.execute(
+                    "SELECT status, COUNT(*) FROM inbound_events"
+                    " WHERE channel=? AND account=? GROUP BY status",
+                    (channel, account),
+                )
+            }
+            outbound = {
+                row[0]: row[1]
+                for row in self._db.execute(
+                    "SELECT status, COUNT(*) FROM outbound_deliveries"
+                    " WHERE channel=? AND account=? GROUP BY status",
+                    (channel, account),
+                )
+            }
+        return {
+            "integrity": integrity,
+            "inbound": inbound,
+            "outbound": outbound,
+        }
 
     def pending_inbound_events(
         self, limit: int = 100, *, channel: str | None = None,
@@ -1084,7 +1215,9 @@ class TaskStore:
         muse_msg_id: str | None = None, turn_id: str | None = None,
         idempotency_key: str, chunk_index: int = 0,
         status: str | DeliveryStatus = DeliveryStatus.PENDING,
-        attempts: int = 0, last_error: str = "",
+        attempts: int = 0, last_error: str = "", payload_text: str = "",
+        payload_kind: str = "text", media_path: str | None = None,
+        media_name: str | None = None,
     ) -> bool:
         """Record a delivery intent once; duplicate keys never reset its state."""
         for name, value in (
@@ -1093,10 +1226,16 @@ class TaskStore:
         ):
             if not isinstance(value, str) or not value:
                 raise ValueError(f"{name} must be a non-empty string")
+        if payload_kind not in ("text", "file"):
+            raise ValueError("invalid outbound payload kind")
+        if payload_kind == "file" and (not media_path or not media_name):
+            raise ValueError("file deliveries require media_path and media_name")
         if not isinstance(chunk_index, int) or chunk_index < 0:
             raise ValueError("chunk_index must be a non-negative integer")
         if not isinstance(attempts, int) or attempts < 0:
             raise ValueError("attempts must be a non-negative integer")
+        if not isinstance(payload_text, str):
+            raise ValueError("payload_text must be a string")
         status_value = status.value if isinstance(status, DeliveryStatus) else str(status)
         if status_value not in OUTBOUND_STATUSES:
             raise ValueError(f"invalid outbound status: {status_value}")
@@ -1105,9 +1244,11 @@ class TaskStore:
             cur = self._db.execute(
                 "INSERT OR IGNORE INTO outbound_deliveries (channel, account, destination,"
                 " muse_msg_id, turn_id, idempotency_key, chunk_index, status, attempts,"
-                " last_error, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                " last_error, payload_text, payload_kind, media_path, media_name,"
+                " created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (channel, account, destination, muse_msg_id, turn_id, idempotency_key,
-                 chunk_index, status_value, attempts, last_error, now, now),
+                 chunk_index, status_value, attempts, last_error, payload_text, payload_kind,
+                 media_path, media_name, now, now),
             )
             return cur.rowcount == 1
 
@@ -1127,7 +1268,7 @@ class TaskStore:
         self, channel: str, account: str, destination: str,
         idempotency_key: str, chunk_index: int = 0, *,
         status: str | DeliveryStatus | None = None, attempts: int | None = None,
-        last_error: str | None = None,
+        last_error: str | None = None, receipt_id: str | None = None,
     ) -> bool:
         fields: list[str] = []
         args: list[Any] = []
@@ -1145,6 +1286,11 @@ class TaskStore:
         if last_error is not None:
             fields.append("last_error=?")
             args.append(last_error)
+        if receipt_id is not None:
+            if not isinstance(receipt_id, str):
+                raise ValueError("receipt_id must be a string")
+            fields.append("receipt_id=?")
+            args.append(receipt_id)
         if not fields:
             return False
         args.extend((time.time(), channel, account, destination, idempotency_key, chunk_index))
@@ -1392,51 +1538,79 @@ class TaskStore:
             )
 
     # -- per-reply persistence ----------------------------------------------
-    def save_reply(self, account: str, turn_id: str, reply: "Reply") -> None:
+    def save_reply(
+        self, account: str, turn_id: str, reply: "Reply", *, channel: str = "telegram"
+    ) -> None:
         """Persist one assistant message the moment it changes, so a crash
         between receipt and delivery cannot lose the body. ``sent_chars`` (how
-        much of the body already reached Telegram) is preserved across updates."""
+        much of the body already reached the user) is preserved across updates."""
         with self._lock, self._db:
-            self._db.execute(
-                "INSERT INTO turn_replies (account, turn_id, muse_msg_id, text, done, updated_at)"
-                " VALUES (?,?,?,?,?,?)"
-                " ON CONFLICT(account, muse_msg_id) DO UPDATE SET"
-                " text=excluded.text, done=excluded.done, updated_at=excluded.updated_at,"
-                " turn_id=excluded.turn_id,"
-                # If the body no longer starts with what we already sent, the old
-                # prefix is meaningless: reset it so the sweep republishes cleanly
-                # instead of slicing at a stale coordinate.
-                " sent_prefix=CASE WHEN instr(excluded.text, turn_replies.sent_prefix)=1"
-                "   THEN turn_replies.sent_prefix ELSE '' END,"
-                " sent_chars=CASE WHEN instr(excluded.text, turn_replies.sent_prefix)=1"
-                "   THEN turn_replies.sent_chars ELSE 0 END",
-                (account, turn_id, reply.message_id, reply.text,
-                 1 if reply.done else 0, time.time()),
-            )
+            if channel == "telegram":
+                self._db.execute(
+                    "INSERT INTO turn_replies (account, turn_id, muse_msg_id, text, done, updated_at)"
+                    " VALUES (?,?,?,?,?,?)"
+                    " ON CONFLICT(account, muse_msg_id) DO UPDATE SET"
+                    " text=excluded.text, done=excluded.done, updated_at=excluded.updated_at,"
+                    " turn_id=excluded.turn_id,"
+                    " sent_prefix=CASE WHEN instr(excluded.text, turn_replies.sent_prefix)=1"
+                    "   THEN turn_replies.sent_prefix ELSE '' END,"
+                    " sent_chars=CASE WHEN instr(excluded.text, turn_replies.sent_prefix)=1"
+                    "   THEN turn_replies.sent_chars ELSE 0 END",
+                    (account, turn_id, reply.message_id, reply.text,
+                     1 if reply.done else 0, time.time()),
+                )
+            else:
+                self._db.execute(
+                    "INSERT INTO channel_turn_replies"
+                    " (channel, account, turn_id, muse_msg_id, text, done, updated_at)"
+                    " VALUES (?,?,?,?,?,?,?)"
+                    " ON CONFLICT(channel, account, muse_msg_id) DO UPDATE SET"
+                    " text=excluded.text, done=excluded.done, updated_at=excluded.updated_at,"
+                    " turn_id=excluded.turn_id,"
+                    " sent_prefix=CASE WHEN instr(excluded.text, channel_turn_replies.sent_prefix)=1"
+                    "   THEN channel_turn_replies.sent_prefix ELSE '' END,"
+                    " sent_chars=CASE WHEN instr(excluded.text, channel_turn_replies.sent_prefix)=1"
+                    "   THEN channel_turn_replies.sent_chars ELSE 0 END",
+                    (channel, account, turn_id, reply.message_id, reply.text,
+                     1 if reply.done else 0, time.time()),
+                )
 
-    def note_partial_sent(self, account: str, muse_msg_id: str, prefix: str) -> None:
+    def note_partial_sent(
+        self, account: str, muse_msg_id: str, prefix: str, *, channel: str = "telegram"
+    ) -> None:
         """Record the exact text already published for a body. Storing the prefix
         (not a char count) keeps the coordinate system consistent with the raw
         body: the suffix is only sliced when the body still starts with it."""
+        table = "turn_replies" if channel == "telegram" else "channel_turn_replies"
+        channel_filter = "" if channel == "telegram" else " AND channel=?"
+        args = (prefix, len(prefix), account, muse_msg_id)
+        if channel != "telegram":
+            args = (prefix, len(prefix), account, muse_msg_id, channel)
         with self._lock, self._db:
             self._db.execute(
-                "UPDATE turn_replies SET sent_prefix = ?, sent_chars = ?"
-                " WHERE account = ? AND muse_msg_id = ?",
-                (prefix, len(prefix), account, muse_msg_id),
+                f"UPDATE {table} SET sent_prefix = ?, sent_chars = ?"
+                f" WHERE account = ? AND muse_msg_id = ?{channel_filter}",
+                args,
             )
 
-    def load_replies(self, turn_id: str) -> list[dict[str, Any]]:
+    def load_replies(self, turn_id: str, *, channel: str = "telegram") -> list[dict[str, Any]]:
+        table = "turn_replies" if channel == "telegram" else "channel_turn_replies"
+        channel_filter = "" if channel == "telegram" else " AND channel=?"
+        args = (turn_id,) if channel == "telegram" else (turn_id, channel)
         with self._lock:
             rows = self._db.execute(
-                "SELECT * FROM turn_replies WHERE turn_id = ? ORDER BY updated_at",
-                (turn_id,),
+                f"SELECT * FROM {table} WHERE turn_id = ?{channel_filter} ORDER BY updated_at",
+                args,
             ).fetchall()
         return [dict(row) for row in rows]
 
-    def has_replies(self, turn_id: str) -> bool:
+    def has_replies(self, turn_id: str, *, channel: str = "telegram") -> bool:
+        table = "turn_replies" if channel == "telegram" else "channel_turn_replies"
+        channel_filter = "" if channel == "telegram" else " AND channel=?"
+        args = (turn_id,) if channel == "telegram" else (turn_id, channel)
         with self._lock:
             row = self._db.execute(
-                "SELECT 1 FROM turn_replies WHERE turn_id = ? LIMIT 1", (turn_id,)
+                f"SELECT 1 FROM {table} WHERE turn_id = ?{channel_filter} LIMIT 1", args
             ).fetchone()
         return row is not None
 
@@ -1479,13 +1653,46 @@ class TaskStore:
                 out.append(d)
         return out
 
-    def open_turns(self, account: str | None = None) -> list[dict[str, Any]]:
+    def undelivered_channel_replies(
+        self, channel: str, limit: int = 200
+    ) -> list[dict[str, Any]]:
+        marks = ",".join("?" for _ in ("finished", "empty", "abandoned"))
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT r.account, r.turn_id, r.muse_msg_id, r.text, r.done,"
+                " r.sent_chars, r.sent_prefix, t.channel, t.external_chat_id, t.meta"
+                " FROM channel_turn_replies r JOIN turns t ON t.turn_id = r.turn_id"
+                f" WHERE t.channel=? AND t.status IN ({marks})"
+                " AND NOT EXISTS (SELECT 1 FROM channel_delivered_messages d"
+                "  WHERE d.channel=r.channel AND d.account=r.account"
+                "  AND d.muse_msg_id=r.muse_msg_id)"
+                " ORDER BY r.updated_at ASC LIMIT ?",
+                (channel, *("finished", "empty", "abandoned"), limit),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            full = item.get("text") or ""
+            prefix = item.get("sent_prefix") or ""
+            if prefix and not full.startswith(prefix):
+                prefix = ""
+            if full[len(prefix):].strip() or item.get("done"):
+                item["sent_prefix"] = prefix
+                out.append(item)
+        return out
+
+    def open_turns(
+        self, account: str | None = None, *, channel: str | None = None
+    ) -> list[dict[str, Any]]:
         marks = ",".join("?" for _ in OPEN_STATUSES)
         sql = f"SELECT * FROM turns WHERE status IN ({marks})"
         args: list[Any] = list(OPEN_STATUSES)
         if account:
             sql += " AND account = ?"
             args.append(account)
+        if channel is not None:
+            sql += " AND channel = ?"
+            args.append(channel)
         sql += " ORDER BY created_at"
         with self._lock:
             rows = self._db.execute(sql, args).fetchall()
@@ -1524,7 +1731,8 @@ class TaskStore:
         marks = ",".join("?" for _ in ("finished", "empty"))
         with self._lock:
             rows = self._db.execute(
-                "SELECT * FROM turns WHERE status IN ({m}) AND reply_text <> ''"
+                "SELECT * FROM turns WHERE channel='telegram'"
+                " AND status IN ({m}) AND reply_text <> ''"
                 " AND updated_at >= ? AND turn_id NOT IN"
                 " (SELECT turn_id FROM delivered_messages) ORDER BY updated_at DESC LIMIT ?".format(m=marks),
                 (*("finished", "empty"), cutoff, limit),
@@ -1735,7 +1943,9 @@ class ChatSubscription:
                 # Persist the body the moment it changes: a crash before
                 # delivery must not lose text that was already received.
                 try:
-                    self.store.save_reply(self.account, turn_id, rest[0])
+                    self.store.save_reply(
+                        self.account, turn_id, rest[0], channel=view.channel
+                    )
                 except Exception:
                     log.warning("[%s] could not persist reply for %s",
                                 self.account, turn_id, exc_info=True)

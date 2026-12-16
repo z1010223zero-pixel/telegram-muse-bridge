@@ -910,7 +910,9 @@ class TelegramNotifier:
         prefix = "" if text[:1] in ("✅", "⏹", "⚠️", "❌") else "⏳ "
         await self.rt.tg.edit_message(self.chat_id, self.status_msg_id, f"{prefix}{text}")
 
-    async def publish(self, text: str, *, first: bool) -> None:
+    async def publish(
+        self, text: str, *, first: bool, message_id: str | None = None
+    ) -> None:
         for idx, chunk in enumerate(split_telegram_text(text)):
             rendered, mode = render_telegram_chunk(chunk, self.parse_mode)
             await self.rt.tg.send_message(
@@ -2079,7 +2081,7 @@ class Gateway:
         by_name = {rt.cfg.name: rt for rt in self.runtimes}
         unknown = []
         live = []
-        for row in self.store.open_turns():
+        for row in self.store.open_turns(channel="telegram"):
             if row["account"] not in by_name:
                 continue
             outcome = submit_outcome(row["submit_state"], row["status"])
@@ -2105,7 +2107,7 @@ class Gateway:
                 status_msg_id = meta.get("status_msg_id")
             except Exception:
                 pass
-            view = TurnView(row.get("session_id"))
+            view = TurnView(row.get("session_id"), channel="telegram")
             notifier = TelegramNotifier(
                 rt, chat_id, thread_id, None, status_msg_id, parse_mode=rt.cfg.parse_mode
             )
@@ -2118,6 +2120,7 @@ class Gateway:
                 hub=rt.hub,
                 view=view,
                 notifier=notifier,
+                channel="telegram",
                 no_event_stale_sec=self.cfg.no_event_stale_sec,
                 turn_max_sec=self.cfg.turn_max_sec,
             )
