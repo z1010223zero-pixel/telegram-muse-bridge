@@ -9,3 +9,4 @@ telegram-bridge/media/
 /dist/
 *.cookie
 /gadget-gateway/config.json
+/research/
