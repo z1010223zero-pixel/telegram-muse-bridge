@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 from .models import Credentials
 
 DEFAULT_ALLOWED_HOSTS = frozenset({"ilinkai.weixin.qq.com"})
+DEFAULT_QR_IMAGE_ALLOWED_HOSTS = frozenset({"ilinkai.weixin.qq.com", "liteapp.weixin.qq.com"})
 _FAKE_IP_NETWORK = ipaddress.ip_network("198.18.0.0/15")
 _HOST_LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 Resolver = Callable[[str, int], Iterable[tuple[Any, ...]]]

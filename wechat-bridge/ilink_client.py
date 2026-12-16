@@ -27,6 +27,7 @@ from .models import (
 )
 from .security import (
     DEFAULT_ALLOWED_HOSTS,
+    DEFAULT_QR_IMAGE_ALLOWED_HOSTS,
     CredentialStore,
     Resolver,
     SecurityError,
@@ -138,11 +139,17 @@ class ILinkClient:
         if self._owns_client:
             await self._client.aclose()
 
-    def _validate_url(self, url: str, *, allow_query: bool = False) -> str:
+    def _validate_url(
+        self,
+        url: str,
+        *,
+        allow_query: bool = False,
+        allowed_hosts: Iterable[str] | None = None,
+    ) -> str:
         try:
             return validate_service_url(
                 url,
-                allowed_hosts=self.config.allowed_hosts,
+                allowed_hosts=self.config.allowed_hosts if allowed_hosts is None else allowed_hosts,
                 resolver=self.config.resolver,
                 allow_query=allow_query,
                 allow_fake_ip_dns=self.config.allow_fake_ip_dns,
@@ -675,7 +682,7 @@ class QRLoginSession:
             raise ILinkError("protocol", "QR response is incomplete")
         # The image URL is for display, not fetched by this client, but it is
         # still server-controlled and must obey the same public HTTPS policy.
-        self.client._validate_url(image, allow_query=True)
+        self.client._validate_url(image, allow_query=True, allowed_hosts=self.client.config.allowed_hosts | DEFAULT_QR_IMAGE_ALLOWED_HOSTS)
         self.qrcode = QRCode(qrcode, image)
         self.status = QRStatusValue.WAIT
         self._finished = False
