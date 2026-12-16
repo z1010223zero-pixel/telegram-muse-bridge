@@ -147,6 +147,9 @@ class AccountConfig:
     web_wake_profile: str | None = None
     web_wake_vm_sha256: str = ""
     web_wake_admin_id: int | None = None
+    allowed_users: set[int] | None = None
+    allowed_chats: set[int] | None = None
+    allow_legacy_text_approvals: bool | None = None
 
     def get_start_cmd(self) -> list[str]:
         return self.start_cmd or ["systemctl", "start", self.systemd_unit]
@@ -174,6 +177,7 @@ class GatewayConfig:
     inbox_dir: str = DEFAULT_INBOX_DIR
     inbox_max_bytes: int = MAX_INBOX_BYTES
     inbox_retention_sec: int = DEFAULT_INBOX_RETENTION_SEC
+    allow_legacy_text_approvals: bool = False
 
 
 def sanitize_inbox_filename(raw: str, fallback: str = "file.bin", max_len: int = 96) -> str:
@@ -238,20 +242,55 @@ def resolve_socket_path(raw_path: str) -> str:
     return raw_path
 
 
+def _parse_optional_id_set(
+    item: dict[str, Any], primary_key: str, alias_key: str
+) -> set[int] | None:
+    has_primary = primary_key in item
+    has_alias = alias_key in item
+    if not has_primary and not has_alias:
+        return None
+    raw_primary = item.get(primary_key) if has_primary else None
+    raw_alias = item.get(alias_key) if has_alias else None
+    if has_primary and has_alias and raw_primary is not None and raw_alias is not None:
+        p_set = {int(x) for x in raw_primary}
+        a_set = {int(x) for x in raw_alias}
+        if p_set != a_set:
+            raise ValueError(f"Conflicting {primary_key} and {alias_key} on account config")
+        return p_set
+    raw_val = raw_primary if raw_primary is not None else raw_alias
+    if raw_val is None:
+        return None
+    return {int(x) for x in raw_val}
+
+
 def load_config(path: str | Path) -> GatewayConfig:
     raw = json.loads(Path(path).read_text(encoding="utf-8"))
     defaults = raw.get("defaults", {})
     hooks = raw.get("hooks", {})
     allowed_users = {int(x) for x in raw.get("allowed_user_ids", [])}
     allowed_chats = {int(x) for x in raw.get("allowed_chat_ids", [])}
-    if not allowed_users and not allowed_chats:
-        raise ValueError(
-            "Fail-Closed: refusing to start with empty allowed_user_ids and allowed_chat_ids; "
-            "configure at least one authorized Telegram user ID."
+    global_legacy_approvals = bool(
+        raw.get(
+            "allow_legacy_text_approvals",
+            defaults.get("allow_legacy_text_approvals", False),
         )
+    )
     accounts: list[AccountConfig] = []
     profiles = set()
     for item in raw.get("accounts", []):
+        acc_allowed_users = _parse_optional_id_set(item, "allowed_user_ids", "allowed_users")
+        acc_allowed_chats = _parse_optional_id_set(item, "allowed_chat_ids", "allowed_chats")
+        if acc_allowed_users is not None or acc_allowed_chats is not None:
+            eff_users = acc_allowed_users if acc_allowed_users is not None else set()
+            eff_chats = acc_allowed_chats if acc_allowed_chats is not None else set()
+        else:
+            eff_users = allowed_users
+            eff_chats = allowed_chats
+        if not eff_users and not eff_chats:
+            raise ValueError(
+                "Fail-Closed: refusing to start with empty allowed_user_ids and allowed_chat_ids; "
+                "configure at least one authorized Telegram user ID."
+            )
         profile = item.get("web_wake_profile")
         binding = item.get("web_wake_vm_sha256", "")
         admin = item.get("web_wake_admin_id")
@@ -260,9 +299,10 @@ def load_config(path: str | Path) -> GatewayConfig:
                     or not re.fullmatch("[0-9a-f]{64}", binding)
                     or profile in profiles or item.get("web_wake_cookie_file")):
                 raise ValueError("Invalid or duplicate Web Wake profile binding")
-            if admin is not None and (admin not in allowed_users or admin <= 0):
+            if admin is not None and (admin not in eff_users or admin <= 0):
                 raise ValueError("Web Wake administrator must be an allowed private user")
             profiles.add(profile)
+        item_legacy = item.get("allow_legacy_text_approvals")
         accounts.append(
             AccountConfig(
                 name=str(item["name"]),
@@ -306,6 +346,9 @@ def load_config(path: str | Path) -> GatewayConfig:
                 web_wake_admin_id=admin,
                 web_wake_cookie_file=item.get("web_wake_cookie_file") or None,
                 web_wake_after_sec=max(0, int(item.get("web_wake_after_sec", 15))),
+                allowed_users=acc_allowed_users,
+                allowed_chats=acc_allowed_chats,
+                allow_legacy_text_approvals=None if item_legacy is None else bool(item_legacy),
                 start_cmd=item.get("start_cmd"),
                 stop_cmd=item.get("stop_cmd"),
                 is_active_cmd=item.get("is_active_cmd"),
@@ -335,6 +378,7 @@ def load_config(path: str | Path) -> GatewayConfig:
             MAX_IMAGE_BYTES, int(raw.get("inbox_max_bytes") or MAX_INBOX_BYTES)
         ),
         inbox_retention_sec=max(60, int(raw.get("inbox_retention_sec") or DEFAULT_INBOX_RETENTION_SEC)),
+        allow_legacy_text_approvals=global_legacy_approvals,
     )
 
 
@@ -1117,23 +1161,54 @@ class Gateway:
             log.warning("Could not save state file %s: %s", p, exc)
             return False
 
-    def _is_authorized(self, msg: dict[str, Any]) -> bool:
-        user_id = msg.get("from", {}).get("id")
-        chat_id = msg.get("chat", {}).get("id")
-        if user_id is not None and int(user_id) in self.cfg.allowed_user_ids:
+    @staticmethod
+    def _parse_int_id(value: Any) -> int | None:
+        if value is None or isinstance(value, bool):
+            return None
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+
+    def _effective_acl(
+        self, rt: AccountRuntime | AccountConfig | None = None
+    ) -> tuple[set[int], set[int]]:
+        cfg = rt.cfg if isinstance(rt, AccountRuntime) else rt
+        if cfg is not None and (cfg.allowed_users is not None or cfg.allowed_chats is not None):
+            return (
+                set(cfg.allowed_users) if cfg.allowed_users is not None else set(),
+                set(cfg.allowed_chats) if cfg.allowed_chats is not None else set(),
+            )
+        return self.cfg.allowed_user_ids, self.cfg.allowed_chat_ids
+
+    def _legacy_text_approvals_enabled(self, rt: AccountRuntime) -> bool:
+        if rt.cfg.allow_legacy_text_approvals is not None:
+            return bool(rt.cfg.allow_legacy_text_approvals)
+        return bool(self.cfg.allow_legacy_text_approvals)
+
+    def _is_authorized(
+        self, msg: dict[str, Any], rt: AccountRuntime | AccountConfig | None = None
+    ) -> bool:
+        allowed_users, allowed_chats = self._effective_acl(rt)
+        user_id = self._parse_int_id((msg.get("from") or {}).get("id"))
+        chat_id = self._parse_int_id((msg.get("chat") or {}).get("id"))
+        if user_id is not None and user_id in allowed_users:
             return True
-        if chat_id is not None and int(chat_id) in self.cfg.allowed_chat_ids:
+        if chat_id is not None and chat_id in allowed_chats:
             return True
         return False
 
-    def _is_authorized_callback(self, cq: dict[str, Any]) -> bool:
+    def _is_authorized_callback(
+        self, cq: dict[str, Any], rt: AccountRuntime | AccountConfig | None = None
+    ) -> bool:
         """Approval taps are stricter than messages: only allowed *users* may decide.
 
         Chat-level authorization is deliberately NOT honored here. If a group were
         whitelisted, every member of it could otherwise approve a privileged action.
         """
-        user_id = (cq.get("from") or {}).get("id")
-        return user_id is not None and int(user_id) in self.cfg.allowed_user_ids
+        allowed_users, _ = self._effective_acl(rt)
+        user_id = self._parse_int_id((cq.get("from") or {}).get("id"))
+        return user_id is not None and user_id in allowed_users
 
     def route_group_message(self, rt: AccountRuntime, msg: dict[str, Any], text: str) -> tuple[str, str]:
         """3-way routing for authorized messages: returns ('WAKE'|'AMBIENT', cleaned_text)."""
@@ -1556,7 +1631,7 @@ class Gateway:
         upd_id: int | None = None, on_submitted=None, dedup_msg_id: int | None = None,
         callback_claim: tuple[str, str] | None = None,
     ) -> None:
-        if not self._is_authorized(msg):
+        if not self._is_authorized(msg, rt):
             log.debug("[%s] DROP unauthorized message from %s", rt.cfg.name, msg.get("from", {}).get("id"))
             self._confirm_update(rt.cfg.name, upd_id)
             return
@@ -1876,12 +1951,11 @@ class Gateway:
         thread_id = origin.get("message_thread_id")
         actor = (cq.get("from") or {}).get("id")
 
-        if not self._is_authorized_callback(cq):
+        if not self._is_authorized_callback(cq, rt):
             log.warning(
-                "[%s] DROP unauthorized approval tap from %s (data=%s)",
+                "[%s] DROP unauthorized approval tap from %s",
                 rt.cfg.name,
                 actor,
-                data[:40],
             )
             if cq_id:
                 await rt.tg.answer_callback_query(cq_id, "无权操作", show_alert=True)
@@ -1890,7 +1964,7 @@ class Gateway:
 
         match = re.match(r"^(approve|deny)[:/](.+)$", data)
         if not match:
-            log.info("[%s] ignore unrecognized callback data: %s", rt.cfg.name, data[:60])
+            log.info("[%s] ignore unrecognized callback data", rt.cfg.name)
             if cq_id:
                 await rt.tg.answer_callback_query(cq_id, "未知按钮")
             self._confirm_update(rt.cfg.name, upd_id)
@@ -1898,33 +1972,82 @@ class Gateway:
 
         approved = match.group(1) == "approve"
         approval_id = match.group(2).strip()
+        if not self._legacy_text_approvals_enabled(rt):
+            log.warning(
+                "[%s] DROP approval callback %s: native approvals are not enabled "
+                "(allow_legacy_text_approvals=false)",
+                rt.cfg.name,
+                approval_id[:64],
+            )
+            if cq_id:
+                await rt.tg.answer_callback_query(
+                    cq_id, "当前未启用原生审批回调，请在 Muse 中直接处理", show_alert=True
+                )
+            self._confirm_update(rt.cfg.name, upd_id)
+            return
+
+        if not cq_id or chat_id is None:
+            log.warning(
+                "[%s] DROP approval callback %s with missing callback_query_id or chat_id",
+                rt.cfg.name,
+                approval_id[:64],
+            )
+            if cq_id:
+                await rt.tg.answer_callback_query(cq_id, "审批上下文不完整，已拒绝", show_alert=True)
+            self._confirm_update(rt.cfg.name, upd_id)
+            return
+
         stamp = datetime.now().strftime("%H:%M:%S")
         decided_iso = datetime.now().astimezone().isoformat(timespec="seconds")
         label = "✅ 已同意" if approved else "❌ 已拒绝"
 
-        # Outbox: record the verdict durably BEFORE any side effect. A redelivered
-        # callback whose verdict already reached Muse is skipped; one that was
-        # recorded but never delivered (crash/timeout mid-submit) is re-attempted.
-        if cq_id:
-            needs_delivery = self.store.note_callback(
-                rt.cfg.name, str(cq_id), approval_id,
-                "approve" if approved else "deny",
-                chat_id=int(chat_id) if chat_id is not None else None,
-                thread_id=thread_id,
-                msg_id=int(msg_id) if msg_id is not None else None,
-                actor=str(actor),
+        # Atomic CAS against bound issued_approvals + durable outbox insert BEFORE
+        # any side effect. Rejects unknown, cross-account, wrong-chat/message,
+        # expired, revoked, and duplicate/concurrent callbacks.
+        consume = self.store.consume_approval_callback(
+            account=rt.cfg.name,
+            callback_query_id=str(cq_id),
+            approval_id=approval_id,
+            verdict="approve" if approved else "deny",
+            channel="telegram",
+            bot_id=rt.bot_id or None,
+            chat_id=int(chat_id),
+            thread_id=thread_id,
+            msg_id=int(msg_id) if msg_id is not None else None,
+            actor=str(actor),
+        )
+        if not consume.first_claim:
+            reason_feedback = {
+                "unknown_approval": ("无效或未登记的审批", True),
+                "expired": ("该审批已过期", True),
+                "revoked": ("该审批已撤销", True),
+                "cross_account": ("审批上下文不匹配，已拒绝", True),
+                "wrong_channel": ("审批上下文不匹配，已拒绝", True),
+                "wrong_bot": ("审批上下文不匹配，已拒绝", True),
+                "wrong_chat": ("审批上下文不匹配，已拒绝", True),
+                "wrong_thread": ("审批上下文不匹配，已拒绝", True),
+                "wrong_message": ("审批上下文不匹配，已拒绝", True),
+                "payload_mismatch": ("审批上下文不匹配，已拒绝", True),
+                "already_consumed": ("该审批已处理", False),
+                "duplicate_callback_id": ("该审批已处理", False),
+            }
+            notice, alert = reason_feedback.get(consume.reason, ("审批无法处理", True))
+            log.info(
+                "[%s] reject/skip approval callback %s for %s (reason=%s)",
+                rt.cfg.name,
+                cq_id,
+                approval_id[:64],
+                consume.reason,
             )
-            if not needs_delivery:
-                log.info("[%s] callback %s already submitted, ignored", rt.cfg.name, cq_id)
-                self._confirm_update(rt.cfg.name, upd_id)
-                return
+            await rt.tg.answer_callback_query(cq_id, notice, show_alert=alert)
+            self._confirm_update(rt.cfg.name, upd_id)
+            return
 
         # 1) stop the client-side spinner immediately
-        if cq_id:
-            await rt.tg.answer_callback_query(cq_id, label)
+        await rt.tg.answer_callback_query(cq_id, label)
 
         # 2) freeze the card: drop the buttons and stamp the verdict on it
-        if chat_id is not None and msg_id is not None:
+        if msg_id is not None:
             await rt.tg.clear_inline_keyboard(int(chat_id), int(msg_id))
             original = (origin.get("text") or "").strip()
             if original:
@@ -1932,16 +2055,11 @@ class Gateway:
                     int(chat_id), int(msg_id), f"{original}\n\n{label} · {stamp}"
                 )
 
-        if chat_id is None:
-            log.warning("[%s] approval %s has no chat, verdict dropped", rt.cfg.name, approval_id)
-            self._confirm_update(rt.cfg.name, upd_id)
-            return
-
         log.info(
             "[%s] approval %s -> %s by user %s", rt.cfg.name, approval_id, match.group(1), actor
         )
 
-        # 3) hand the verdict to Muse as a regular inbound message
+        # 3) hand the verdict to Muse as a legacy synthetic inbound message (opt-in only)
         synthetic: dict[str, Any] = {
             "message_id": int(msg_id) if msg_id is not None else 0,
             "chat": chat,
@@ -1959,14 +2077,10 @@ class Gateway:
         }
         if thread_id is not None:
             synthetic["message_thread_id"] = thread_id
-        if cq_id:
-            cq = str(cq_id)
-            claim = self.store.advance_callback(rt.cfg.name, cq)
-            if claim is not None:
-                await self._run_callback_claim(rt, claim, synthetic, upd_id)
-        else:
-            # Legacy synthetic callbacks without a Telegram query id.
-            await self._process_message(rt, synthetic, internal=True, upd_id=upd_id)
+        cq_str = str(cq_id)
+        claim = self.store.advance_callback(rt.cfg.name, cq_str)
+        if claim is not None:
+            await self._run_callback_claim(rt, claim, synthetic, upd_id)
         self._confirm_update(rt.cfg.name, upd_id)
 
     async def _poll_account(self, rt: AccountRuntime) -> None:
@@ -2295,8 +2409,11 @@ class Gateway:
     async def _sweep_pending_callbacks(self) -> None:
         """Reconcile due verdicts; deliver terminal warnings on a separate queue."""
         by_name = {rt.cfg.name: rt for rt in self.runtimes}
+        legacy_enabled = {
+            name: rt for name, rt in by_name.items() if self._legacy_text_approvals_enabled(rt)
+        }
         self.store.renew_callback_claims(self._callback_claims)
-        for pending in self.store.pending_callbacks(accounts=by_name):
+        for pending in self.store.pending_callbacks(accounts=legacy_enabled):
             account, cq = pending["account"], pending["callback_query_id"]
             rt = by_name[account]
             row = self.store.advance_callback(account, cq)
