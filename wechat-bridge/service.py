@@ -12,6 +12,7 @@ import stat
 import sys
 import time
 from collections import deque
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
@@ -27,6 +28,17 @@ import httpx
 from channel_models import InboundEventStatus
 from muse_delivery import SubscriptionHub, TaskStore, TurnView, submit_outcome
 from muse_turn_driver import TurnDriver
+from runtime_lease import (
+    DEFAULT_SESSION_LEASE_TTL_SEC,
+    DEFAULT_TURN_SUBMIT_LEASE_TTL_SEC,
+    LEASE_SESSION,
+    LEASE_TURN_SUBMIT,
+    RuntimeLeaseStore,
+    SESSION_CONFLICTING_KINDS,
+    TURN_SUBMIT_CONFLICTING_KINDS,
+    default_lease_db_path,
+    session_resource_key,
+)
 from tg_muse_ondemand_gateway import AccountConfig, AccountRuntime, MuseSocketClient
 
 from .burst import BurstMerger
@@ -73,6 +85,7 @@ class WeChatService:
         self.transports = dict(transports or {})
         self.stop_event = asyncio.Event()
         self.store: TaskStore | None = None
+        self.lease_store: RuntimeLeaseStore | None = None
         self.sessions: WeChatSessionStore | None = None
         self.context_tokens: ContextTokenStore | None = None
         self.outbox: OutboundDeliveryManager | None = None
@@ -91,6 +104,9 @@ class WeChatService:
         if self._initialized:
             return
         self.store = TaskStore(self.cfg.turn_db)
+        self.lease_store = RuntimeLeaseStore(
+            default_lease_db_path(self.cfg.turn_db), turn_db_path=self.cfg.turn_db
+        )
         self.sessions = WeChatSessionStore(self.cfg.state_file)
         state_dir = Path(self.cfg.state_file).parent
         self.context_tokens = ContextTokenStore(state_dir)
@@ -133,6 +149,9 @@ class WeChatService:
                 ),
                 tg=None,
                 sock=MuseSocketClient(account.socket_path),
+                lease_store=self.lease_store,
+                turn_store=self.store,
+                channel="wechat",
             )
             hub = SubscriptionHub(
                 account=account.muse_account,
@@ -559,65 +578,95 @@ class WeChatService:
                 key=f"media-notice:{first['event_id']}",
             )
         session_id = self.sessions.resolve(runtime.cfg.name, user_id)
-        async with self._session_lock(account, session_id):
+        lease_store = runtime.rt.lease_store or self.lease_store
+        session_key = session_resource_key(account, session_id)
+        async with AsyncExitStack() as session_stack:
+            await session_stack.enter_async_context(self._session_lock(account, session_id))
+            if lease_store is not None:
+                await session_stack.enter_async_context(
+                    lease_store.hold_lease(
+                        session_key,
+                        LEASE_SESSION,
+                        account=account,
+                        channel="wechat",
+                        ttl_sec=DEFAULT_SESSION_LEASE_TTL_SEC,
+                        wait_timeout_sec=float(runtime.cfg.wake_timeout_sec) + 300.0,
+                        conflict_kinds=SESSION_CONFLICTING_KINDS,
+                        metadata={"user_id": user_id, "session_id": session_id},
+                    )
+                )
             runtime.rt.in_flight += 1
             try:
-                if runtime.cfg.notify_on_wake and not runtime.rt.awake:
-                    await self._send_notice(
-                        runtime,
-                        user_id,
-                        "⏳ 正在唤醒 Muse，请稍候。",
-                        key=f"wake:{first['event_id']}",
+                async with AsyncExitStack() as submit_stack:
+                    if lease_store is not None:
+                        await submit_stack.enter_async_context(
+                            lease_store.hold_lease(
+                                session_key,
+                                LEASE_TURN_SUBMIT,
+                                account=account,
+                                channel="wechat",
+                                ttl_sec=DEFAULT_TURN_SUBMIT_LEASE_TTL_SEC,
+                                wait_timeout_sec=float(runtime.cfg.wake_timeout_sec) + 30.0,
+                                conflict_kinds=TURN_SUBMIT_CONFLICTING_KINDS,
+                                metadata={"user_id": user_id, "session_id": session_id},
+                            )
+                        )
+                    if runtime.cfg.notify_on_wake and not runtime.rt.awake:
+                        await self._send_notice(
+                            runtime,
+                            user_id,
+                            "⏳ 正在唤醒 Muse，请稍候。",
+                            key=f"wake:{first['event_id']}",
+                        )
+                    try:
+                        await runtime.rt.ensure_awake()
+                    except TimeoutError:
+                        await self._send_notice(
+                            runtime,
+                            user_id,
+                            "❌ Muse 唤醒超时；SDK 仍在重连，请稍后重新发送。",
+                            key=f"wake-timeout:{first['event_id']}",
+                        )
+                        return
+                    message_id = str(first.get("message_id") or first["event_id"])
+                    existing = self.store.turn_by_external_message(
+                        "wechat", account, user_id, message_id
                     )
-                try:
-                    await runtime.rt.ensure_awake()
-                except TimeoutError:
-                    await self._send_notice(
-                        runtime,
-                        user_id,
-                        "❌ Muse 唤醒超时；SDK 仍在重连，请稍后重新发送。",
-                        key=f"wake-timeout:{first['event_id']}",
+                    if existing is not None:
+                        for item in items:
+                            self.store.mark_inbound_processed(
+                                "wechat", account, str(item["event_id"])
+                            )
+                        return
+                    turn_id = self.store.create_channel_turn(
+                        channel="wechat",
+                        account=account,
+                        session_id=session_id,
+                        session_key=f"wechat:{runtime.cfg.name}:{user_id}",
+                        external_chat_id=user_id,
+                        external_message_id=message_id,
                     )
-                    return
-                message_id = str(first.get("message_id") or first["event_id"])
-                existing = self.store.turn_by_external_message(
-                    "wechat", account, user_id, message_id
-                )
-                if existing is not None:
                     for item in items:
                         self.store.mark_inbound_processed(
                             "wechat", account, str(item["event_id"])
                         )
-                    return
-                turn_id = self.store.create_channel_turn(
-                    channel="wechat",
-                    account=account,
-                    session_id=session_id,
-                    session_key=f"wechat:{runtime.cfg.name}:{user_id}",
-                    external_chat_id=user_id,
-                    external_message_id=message_id,
-                )
-                for item in items:
-                    self.store.mark_inbound_processed(
-                        "wechat", account, str(item["event_id"])
+                    assert self.outbox is not None
+                    view = TurnView(session_id, channel="wechat")
+                    notifier = WeChatNotifier(
+                        self.outbox, account=account, destination=user_id, turn_id=turn_id
                     )
-                assert self.outbox is not None
-                view = TurnView(session_id, channel="wechat")
-                notifier = WeChatNotifier(
-                    self.outbox, account=account, destination=user_id, turn_id=turn_id
-                )
-                driver = TurnDriver(
-                    account=account,
-                    turn_id=turn_id,
-                    session_id=session_id,
-                    socket_path=runtime.cfg.socket_path,
-                    store=self.store,
-                    hub=runtime.hub,
-                    view=view,
-                    notifier=notifier,
-                    channel="wechat",
-                )
-                ok, detail = await driver.submit(text)
+                    driver = TurnDriver(
+                        account=account,
+                        turn_id=turn_id,
+                        session_id=session_id,
+                        socket_path=runtime.cfg.socket_path,
+                        store=self.store,
+                        hub=runtime.hub,
+                        view=view,
+                        notifier=notifier,
+                        channel="wechat",
+                    )
+                    ok, detail = await driver.submit(text)
                 if ok:
                     await driver.run()
                 else:
@@ -636,35 +685,55 @@ class WeChatService:
     ) -> None:
         assert self.store is not None
         assert self.outbox is not None
-        runtime.rt.in_flight += 1
-        try:
-            if not self.store.recover_turn_status(row, "resumed"):
-                return
-            if driver is None:
-                destination = str(row.get("external_chat_id") or "")
-                if not destination:
-                    return
-                driver = TurnDriver(
-                    account=runtime.cfg.muse_account,
-                    turn_id=row["turn_id"],
-                    session_id=row.get("session_id"),
-                    socket_path=runtime.cfg.socket_path,
-                    store=self.store,
-                    hub=runtime.hub,
-                    view=TurnView(row.get("session_id"), channel="wechat"),
-                    notifier=WeChatNotifier(
-                        self.outbox,
-                        account=runtime.cfg.muse_account,
-                        destination=destination,
-                        turn_id=row["turn_id"],
-                    ),
-                    channel="wechat",
+        account = runtime.cfg.muse_account
+        session_id = row.get("session_id")
+        lease_store = runtime.rt.lease_store or self.lease_store
+        session_key = session_resource_key(account, session_id)
+        async with AsyncExitStack() as stack:
+            if session_id:
+                await stack.enter_async_context(self._session_lock(account, str(session_id)))
+            if lease_store is not None:
+                await stack.enter_async_context(
+                    lease_store.hold_lease(
+                        session_key,
+                        LEASE_SESSION,
+                        account=account,
+                        channel="wechat",
+                        ttl_sec=DEFAULT_SESSION_LEASE_TTL_SEC,
+                        wait_timeout_sec=float(runtime.cfg.wake_timeout_sec) + 300.0,
+                        conflict_kinds=SESSION_CONFLICTING_KINDS,
+                        metadata={"turn_id": row["turn_id"], "resumed": True},
+                    )
                 )
-            await driver.resume()
-            await driver.run()
-        finally:
-            runtime.rt.in_flight -= 1
-            runtime.rt.last_active_at = time.monotonic()
+            runtime.rt.in_flight += 1
+            try:
+                if not self.store.recover_turn_status(row, "resumed"):
+                    return
+                if driver is None:
+                    destination = str(row.get("external_chat_id") or "")
+                    if not destination:
+                        return
+                    driver = TurnDriver(
+                        account=account,
+                        turn_id=row["turn_id"],
+                        session_id=session_id,
+                        socket_path=runtime.cfg.socket_path,
+                        store=self.store,
+                        hub=runtime.hub,
+                        view=TurnView(session_id, channel="wechat"),
+                        notifier=WeChatNotifier(
+                            self.outbox,
+                            account=account,
+                            destination=destination,
+                            turn_id=row["turn_id"],
+                        ),
+                        channel="wechat",
+                    )
+                await driver.resume()
+                await driver.run()
+            finally:
+                runtime.rt.in_flight -= 1
+                runtime.rt.last_active_at = time.monotonic()
 
     async def _recover(self) -> None:
         assert self.store is not None
@@ -793,6 +862,8 @@ class WeChatService:
                 await asyncio.gather(task, return_exceptions=True)
         if self.store is not None:
             self.store.close()
+        if self.lease_store is not None:
+            self.lease_store.close()
 
 
 def _install_signal_handlers(stop_event: asyncio.Event) -> None:

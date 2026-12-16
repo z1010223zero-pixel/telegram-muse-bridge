@@ -37,6 +37,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import deque
+from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -54,6 +55,21 @@ from muse_delivery import (
 )
 from muse_turn_driver import TurnDriver
 from muse_web_wake import wake_vm, wake_profile
+from runtime_lease import (
+    DEFAULT_SESSION_LEASE_TTL_SEC,
+    DEFAULT_SLEEP_LEASE_TTL_SEC,
+    DEFAULT_TURN_SUBMIT_LEASE_TTL_SEC,
+    DEFAULT_WAKE_LEASE_TTL_SEC,
+    LEASE_SESSION,
+    LEASE_TURN_SUBMIT,
+    LEASE_WAKE,
+    RuntimeLeaseStore,
+    SESSION_CONFLICTING_KINDS,
+    TURN_SUBMIT_CONFLICTING_KINDS,
+    WAKE_CONFLICTING_KINDS,
+    default_lease_db_path,
+    session_resource_key,
+)
 
 log = logging.getLogger("tg_muse_gateway")
 
@@ -623,6 +639,10 @@ class AccountRuntime:
     ambient_buffers: dict[str, deque[dict[str, Any]]] = field(default_factory=dict)
     # Long-lived subscribe_chat streams for this account
     hub: "SubscriptionHub | None" = None
+    # Cross-process SQLite WAL lease coordinator & shared ledger reference
+    lease_store: RuntimeLeaseStore | None = None
+    turn_store: TaskStore | None = None
+    channel: str = "telegram"
 
     web_waking: bool = False
 
@@ -777,6 +797,57 @@ class AccountRuntime:
         rc, _, _ = await self._run_cmd(self.cfg.get_is_active_cmd(), timeout=10.0)
         return rc == 0
 
+    def _open_turns_count(self, account: str) -> int:
+        if self.turn_store is not None:
+            return self.turn_store.count_open(account)
+        if self.lease_store is not None:
+            return self.lease_store.count_open_turns(account)
+        return 0
+
+    async def _wake_as_leader(self, deadline: float | None = None) -> tuple[bool, bool]:
+        log.info("[%s] Waking up %s ...", self.cfg.name, self.cfg.systemd_unit)
+        rc, _, err = await self._run_cmd(self.cfg.get_start_cmd(), timeout=20.0)
+        if rc != 0:
+            raise RuntimeError(f"Failed to start {self.cfg.systemd_unit} (rc={rc}): {err}")
+
+        started = time.monotonic()
+        if deadline is None:
+            deadline = started + self.cfg.wake_timeout_sec
+        fallback = None
+        try:
+            while (remaining := deadline - time.monotonic()) > 0:
+                try:
+                    ready, name = await asyncio.wait_for(self.sock.probe_ready(), remaining)
+                except asyncio.TimeoutError:
+                    break
+                if ready:
+                    self.awake = True
+                    self.muse_name = name
+                    self.last_active_at = time.monotonic()
+                    log.info(
+                        "[%s] Ready (muse_name=%s, socket=%s)",
+                        self.cfg.name,
+                        name or "unknown",
+                        self.sock.socket_path,
+                    )
+                    return True, True
+                now = time.monotonic()
+                if now >= deadline:
+                    break
+                if ((self.cfg.web_wake_profile or self.cfg.web_wake_cookie_file) and fallback is None
+                        and now - started >= self.cfg.web_wake_after_sec):
+                    fallback = asyncio.create_task(self._web_fallback(self.cfg.web_wake_cookie_file))
+                await asyncio.sleep(min(1.0, deadline - now))
+        finally:
+            if fallback is not None:
+                fallback.cancel()
+                await asyncio.gather(fallback, return_exceptions=True)
+
+        raise TimeoutError(
+            f"{self.cfg.systemd_unit} started, but did not connect to Muse within "
+            f"{self.cfg.wake_timeout_sec}s (socket={self.sock.socket_path})."
+        )
+
     async def ensure_awake(self) -> tuple[bool, bool]:
         """Ensure musegadget service is started and registered. Returns (ready, was_woken_now)."""
         ready, name = await self.sock.probe_ready()
@@ -794,63 +865,107 @@ class AccountRuntime:
                 self.last_active_at = time.monotonic()
                 return True, False
 
-            log.info("[%s] Waking up %s ...", self.cfg.name, self.cfg.systemd_unit)
-            rc, _, err = await self._run_cmd(self.cfg.get_start_cmd(), timeout=20.0)
-            if rc != 0:
-                raise RuntimeError(f"Failed to start {self.cfg.systemd_unit} (rc={rc}): {err}")
+            if self.lease_store is None:
+                return await self._wake_as_leader()
 
-            started = time.monotonic()
-            deadline = started + self.cfg.wake_timeout_sec
-            fallback = None
-            try:
-                while (remaining := deadline - time.monotonic()) > 0:
-                    try:
-                        ready, name = await asyncio.wait_for(self.sock.probe_ready(), remaining)
-                    except asyncio.TimeoutError:
-                        break
-                    if ready:
-                        self.awake = True
-                        self.muse_name = name
-                        self.last_active_at = time.monotonic()
-                        log.info(
-                            "[%s] Ready (muse_name=%s, socket=%s)",
+            deadline = time.monotonic() + self.cfg.wake_timeout_sec
+            coalesced_logged = False
+            while True:
+                lease = self.lease_store.try_acquire(
+                    self.cfg.name,
+                    LEASE_WAKE,
+                    account=self.cfg.name,
+                    channel=self.channel,
+                    ttl_sec=DEFAULT_WAKE_LEASE_TTL_SEC,
+                    conflict_kinds=WAKE_CONFLICTING_KINDS,
+                    metadata={"unit": self.cfg.systemd_unit},
+                )
+                if lease is not None:
+                    hb_stop = asyncio.Event()
+                    hb_task = asyncio.create_task(
+                        self.lease_store._heartbeat_loop(
                             self.cfg.name,
-                            name or "unknown",
-                            self.sock.socket_path,
+                            LEASE_WAKE,
+                            lease.holder_id,
+                            DEFAULT_WAKE_LEASE_TTL_SEC,
+                            hb_stop,
                         )
-                        return True, True
-                    now = time.monotonic()
-                    if now >= deadline:
-                        break
-                    if ((self.cfg.web_wake_profile or self.cfg.web_wake_cookie_file) and fallback is None
-                            and now - started >= self.cfg.web_wake_after_sec):
-                        fallback = asyncio.create_task(self._web_fallback(self.cfg.web_wake_cookie_file))
-                    await asyncio.sleep(min(1.0, deadline - now))
-            finally:
-                if fallback is not None:
-                    fallback.cancel()
-                    await asyncio.gather(fallback, return_exceptions=True)
+                    )
+                    try:
+                        ready, name = await self.sock.probe_ready()
+                        if ready:
+                            self.awake = True
+                            self.muse_name = name
+                            self.last_active_at = time.monotonic()
+                            return True, False
+                        return await self._wake_as_leader(deadline=deadline)
+                    finally:
+                        hb_stop.set()
+                        hb_task.cancel()
+                        await asyncio.gather(hb_task, return_exceptions=True)
+                        self.lease_store.release(self.cfg.name, LEASE_WAKE, lease.holder_id)
 
-            raise TimeoutError(
-                f"{self.cfg.systemd_unit} started, but did not connect to Muse within "
-                f"{self.cfg.wake_timeout_sec}s (socket={self.sock.socket_path})."
-            )
+                # Another process holds an active wake or sleep lease: coalesce cleanly.
+                if not coalesced_logged:
+                    active_wake = self.lease_store.get_lease(self.cfg.name, LEASE_WAKE)
+                    if active_wake is not None:
+                        log.info(
+                            "[%s] Suppressing duplicate wake; coalescing with %s (pid=%d)",
+                            self.cfg.name,
+                            active_wake.channel or active_wake.holder_id[:8],
+                            active_wake.holder_pid,
+                        )
+                    coalesced_logged = True
+                ready, name = await self.sock.probe_ready()
+                if ready:
+                    self.awake = True
+                    self.muse_name = name
+                    self.last_active_at = time.monotonic()
+                    return True, False
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        f"{self.cfg.systemd_unit} did not connect to Muse within "
+                        f"{self.cfg.wake_timeout_sec}s while coalescing wake "
+                        f"(socket={self.sock.socket_path})."
+                    )
+                await asyncio.sleep(min(0.25, remaining))
+
+    async def _stop_service_unlocked(self, reason: str) -> bool:
+        active = await self.is_service_active()
+        if not active and not self.awake:
+            return False
+        log.info("[%s] Stopping %s (reason=%s)", self.cfg.name, self.cfg.systemd_unit, reason)
+        rc, _, err = await self._run_cmd(self.cfg.get_stop_cmd(), timeout=20.0)
+        if rc != 0:
+            log.warning("[%s] Failed to stop %s (rc=%d): %s", self.cfg.name, self.cfg.systemd_unit, rc, err)
+            return False
+        self.awake = False
+        self.last_active_at = 0.0
+        return True
 
     async def sleep_now(self, reason: str = "idle") -> bool:
         async with self.wake_lock:
             if self.in_flight > 0:
                 return False
-            active = await self.is_service_active()
-            if not active and not self.awake:
-                return False
-            log.info("[%s] Stopping %s (reason=%s)", self.cfg.name, self.cfg.systemd_unit, reason)
-            rc, _, err = await self._run_cmd(self.cfg.get_stop_cmd(), timeout=20.0)
-            if rc != 0:
-                log.warning("[%s] Failed to stop %s (rc=%d): %s", self.cfg.name, self.cfg.systemd_unit, rc, err)
-                return False
-            self.awake = False
-            self.last_active_at = 0.0
-            return True
+            if self.lease_store is None:
+                return await self._stop_service_unlocked(reason)
+            async with self.lease_store.sleep_gate(
+                self.cfg.name,
+                channel=self.channel,
+                ttl_sec=DEFAULT_SLEEP_LEASE_TTL_SEC,
+                open_turns_checker=self._open_turns_count,
+                metadata={"reason": reason},
+            ) as (lease, block_reason):
+                if lease is None:
+                    log.info(
+                        "[%s] Sleep blocked by cross-process gate (%s; reason=%s)",
+                        self.cfg.name,
+                        block_reason,
+                        reason,
+                    )
+                    return False
+                return await self._stop_service_unlocked(reason)
 
 
 class TelegramNotifier:
@@ -937,6 +1052,9 @@ class Gateway:
         self._update_failures: dict[tuple[str, int], int] = {}
         self.sessions_state: dict[str, dict[str, Any]] = {}
         self.store = TaskStore(cfg.turn_db)
+        self.lease_store = RuntimeLeaseStore(
+            default_lease_db_path(cfg.turn_db), turn_db_path=cfg.turn_db
+        )
         self.session_locks: dict[str, asyncio.Lock] = {}
         self._callback_claims: dict[tuple[str, str], str] = {}
         self._handler_tasks: set[asyncio.Task] = set()
@@ -1653,63 +1771,15 @@ class Gateway:
             wake_progress_stop = asyncio.Event()
             wake_progress_task: asyncio.Task | None = None
             try:
-                ready_now, _ = await rt.sock.probe_ready()
-                if not ready_now and rt.cfg.notify_on_wake:
-                    notice = await rt.tg.send_message(
-                        chat_id,
-                        f"⏳ 正在唤醒 {rt.cfg.name} …\n"
-                        "（正在等待 Gadget SDK 连接，就绪后会立刻回复）",
-                        reply_to_message_id=reply_to,
-                        thread_id=thread_id,
-                    )
-                    wake_notice_id = notice.get("message_id")
-                    if wake_notice_id is not None:
-                        wake_progress_task = asyncio.create_task(
-                            self._wake_progress_loop(
-                                rt, chat_id, wake_notice_id, time.monotonic(), wake_progress_stop
-                            )
-                        )
-
-                await rt.ensure_awake()
-                rt.last_active_at = time.monotonic()
-
-                wake_progress_stop.set()
-                if wake_progress_task is not None:
-                    wake_progress_task.cancel()
-                    await asyncio.gather(wake_progress_task, return_exceptions=True)
-                    wake_progress_task = None
-
-                image_payload = None
-                if has_photo:
-                    image_payload = await self._extract_image(rt, msg)
-                elif has_file:
-                    saved_path, save_error, inline_image = await self._save_attachment(rt, attachment)
-                    if save_error:
-                        if wake_notice_id is not None:
-                            await rt.tg.delete_message(chat_id, wake_notice_id)
-                            wake_notice_id = None
-                        await rt.tg.send_message(
-                            chat_id,
-                            f"❌ {save_error}",
-                            reply_to_message_id=reply_to,
-                            thread_id=thread_id,
-                        )
-                        self._confirm_update(rt.cfg.name, upd_id)
-                        return
-                    if inline_image is not None:
-                        image_payload = inline_image
-                    elif saved_path is not None:
-                        outbound_text = self._build_attachment_prompt(
-                            saved_path, attachment, raw_text
-                        )
-
-                if ambient_items:
-                    ctx_lines = "\n".join(f"- {it['sender']}: {it['text']}" for it in ambient_items)
-                    outbound_text = f"[群聊近期上下文]\n{ctx_lines}\n\n[当前向你提问]\n{outbound_text}"
-
                 session_id = rt.resolve_session_id(chat_id, thread_id)
                 session_lock = self.get_session_lock(rt.cfg.name, session_id)
-                if session_lock.locked():
+                lease_store = rt.lease_store or self.lease_store
+                session_key = session_resource_key(rt.cfg.name, session_id)
+                session_busy = session_lock.locked() or (
+                    lease_store is not None
+                    and lease_store.get_lease(session_key, LEASE_SESSION) is not None
+                )
+                if session_busy:
                     await rt.tg.send_message(
                         chat_id,
                         "⏳ 这个会话上一条任务还在跑（Muse 只能串行处理同一会话），"
@@ -1718,92 +1788,179 @@ class Gateway:
                         thread_id=thread_id,
                     )
 
-                async with session_lock:
-                    existing = (
-                        self.store.turn_by_user_msg(rt.cfg.name, chat_id, dedup_id)
-                        if dedup_id else None
-                    )
-                    if existing is not None:
-                        log.warning(
-                            "[%s] duplicate update for tg msg %s (turn %s already created); "
-                            "confirming offset without resubmitting",
-                            rt.cfg.name, msg_id, existing["turn_id"][:8],
-                        )
-                        self.store.event(
-                            existing["turn_id"], "duplicate_update_ignored",
-                            {"upd_id": upd_id, "bot_msg_id": msg_id},
-                        )
-                        self._close_outbox_if_delivered(rt, existing, on_submitted)
-                        self._confirm_update(rt.cfg.name, upd_id)
-                        return
-                    turn_id = self.store.create_turn(
-                        account=rt.cfg.name,
-                        session_id=session_id,
-                        session_key=rt._chat_key(chat_id, thread_id),
-                        chat_id=chat_id,
-                        thread_id=thread_id,
-                        user_tg_msg_id=dedup_id,
-                        callback_claim=callback_claim,
-                    )
-                    # The request is now on disk: a crash from here on is handled
-                    # by _resume_open_turns(), so Telegram may forget the update.
-                    self._confirm_update(rt.cfg.name, upd_id)
-                    view = TurnView(session_id)
-                    notifier = TelegramNotifier(
-                        rt, chat_id, thread_id, reply_to, wake_notice_id,
-                        parse_mode=rt.cfg.parse_mode,
-                    )
-                    driver = TurnDriver(
-                        account=rt.cfg.name,
-                        turn_id=turn_id,
-                        session_id=session_id,
-                        socket_path=rt.cfg.socket_path,
-                        store=self.store,
-                        hub=rt.hub,
-                        view=view,
-                        notifier=notifier,
-                        no_event_stale_sec=self.cfg.no_event_stale_sec,
-                        turn_max_sec=self.cfg.turn_max_sec,
-                    )
-                    self.store.update(turn_id, status="submitting")
-                    log.info("[%s] turn %s start chat=%s session=%s",
-                             rt.cfg.name, turn_id[:8], chat_id, session_id or "main")
-                    try:
-                        ok, err = await driver.submit(
-                            outbound_text,
-                            image=image_payload,
-                            ready_timeout=float(rt.cfg.wake_timeout_sec),
-                        )
-                        if ok:
-                            self.store.update(
-                                turn_id,
-                                meta=json.dumps({"status_msg_id": notifier.status_msg_id}),
+                async with AsyncExitStack() as session_stack:
+                    await session_stack.enter_async_context(session_lock)
+                    if lease_store is not None:
+                        await session_stack.enter_async_context(
+                            lease_store.hold_lease(
+                                session_key,
+                                LEASE_SESSION,
+                                account=rt.cfg.name,
+                                channel="telegram",
+                                ttl_sec=DEFAULT_SESSION_LEASE_TTL_SEC,
+                                wait_timeout_sec=float(self.cfg.turn_max_sec),
+                                conflict_kinds=SESSION_CONFLICTING_KINDS,
+                                metadata={"chat_id": chat_id, "session_id": session_id or "main"},
                             )
-                            # The verdict/request has actually reached Muse: let the
-                            # caller (approval outbox) mark itself submitted now, not
-                            # after the whole possibly hour-long turn runs.
-                            if on_submitted is not None:
-                                try:
-                                    on_submitted(turn_id)
-                                except Exception:
-                                    log.warning("[%s] on_submitted hook failed", rt.cfg.name)
-                        if not ok:
-                            if callback_claim is not None:
-                                return  # outbox records rejection/unknown and owns the notice
-                            if notifier.status_msg_id is not None:
-                                await notifier.set_status(f"⚠️ {err}")
-                            else:
-                                await rt.tg.send_message(
+                        )
+
+                    driver = None
+                    view = None
+                    try:
+                        async with AsyncExitStack() as submit_stack:
+                            if lease_store is not None:
+                                await submit_stack.enter_async_context(
+                                    lease_store.hold_lease(
+                                        session_key,
+                                        LEASE_TURN_SUBMIT,
+                                        account=rt.cfg.name,
+                                        channel="telegram",
+                                        ttl_sec=DEFAULT_TURN_SUBMIT_LEASE_TTL_SEC,
+                                        wait_timeout_sec=float(rt.cfg.wake_timeout_sec) + 30.0,
+                                        conflict_kinds=TURN_SUBMIT_CONFLICTING_KINDS,
+                                        metadata={"chat_id": chat_id, "session_id": session_id or "main"},
+                                    )
+                                )
+
+                            ready_now, _ = await rt.sock.probe_ready()
+                            if not ready_now and rt.cfg.notify_on_wake:
+                                notice = await rt.tg.send_message(
                                     chat_id,
-                                    f"⚠️ {err}",
+                                    f"⏳ 正在唤醒 {rt.cfg.name} …\n"
+                                    "（正在等待 Gadget SDK 连接，就绪后会立刻回复）",
                                     reply_to_message_id=reply_to,
                                     thread_id=thread_id,
                                 )
-                            return
+                                wake_notice_id = notice.get("message_id")
+                                if wake_notice_id is not None:
+                                    wake_progress_task = asyncio.create_task(
+                                        self._wake_progress_loop(
+                                            rt, chat_id, wake_notice_id, time.monotonic(), wake_progress_stop
+                                        )
+                                    )
+
+                            await rt.ensure_awake()
+                            rt.last_active_at = time.monotonic()
+
+                            wake_progress_stop.set()
+                            if wake_progress_task is not None:
+                                wake_progress_task.cancel()
+                                await asyncio.gather(wake_progress_task, return_exceptions=True)
+                                wake_progress_task = None
+
+                            image_payload = None
+                            if has_photo:
+                                image_payload = await self._extract_image(rt, msg)
+                            elif has_file:
+                                saved_path, save_error, inline_image = await self._save_attachment(rt, attachment)
+                                if save_error:
+                                    if wake_notice_id is not None:
+                                        await rt.tg.delete_message(chat_id, wake_notice_id)
+                                        wake_notice_id = None
+                                    await rt.tg.send_message(
+                                        chat_id,
+                                        f"❌ {save_error}",
+                                        reply_to_message_id=reply_to,
+                                        thread_id=thread_id,
+                                    )
+                                    self._confirm_update(rt.cfg.name, upd_id)
+                                    return
+                                if inline_image is not None:
+                                    image_payload = inline_image
+                                elif saved_path is not None:
+                                    outbound_text = self._build_attachment_prompt(
+                                        saved_path, attachment, raw_text
+                                    )
+
+                            if ambient_items:
+                                ctx_lines = "\n".join(f"- {it['sender']}: {it['text']}" for it in ambient_items)
+                                outbound_text = f"[群聊近期上下文]\n{ctx_lines}\n\n[当前向你提问]\n{outbound_text}"
+
+                            existing = (
+                                self.store.turn_by_user_msg(rt.cfg.name, chat_id, dedup_id)
+                                if dedup_id else None
+                            )
+                            if existing is not None:
+                                log.warning(
+                                    "[%s] duplicate update for tg msg %s (turn %s already created); "
+                                    "confirming offset without resubmitting",
+                                    rt.cfg.name, msg_id, existing["turn_id"][:8],
+                                )
+                                self.store.event(
+                                    existing["turn_id"], "duplicate_update_ignored",
+                                    {"upd_id": upd_id, "bot_msg_id": msg_id},
+                                )
+                                self._close_outbox_if_delivered(rt, existing, on_submitted)
+                                self._confirm_update(rt.cfg.name, upd_id)
+                                return
+                            turn_id = self.store.create_turn(
+                                account=rt.cfg.name,
+                                session_id=session_id,
+                                session_key=rt._chat_key(chat_id, thread_id),
+                                chat_id=chat_id,
+                                thread_id=thread_id,
+                                user_tg_msg_id=dedup_id,
+                                callback_claim=callback_claim,
+                            )
+                            # The request is now on disk: a crash from here on is handled
+                            # by _resume_open_turns(), so Telegram may forget the update.
+                            self._confirm_update(rt.cfg.name, upd_id)
+                            view = TurnView(session_id)
+                            notifier = TelegramNotifier(
+                                rt, chat_id, thread_id, reply_to, wake_notice_id,
+                                parse_mode=rt.cfg.parse_mode,
+                            )
+                            driver = TurnDriver(
+                                account=rt.cfg.name,
+                                turn_id=turn_id,
+                                session_id=session_id,
+                                socket_path=rt.cfg.socket_path,
+                                store=self.store,
+                                hub=rt.hub,
+                                view=view,
+                                notifier=notifier,
+                                no_event_stale_sec=self.cfg.no_event_stale_sec,
+                                turn_max_sec=self.cfg.turn_max_sec,
+                            )
+                            self.store.update(turn_id, status="submitting")
+                            log.info("[%s] turn %s start chat=%s session=%s",
+                                     rt.cfg.name, turn_id[:8], chat_id, session_id or "main")
+                            ok, err = await driver.submit(
+                                outbound_text,
+                                image=image_payload,
+                                ready_timeout=float(rt.cfg.wake_timeout_sec),
+                            )
+                            if ok:
+                                self.store.update(
+                                    turn_id,
+                                    meta=json.dumps({"status_msg_id": notifier.status_msg_id}),
+                                )
+                                # The verdict/request has actually reached Muse: let the
+                                # caller (approval outbox) mark itself submitted now, not
+                                # after the whole possibly hour-long turn runs.
+                                if on_submitted is not None:
+                                    try:
+                                        on_submitted(turn_id)
+                                    except Exception:
+                                        log.warning("[%s] on_submitted hook failed", rt.cfg.name)
+                            if not ok:
+                                if callback_claim is not None:
+                                    return  # outbox records rejection/unknown and owns the notice
+                                if notifier.status_msg_id is not None:
+                                    await notifier.set_status(f"⚠️ {err}")
+                                else:
+                                    await rt.tg.send_message(
+                                        chat_id,
+                                        f"⚠️ {err}",
+                                        reply_to_message_id=reply_to,
+                                        thread_id=thread_id,
+                                    )
+                                return
 
                         status = await driver.run()
                     finally:
-                        await driver.close_tracking()
+                        if driver is not None:
+                            await driver.close_tracking()
                     reply_text = view.joined_text()
                     rt.last_active_at = time.monotonic()
                     log.info("[%s] turn %s end status=%s chars=%d task=%s",
@@ -2063,6 +2220,12 @@ class Gateway:
                 # this process did not start it (restart, or driver detached).
                 running = self.store.count_open(rt.cfg.name)
                 if running:
+                    rt.last_active_at = now
+                    continue
+                lease_store = rt.lease_store or self.lease_store
+                if lease_store is not None and lease_store.sleep_blockers(
+                    rt.cfg.name, open_turns_checker=self.store.count_open
+                ):
                     rt.last_active_at = now
                     continue
                 if rt.awake and rt.last_active_at > 0 and (now - rt.last_active_at) >= rt.cfg.idle_timeout_sec:
@@ -2363,8 +2526,24 @@ class Gateway:
 
     async def _drive_resumed(self, driver: TurnDriver, rt: AccountRuntime) -> None:
         lock = self.get_session_lock(driver.account, driver.session_id)
+        lease_store = rt.lease_store or self.lease_store
+        session_key = session_resource_key(driver.account, driver.session_id)
         try:
-            async with lock:
+            async with AsyncExitStack() as stack:
+                await stack.enter_async_context(lock)
+                if lease_store is not None:
+                    await stack.enter_async_context(
+                        lease_store.hold_lease(
+                            session_key,
+                            LEASE_SESSION,
+                            account=driver.account,
+                            channel="telegram",
+                            ttl_sec=DEFAULT_SESSION_LEASE_TTL_SEC,
+                            wait_timeout_sec=float(self.cfg.turn_max_sec),
+                            conflict_kinds=SESSION_CONFLICTING_KINDS,
+                            metadata={"turn_id": driver.turn_id, "resumed": True},
+                        )
+                    )
                 rt.in_flight += 1
                 try:
                     await driver.resume()
@@ -2394,6 +2573,9 @@ class Gateway:
                 cfg=acc,
                 tg=TelegramClient(acc.bot_token, self.cfg.telegram_api_base),
                 sock=MuseSocketClient(acc.socket_path),
+                lease_store=self.lease_store,
+                turn_store=self.store,
+                channel="telegram",
             )
             saved_sessions = self.sessions_state.get(acc.name)
             if isinstance(saved_sessions, dict):
@@ -2450,6 +2632,7 @@ class Gateway:
             if rt.hub is not None:
                 await rt.hub.shutdown()
         self.store.close()
+        self.lease_store.close()
 
 
 def main() -> int:
