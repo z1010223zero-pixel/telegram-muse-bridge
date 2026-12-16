@@ -611,6 +611,7 @@ class TaskStore:
                 f"ledger schema version {version} is newer than supported {SCHEMA_VERSION}"
             )
         if version == SCHEMA_VERSION:
+            self._verify_schema()
             return
 
         for statement in SCHEMA_STATEMENTS:
@@ -666,12 +667,38 @@ class TaskStore:
         self._db.execute("CREATE INDEX IF NOT EXISTS idx_callback_notices"
                          " ON callbacks(notice_due) WHERE notice_due IS NOT NULL")
 
-        self._db.execute(
-            "INSERT OR IGNORE INTO schema_migrations(version, applied_at, checksum)"
-            " VALUES (?,?,?)",
-            (SCHEMA_VERSION, time.time(), SCHEMA_CHECKSUM),
-        )
+        recorded = self._db.execute(
+            "SELECT checksum FROM schema_migrations WHERE version=?", (SCHEMA_VERSION,)
+        ).fetchone()
+        if recorded is not None and recorded["checksum"] != SCHEMA_CHECKSUM:
+            raise RuntimeError("ledger schema checksum does not match this build")
+        if recorded is None:
+            self._db.execute(
+                "INSERT INTO schema_migrations(version, applied_at, checksum)"
+                " VALUES (?,?,?)",
+                (SCHEMA_VERSION, time.time(), SCHEMA_CHECKSUM),
+            )
         self._db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+    def _verify_schema(self) -> None:
+        recorded = self._db.execute(
+            "SELECT checksum FROM schema_migrations WHERE version=?", (SCHEMA_VERSION,)
+        ).fetchone()
+        if recorded is None or recorded["checksum"] != SCHEMA_CHECKSUM:
+            raise RuntimeError("ledger schema checksum does not match this build")
+        required = {
+            "turns": {"channel", "external_chat_id", "external_message_id"},
+            "turn_replies": {"sent_chars", "sent_prefix"},
+            "callbacks": {"submitted", "claim", "notice_due"},
+            "inbound_events": {"payload_json", "status"},
+            "outbound_deliveries": {"idempotency_key", "chunk_index", "status"},
+        }
+        for table, columns in required.items():
+            present = {
+                row["name"] for row in self._db.execute(f"PRAGMA table_info({table})")
+            }
+            if not columns.issubset(present):
+                raise RuntimeError(f"ledger table {table} is missing required columns")
 
     # -- writes -------------------------------------------------------------
     def create_turn(
@@ -688,16 +715,25 @@ class TaskStore:
         turn_id = uuid.uuid4().hex
         now = time.time()
         with self._lock, self._db:
+            self._db.execute("BEGIN IMMEDIATE")
             if callback_claim is not None:
                 # Fence check and turn insertion must be one write transaction,
                 # even when another process recovers an expired pre-turn lease.
-                self._db.execute("BEGIN IMMEDIATE")
                 live = self._db.execute(
                     "SELECT 1 FROM callbacks WHERE account=? AND callback_query_id=?"
                     " AND submitted=0 AND claim=?", (account, *callback_claim),
                 ).fetchone()
                 if not live:
                     raise StaleCallbackClaim()
+            collision = self._db.execute(
+                "SELECT 1 FROM turns WHERE account=? AND chat_id=? AND user_tg_msg_id=?"
+                " AND channel!='telegram' LIMIT 1",
+                (account, chat_id, user_tg_msg_id),
+            ).fetchone()
+            if collision is not None:
+                raise LegacyIdCollision(
+                    "legacy integer projection collision; use full external IDs"
+                )
             self._db.execute(
                 "INSERT INTO turns (turn_id, account, session_id, session_key, chat_id,"
                 " thread_id, user_tg_msg_id, created_at, updated_at)"
@@ -750,12 +786,13 @@ class TaskStore:
                 return existing["turn_id"]
 
             projected = self._db.execute(
-                "SELECT external_chat_id, external_message_id FROM turns"
-                " WHERE channel=? AND account=? AND chat_id=? AND user_tg_msg_id=?",
-                (channel, account, chat_projection, message_projection),
+                "SELECT channel, external_chat_id, external_message_id FROM turns"
+                " WHERE account=? AND chat_id=? AND user_tg_msg_id=?",
+                (account, chat_projection, message_projection),
             ).fetchall()
             if any(
-                row["external_chat_id"] != external_chat_id
+                row["channel"] != channel
+                or row["external_chat_id"] != external_chat_id
                 or row["external_message_id"] != external_message_id
                 for row in projected
             ):
@@ -891,8 +928,9 @@ class TaskStore:
         """
         with self._lock:
             row = self._db.execute(
-                "SELECT * FROM turns WHERE account = ? AND chat_id = ?"
-                " AND user_tg_msg_id = ? ORDER BY created_at DESC LIMIT 1",
+                "SELECT * FROM turns WHERE account = ? AND channel = 'telegram'"
+                " AND chat_id = ? AND user_tg_msg_id = ?"
+                " ORDER BY created_at DESC LIMIT 1",
                 (account, chat_id, user_tg_msg_id),
             ).fetchone()
         return dict(row) if row else None
@@ -973,6 +1011,28 @@ class TaskStore:
                 (channel, account, external_event_id),
             ).fetchone()
         return dict(row) if row else None
+
+    def mark_inbound_processing(
+        self, channel: str, account: str, external_event_id: str,
+    ) -> bool:
+        with self._lock, self._db:
+            cur = self._db.execute(
+                "UPDATE inbound_events SET status='processing', updated_at=?"
+                " WHERE channel=? AND account=? AND external_event_id=? AND status='pending'",
+                (time.time(), channel, account, external_event_id),
+            )
+            return cur.rowcount == 1
+
+    def reset_inbound_processing(
+        self, *, channel: str, account: str,
+    ) -> int:
+        with self._lock, self._db:
+            cur = self._db.execute(
+                "UPDATE inbound_events SET status='pending', updated_at=?"
+                " WHERE channel=? AND account=? AND status='processing'",
+                (time.time(), channel, account),
+            )
+            return cur.rowcount
 
     def mark_inbound_processed(
         self, channel: str, account: str, external_event_id: str,
@@ -1100,11 +1160,15 @@ class TaskStore:
     def pending_outbound_deliveries(
         self, limit: int = 100, *, channel: str | None = None,
         account: str | None = None,
+        statuses: tuple[str, ...] = ("pending",),
     ) -> list[dict[str, Any]]:
-        if limit < 1:
+        if limit < 1 or not statuses:
             return []
-        where = ["status='pending'"]
-        args: list[Any] = []
+        if any(status not in OUTBOUND_STATUSES for status in statuses):
+            raise ValueError("invalid outbound status filter")
+        placeholders = ",".join("?" for _ in statuses)
+        where = [f"status IN ({placeholders})"]
+        args: list[Any] = list(statuses)
         if channel is not None:
             where.append("channel=?")
             args.append(channel)
@@ -1222,7 +1286,8 @@ class TaskStore:
             def lookup(msg_id: int):
                 return self._db.execute(
                     "SELECT turn_id, submit_state, status FROM turns WHERE account=?"
-                    " AND chat_id=? AND user_tg_msg_id=? ORDER BY created_at DESC LIMIT 1",
+                    " AND channel='telegram' AND chat_id=? AND user_tg_msg_id=?"
+                    " ORDER BY created_at DESC LIMIT 1",
                     (account, row["chat_id"], msg_id),
                 ).fetchone()
 

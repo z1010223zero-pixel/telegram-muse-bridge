@@ -16,7 +16,7 @@ from wechat_bridge.ilink_client import (
     ILinkClientConfig,
     QRLoginSession,
 )
-from wechat_bridge.models import Credentials, QRStatusValue, SendStatus
+from wechat_bridge.models import Credentials, ILinkError, QRStatusValue, SendStatus
 from wechat_bridge.security import CredentialStore
 from wechat_bridge.sync_store import SyncStore
 
@@ -190,6 +190,30 @@ class LoginTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ClientProtocolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_dns_pinning_uses_validated_address_and_sni(self):
+        client = ILinkClient(config())
+        try:
+            url, headers, extensions = client._pinned_target(
+                BASE + "/ilink/bot/getupdates", {"Accept": "application/json"}
+            )
+            self.assertEqual(url, "https://93.184.216.34/ilink/bot/getupdates")
+            self.assertEqual(headers["Host"], "ilinkai.weixin.qq.com")
+            self.assertEqual(extensions["sni_hostname"], "ilinkai.weixin.qq.com")
+        finally:
+            await client.aclose()
+
+    async def test_dns_pinning_rejects_rebinding_private_answer(self):
+        def private(host, port):
+            return [(2, 1, 6, "", ("10.0.0.8", port))]
+
+        client = ILinkClient(ILinkClientConfig(resolver=private))
+        try:
+            with self.assertRaises(ILinkError) as raised:
+                client._pinned_target(BASE + "/x", {})
+            self.assertEqual(raised.exception.kind, "security")
+        finally:
+            await client.aclose()
+
     async def test_public_headers_lossless_id_and_caller_owned_cursor(self):
         requests = []
 

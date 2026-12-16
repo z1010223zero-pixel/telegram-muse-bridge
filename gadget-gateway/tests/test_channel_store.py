@@ -183,6 +183,17 @@ class ChannelStoreTest(unittest.TestCase):
         self.assertEqual(self.scalar("SELECT COUNT(*) FROM schema_migrations"), 1)
         self.assertEqual(self.scalar("SELECT COUNT(*) FROM turns"), 1)
 
+    def test_schema_checksum_mismatch_fails_closed(self) -> None:
+        store = self.open_store()
+        store.close()
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute(
+                "UPDATE schema_migrations SET checksum='tampered' WHERE version=?",
+                (ledger.SCHEMA_VERSION,),
+            )
+        with self.assertRaises(RuntimeError):
+            ledger.TaskStore(self.path)
+
     def test_failed_migration_rolls_back_all_ddl_and_version_stamp(self) -> None:
         self.make_legacy_db(extra_sql="CREATE TABLE inbound_events (wrong TEXT);")
         with self.assertRaises(sqlite3.OperationalError):
@@ -275,6 +286,42 @@ class ChannelStoreTest(unittest.TestCase):
         self.assertEqual(store.get(first)["external_message_id"], "message-1")
         self.assertEqual(self.scalar("SELECT COUNT(*) FROM turns"), 1)
 
+    def test_cross_channel_projection_collision_fails_closed(self) -> None:
+        store = self.open_store()
+        with patch.object(ledger, "legacy_int_id", return_value=123):
+            store.create_channel_turn(
+                channel="wechat", account="account-a", session_id="side",
+                session_key="wechat:chat-1", external_chat_id="chat-1",
+                external_message_id="message-1",
+            )
+            self.assertIsNone(store.turn_by_user_msg("account-a", 123, 123))
+            with self.assertRaises(ledger.LegacyIdCollision):
+                store.create_turn(
+                    account="account-a", session_id=None, session_key="123",
+                    chat_id=123, thread_id=None, user_tg_msg_id=123,
+                )
+            with self.assertRaises(ledger.LegacyIdCollision):
+                store.create_channel_turn(
+                    channel="telegram", account="account-a", session_id=None,
+                    session_key="123", external_chat_id="123",
+                    external_message_id="123",
+                )
+
+    def test_inbound_processing_claim_and_restart_reset(self) -> None:
+        store = self.open_store()
+        store.record_inbound_event(
+            channel="wechat", account="account-a", external_event_id="event-1",
+        )
+        self.assertTrue(store.mark_inbound_processing("wechat", "account-a", "event-1"))
+        self.assertFalse(store.mark_inbound_processing("wechat", "account-a", "event-1"))
+        self.assertEqual(store.pending_inbound_events(), [])
+        self.assertEqual(store.reset_inbound_processing(
+            channel="wechat", account="account-a"
+        ), 1)
+        self.assertEqual(
+            store.pending_inbound_events()[0]["external_event_id"], "event-1"
+        )
+
     def test_inbound_pending_and_failed_states(self) -> None:
         store = self.open_store()
         for event_id in ("a", "b", "c"):
@@ -339,6 +386,12 @@ class ChannelStoreTest(unittest.TestCase):
             )
         pending = store.pending_outbound_deliveries()
         self.assertEqual([row["idempotency_key"] for row in pending], ["key-5"])
+        refresh = store.pending_outbound_deliveries(
+            statuses=("pending", "pending_refresh")
+        )
+        self.assertEqual(
+            [row["idempotency_key"] for row in refresh], ["key-3", "key-5"]
+        )
         with self.assertRaises(ValueError):
             store.update_outbound_delivery(
                 "wechat", "account-a", "chat-1", "key-5", status="invented"

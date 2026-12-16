@@ -29,6 +29,33 @@ def _default_resolver(host: str, port: int) -> Iterable[tuple[Any, ...]]:
     return socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
 
 
+def resolve_public_addresses(
+    host: str,
+    port: int = 443,
+    *,
+    resolver: Resolver | None = None,
+) -> list[str]:
+    resolve = resolver or _default_resolver
+    try:
+        answers = list(resolve(host, port))
+    except OSError as exc:
+        raise SecurityError("service host could not be resolved") from exc
+    if not answers:
+        raise SecurityError("service host has no addresses")
+    addresses: list[str] = []
+    for answer in answers:
+        try:
+            address = ipaddress.ip_address(str(answer[4][0]).split("%", 1)[0])
+        except (IndexError, ValueError) as exc:
+            raise SecurityError("invalid DNS answer") from exc
+        if not address.is_global:
+            raise SecurityError("service host resolves to a non-public IP")
+        text = str(address)
+        if text not in addresses:
+            addresses.append(text)
+    return addresses
+
+
 def validate_service_url(
     url: str,
     *,
@@ -86,20 +113,7 @@ def validate_service_url(
     # injected test allowlist (127.1, 2130706433, 0x7f000001, ...).
     if literal is None and not any(c.isalpha() for c in host):
         raise SecurityError("numeric service hosts are not allowed")
-    resolve = resolver or _default_resolver
-    try:
-        answers = list(resolve(host, 443))
-    except OSError as exc:
-        raise SecurityError("service host could not be resolved") from exc
-    if not answers:
-        raise SecurityError("service host has no addresses")
-    for answer in answers:
-        try:
-            address = ipaddress.ip_address(str(answer[4][0]).split("%", 1)[0])
-        except (IndexError, ValueError) as exc:
-            raise SecurityError("invalid DNS answer") from exc
-        if not address.is_global:
-            raise SecurityError("service host resolves to a non-public IP")
+    resolve_public_addresses(host, 443, resolver=resolver)
     return url
 
 
