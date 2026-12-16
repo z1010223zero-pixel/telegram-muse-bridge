@@ -438,8 +438,9 @@ os._exit(137)
         g.store.update(unk_tid, submit_state="unknown", status="unknown")
         self.assertEqual(g.store.count_open(rt.cfg.name), 1)
 
+        rt.cfg.idle_timeout_sec = 0.01
         rt.awake = True
-        rt.last_active_at = time.monotonic() - 999.0
+        rt.last_active_at = 0.001
         rt.sleep_now = AsyncMock(return_value=True)
 
         watchdog_task = asyncio.create_task(g._idle_watchdog())
@@ -449,7 +450,7 @@ os._exit(137)
 
         # Once WeChat turn finishes, idle watchdog puts Muse to sleep
         g.store.update(wx_tid, status="finished")
-        rt.last_active_at = time.monotonic() - 999.0
+        rt.last_active_at = 0.001
         self.assertEqual(g.store.count_open(rt.cfg.name), 0)
         deadline = time.monotonic() + 2.0
         while rt.sleep_now.await_count == 0 and time.monotonic() < deadline:
