@@ -95,13 +95,22 @@ async def _run_worker(
     )
     try:
         assert proc.stdout is not None
-        raw = await asyncio.wait_for(
-            proc.stdout.read(MAX_WORKER_STDOUT_BYTES + 1),
-            timeout=timeout_sec,
-        )
+        chunks: list[bytes] = []
+        total = 0
+        deadline = asyncio.get_running_loop().time() + timeout_sec
+        while True:
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                raise asyncio.TimeoutError
+            chunk = await asyncio.wait_for(proc.stdout.read(65536), timeout=remaining)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_WORKER_STDOUT_BYTES:
+                return {"ok": False, "outcome": "unknown", "code": "stdout_overflow"}
+            chunks.append(chunk)
         await asyncio.wait_for(proc.wait(), timeout=5.0)
-        if len(raw) > MAX_WORKER_STDOUT_BYTES:
-            return {"ok": False, "outcome": "unknown", "code": "stdout_overflow"}
+        raw = b"".join(chunks)
         text = raw.decode("utf-8", "replace").strip()
         if not text:
             return {"ok": False, "outcome": "unknown", "code": f"empty_exit_{proc.returncode}"}

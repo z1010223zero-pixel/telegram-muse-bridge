@@ -94,6 +94,8 @@ def extract_preview_candidates(context_result: Any) -> list[dict[str, str]]:
     """Extract allowlisted official preview/snapshot paths from ``/api/computer/context``.
 
     Only returns paths matching:
+      - ``/fs/raw/workspace/.hatch-browser/<safe_image_filename>`` (mapped from
+        ``sandbox://workspace/.hatch-browser/<safe_image_filename>``)
       - ``/api/browser-activity/actions/<id>/snapshot``
       - ``/api/computer/previews/<task_id>/<sha256>``
     """
@@ -102,19 +104,66 @@ def extract_preview_candidates(context_result: Any) -> list[dict[str, str]]:
     candidates: list[dict[str, str]] = []
     seen: set[str] = set()
 
-    def _consider(path: str, *, task_id: str = "", artifact_id: str = "", kind: str = "browser_screenshot") -> None:
+    def _consider(
+        path: str,
+        *,
+        task_id: str = "",
+        artifact_id: str = "",
+        kind: str = "browser_screenshot",
+        expected_sha256: str = "",
+        page_title: str = "",
+        domain: str = "",
+    ) -> None:
         if not isinstance(path, str):
             return
         clean = path.strip().split("?", 1)[0]
+        if clean.startswith("sandbox://workspace/.hatch-browser/"):
+            fname = clean[len("sandbox://workspace/.hatch-browser/") :]
+            if re.fullmatch(r"[A-Za-z0-9._-]{1,220}\.(?:jpg|jpeg|png|webp)", fname, re.I) and ".." not in fname:
+                mapped = f"/fs/raw/workspace/.hatch-browser/{fname}"
+                if mapped not in seen:
+                    seen.add(mapped)
+                    candidates.append(
+                        {
+                            "path": mapped,
+                            "task_id": task_id,
+                            "artifact_id": artifact_id or fname.rsplit(".", 1)[0][:64],
+                            "kind": kind,
+                            "expected_sha256": expected_sha256,
+                            "page_title": page_title,
+                            "domain": domain,
+                        }
+                    )
+            return
         if clean in seen:
             return
         if re.fullmatch(r"/api/browser-activity/actions/[A-Za-z0-9._:-]{1,128}/snapshot", clean):
             seen.add(clean)
-            candidates.append({"path": clean, "task_id": task_id, "artifact_id": artifact_id or clean.split("/")[-2], "kind": kind})
+            candidates.append(
+                {
+                    "path": clean,
+                    "task_id": task_id,
+                    "artifact_id": artifact_id or clean.split("/")[-2],
+                    "kind": kind,
+                    "expected_sha256": expected_sha256,
+                    "page_title": page_title,
+                    "domain": domain,
+                }
+            )
         elif re.fullmatch(r"/api/computer/previews/[A-Za-z0-9._:-]{1,128}/[0-9a-fA-F]{16,128}", clean):
             seen.add(clean)
             parts = clean.split("/")
-            candidates.append({"path": clean, "task_id": task_id or parts[-2], "artifact_id": artifact_id or parts[-1][:32], "kind": kind})
+            candidates.append(
+                {
+                    "path": clean,
+                    "task_id": task_id or parts[-2],
+                    "artifact_id": artifact_id or parts[-1][:32],
+                    "kind": kind,
+                    "expected_sha256": expected_sha256,
+                    "page_title": page_title,
+                    "domain": domain,
+                }
+            )
 
     for list_key in ("tasks", "computer_control_tasks", "browser_tasks"):
         items = context_result.get(list_key)
@@ -123,17 +172,51 @@ def extract_preview_candidates(context_result: Any) -> list[dict[str, str]]:
         for item in items:
             if not isinstance(item, dict):
                 continue
-            tid = str(item.get("task_id") or item.get("id") or "").strip()
+            tid = str(item.get("browser_task_id") or item.get("task_id") or item.get("id") or "").strip()
+            site = item.get("current_site") if isinstance(item.get("current_site"), dict) else {}
+            domain = str(site.get("domain") or "").strip()[:120]
+            page_title = str(site.get("page_title") or "").strip()[:120]
+
+            # Highest priority: official latest_screenshot object from /api/computer/context
+            latest_shot = item.get("latest_screenshot")
+            if isinstance(latest_shot, dict):
+                shot_url = latest_shot.get("url")
+                shot_sha = str(latest_shot.get("sha256") or "").strip().lower()
+                shot_aid = str(latest_shot.get("action_id") or "").strip()
+                if isinstance(shot_url, str):
+                    _consider(
+                        shot_url,
+                        task_id=tid,
+                        artifact_id=shot_aid,
+                        kind="browser_latest_screenshot",
+                        expected_sha256=shot_sha,
+                        page_title=page_title,
+                        domain=domain,
+                    )
+
             for key in ("preview_url", "snapshot_url", "screenshot_url", "url"):
                 val = item.get(key)
                 if isinstance(val, str):
-                    _consider(val, task_id=tid)
+                    _consider(val, task_id=tid, page_title=page_title, domain=domain)
             sha = str(item.get("preview_sha256") or item.get("sha256") or "").strip()
             if tid and sha and re.fullmatch(r"[0-9a-fA-F]{16,128}", sha):
-                _consider(f"/api/computer/previews/{tid}/{sha}", task_id=tid, artifact_id=sha[:32])
+                _consider(
+                    f"/api/computer/previews/{tid}/{sha}",
+                    task_id=tid,
+                    artifact_id=sha[:32],
+                    expected_sha256=sha.lower(),
+                    page_title=page_title,
+                    domain=domain,
+                )
             aid = str(item.get("latest_action_id") or item.get("action_id") or "").strip()
             if aid and _SAFE_ID_RE.fullmatch(aid):
-                _consider(f"/api/browser-activity/actions/{aid}/snapshot", task_id=tid, artifact_id=aid)
+                _consider(
+                    f"/api/browser-activity/actions/{aid}/snapshot",
+                    task_id=tid,
+                    artifact_id=aid,
+                    page_title=page_title,
+                    domain=domain,
+                )
 
     return candidates
 
@@ -237,7 +320,7 @@ async def _stream_binary_media(session: Any, path: str, *, max_bytes: int = DEFA
         status = int(getattr(stream, "status", 0) or 0)
         if status != 200:
             return status, b""
-        async for chunk in stream.iter_bytes():
+        async for chunk in stream:
             if not chunk:
                 continue
             total += len(chunk)
@@ -254,9 +337,12 @@ async def cmd_list_approvals(expected_sha256: str) -> dict[str, Any]:
     if sess_info["vm_state"] in _SLEEPING_STATES:
         return {"ok": False, "code": "vm_sleeping", "vm_state": sess_info["vm_state"]}
 
-    session, stop, runner = await _open_noise_session(
-        sess_info["vm_id"], sess_info["vm_name"], sess_info["token"]
-    )
+    try:
+        session, stop, runner = await _open_noise_session(
+            sess_info["vm_id"], sess_info["vm_name"], sess_info["token"]
+        )
+    except (ConnectionError, TimeoutError):
+        return {"ok": False, "code": "vm_sleeping", "vm_state": sess_info["vm_state"]}
     try:
         res = await session.request("GET", "/approvals", timeout=12.0, service="sentinel")
         status = int(res.get("status", 0) or 0)
@@ -287,9 +373,12 @@ async def cmd_decide_approval(expected_sha256: str, approval_id: str, decision: 
 
     from musegadget.noise.envelope import Header
 
-    session, stop, runner = await _open_noise_session(
-        sess_info["vm_id"], sess_info["vm_name"], sess_info["token"]
-    )
+    try:
+        session, stop, runner = await _open_noise_session(
+            sess_info["vm_id"], sess_info["vm_name"], sess_info["token"]
+        )
+    except (ConnectionError, TimeoutError):
+        return {"ok": False, "code": "vm_sleeping", "vm_state": sess_info["vm_state"]}
     try:
         encoded_id = urllib.parse.quote(aid, safe="")
         payload = json.dumps({"approval_id": aid, "decision": decision}).encode("utf-8")
@@ -337,9 +426,12 @@ async def cmd_capture_browser(
     if sess_info["vm_state"] in _SLEEPING_STATES:
         return {"ok": False, "code": "vm_sleeping", "vm_state": sess_info["vm_state"]}
 
-    session, stop, runner = await _open_noise_session(
-        sess_info["vm_id"], sess_info["vm_name"], sess_info["token"]
-    )
+    try:
+        session, stop, runner = await _open_noise_session(
+            sess_info["vm_id"], sess_info["vm_name"], sess_info["token"]
+        )
+    except (ConnectionError, TimeoutError):
+        return {"ok": False, "code": "vm_sleeping", "vm_state": sess_info["vm_state"]}
     try:
         candidates: list[dict[str, str]] = []
         if action_id:
@@ -373,16 +465,22 @@ async def cmd_capture_browser(
             if st != 200 or not raw:
                 continue
             meta = inspect_image_bytes(raw)
+            actual_sha = hashlib.sha256(raw).hexdigest()
+            expected_sha = str(cand.get("expected_sha256") or "").lower()
+            if expected_sha and len(expected_sha) == 64 and actual_sha != expected_sha:
+                continue
             return {
                 "ok": True,
                 "artifact_id": cand["artifact_id"],
                 "task_id": cand["task_id"],
                 "source_kind": cand["kind"],
+                "domain": cand.get("domain", ""),
+                "page_title": cand.get("page_title", ""),
                 "mime": meta.mime,
                 "width": meta.width,
                 "height": meta.height,
                 "byte_size": len(raw),
-                "sha256": hashlib.sha256(raw).hexdigest(),
+                "sha256": actual_sha,
                 "image_b64": base64.b64encode(raw).decode("ascii"),
             }
         return {"ok": False, "code": f"snapshot_unavailable_http_{last_status}"}

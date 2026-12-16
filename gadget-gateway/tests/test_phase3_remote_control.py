@@ -221,8 +221,19 @@ class PreviewCandidateAllowlistTest(unittest.TestCase):
     def test_extracts_only_official_allowlisted_paths(self) -> None:
         ctx = {
             "tasks": [
+                {
+                    "browser_task_id": "browser-task:abc",
+                    "current_site": {"domain": "example.com", "page_title": "Example Domain"},
+                    "latest_screenshot": {
+                        "action_id": "act_real",
+                        "url": "sandbox://workspace/.hatch-browser/shot_123.jpg",
+                        "sha256": "a" * 64,
+                    },
+                },
                 {"task_id": "t1", "preview_url": "/api/computer/previews/t1/abcdef0123456789?sig=ignored"},
                 {"task_id": "t2", "latest_action_id": "act_42"},
+                {"task_id": "evil0", "latest_screenshot": {"url": "sandbox://workspace/.hatch-browser/../secret.jpg"}},
+                {"task_id": "evil0b", "latest_screenshot": {"url": "sandbox://etc/passwd"}},
                 {"task_id": "evil1", "preview_url": "/etc/passwd"},
                 {"task_id": "evil2", "preview_url": "file:///var/lib/tg-muse-gateway/turns.sqlite3"},
                 {"task_id": "evil3", "preview_url": "/api/browser-activity/actions/../../secret/snapshot"},
@@ -233,6 +244,7 @@ class PreviewCandidateAllowlistTest(unittest.TestCase):
         self.assertEqual(
             paths,
             [
+                "/fs/raw/workspace/.hatch-browser/shot_123.jpg",
                 "/api/computer/previews/t1/abcdef0123456789",
                 "/api/browser-activity/actions/act_42/snapshot",
             ],
