@@ -350,6 +350,7 @@ class Harness:
             "state_file": os.path.join(self.dir, "state.json"),
             "turn_db": os.path.join(self.dir, "turns.sqlite3"),
             "telegram_api_base": f"http://127.0.0.1:{PORT}",
+            "allow_insecure_localhost": True,
             "accounts": [{
                 "name": "fake",
                 "bot_token": TOKEN,
@@ -365,6 +366,7 @@ class Harness:
         }
         with open(self.cfg, "w", encoding="utf-8") as fh:
             json.dump(cfg, fh, ensure_ascii=False, indent=2)
+        os.chmod(self.cfg, 0o600)
 
     def start_gw(self) -> None:
         out = open(self.log, "a", encoding="utf-8")
