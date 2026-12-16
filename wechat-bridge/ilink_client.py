@@ -701,14 +701,19 @@ class QRLoginSession:
         params = {"qrcode": self.qrcode.qrcode}
         if self.pending_verify_code is not None:
             params["verify_code"] = self.pending_verify_code
-        value = await self.client._request(
-            "GET",
-            base_url=self.current_base_url,
-            endpoint="ilink/bot/get_qrcode_status",
-            params=params,
-            timeout=DEFAULT_LONG_POLL_TIMEOUT_MS / 1000.0,
-            abort_signal=abort_signal,
-        )
+        try:
+            value = await self.client._request(
+                "GET",
+                base_url=self.current_base_url,
+                endpoint="ilink/bot/get_qrcode_status",
+                params=params,
+                timeout=(DEFAULT_LONG_POLL_TIMEOUT_MS / 1000.0) + 5.0,
+                abort_signal=abort_signal,
+            )
+        except ILinkError as exc:
+            if exc.kind == "timeout" and (abort_signal is None or not abort_signal.is_set()):
+                return QRStatus(self.status)
+            raise
         raw_status = value.get("status")
         try:
             status = QRStatusValue(raw_status)
