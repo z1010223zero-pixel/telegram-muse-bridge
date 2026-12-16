@@ -1,4 +1,4 @@
-# Telegram Muse Bridge Plus (v3.2.0)
+# Telegram Muse Bridge Plus (v3.3.0-unreleased)
 
 > **English** | [简体中文](README_ZH.md) | [Gadget On-Demand Gateway Deploy](gadget-gateway/DEPLOY.md) | [Architecture & Ops Runbook](docs/ARCHITECTURE_AND_OPS.md)
 
@@ -7,6 +7,14 @@
 [![CI](https://github.com/z1010223zero-pixel/telegram-muse-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/z1010223zero-pixel/telegram-muse-bridge/actions/workflows/ci.yml)
 ![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)
 ![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-green.svg)
+
+## WeChat iLink channel (v3.3.0 development)
+
+Mode 2 now has a headless WeChat iLink adapter that shares the Muse Gadget SDK, turn driver and SQLite ledger with Telegram. It supports QR/PIN/redirect login, owner-only private chats, isolated side sessions, durable replies, context-token refresh recovery, and image/video/file transfers with size and retention limits.
+
+Telegram and WeChat run as independent processes. WeChat defaults to its own side sessions, does not read Telegram credentials, and does not support group chats, voice, shared main sessions or cross-process wake aggregation. Real-account and production validation are still pending. See the [deployment guide](docs/wechat-integration/DEPLOYMENT.md), [capability matrix](docs/wechat-integration/CAPABILITY_MATRIX.md) and [test report](docs/wechat-integration/TEST_REPORT.md).
+
+Automatic relay of files generated in the Muse main chat is not implemented: the official SDK currently exposes verified text events but no structured attachment schema. The bridge does not guess file paths or read arbitrary host files.
 
 ## [v3.2.0 · SDK-first Web Wake](https://github.com/z1010223zero-pixel/telegram-muse-bridge/releases/tag/v3.2.0)
 
@@ -79,6 +87,8 @@ Optional [Web Wake](gadget-gateway/DEPLOY.md#可选-web-wake) runs only when SDK
 ├── README_ZH.md                               # 简体中文完整文档
 ├── AGENTS.md                                  # One-sentence auto-deploy runbook for Meta Muse (Mode 1)
 ├── docs/ARCHITECTURE_AND_OPS.md               # Architecture, deployment, recovery & rollback runbook
+├── wechat-bridge/                             # v3.3.0: headless WeChat iLink channel, login, media and tests
+├── docs/wechat-integration/                   # Research, architecture, security, tests and deployment
 ├── gadget-gateway/                            # Mode 2 (v3.2.0): VPS On-Demand Gateway for Muse Gadget SDK
 │   ├── tg_muse_ondemand_gateway.py            # Multi-account 24/7 Telegram listener + on-demand wake/sleep
 │   ├── muse_profile.py                        # Optional isolated Chrome login and VM binding
@@ -96,19 +106,23 @@ Optional [Web Wake](gadget-gateway/DEPLOY.md#可选-web-wake) runs only when SDK
 │   ├── config.template.json
 │   ├── plugins/hindsight_sync.py              # Shared post-record Hindsight memory sync plugin
 │   └── bin/
-└── tests/                                     # 39 bridge tests plus 56 gateway tests under gadget-gateway/tests
+└── tests/                                     # 39 legacy bridge tests; gateway and WeChat suites live beside their code
 ```
 
 ---
 
 ## Verification
 
-Run the 95 offline tests on Linux with Python 3.11 and Bash. No live accounts or Chrome installation are needed.
+Run the offline suites on Linux with Python 3.11, Bash and `jq`. No live accounts or Chrome installation are needed.
 
 ```bash
+python3 -m pip install -r wechat-bridge/requirements.txt
 python3 -m unittest discover -s gadget-gateway/tests -v
+PYTHONPATH=gadget-gateway python3 -m unittest discover -s wechat-bridge/tests -v
 PYTHONPATH=gadget-gateway python3 -m unittest discover -s tests -v
 ```
+
+Current offline results: 97 gateway tests, 96 WeChat tests and 39 legacy bridge tests pass (one platform-dependent symlink test is skipped). Mock success is not real-account acceptance.
 
 ## License
 

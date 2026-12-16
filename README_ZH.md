@@ -1,4 +1,4 @@
-# Telegram Muse Bridge Plus (v3.2.0)
+# Telegram Muse Bridge Plus (v3.3.0 未发布)
 
 > [English](README.md) | **简体中文** | [Mode 2 按需唤醒部署手册](gadget-gateway/DEPLOY.md) | [Mode 1 架构与运维手册](docs/ARCHITECTURE_AND_OPS.md)
 
@@ -7,6 +7,14 @@
 [![CI](https://github.com/z1010223zero-pixel/telegram-muse-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/z1010223zero-pixel/telegram-muse-bridge/actions/workflows/ci.yml)
 ![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)
 ![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-green.svg)
+
+## 微信 iLink 渠道（v3.3.0 开发中）
+
+Mode 2 新增无头微信 iLink 适配器，与 Telegram 共用 Muse Gadget SDK、TurnDriver 和 SQLite 账本。支持 QR/PIN/redirect 登录、默认仅 owner 私聊、渠道隔离侧会话、持久回复、context token 失效补发，以及带大小和保留期限制的图片/视频/文件传输。
+
+Telegram 与微信使用独立进程。微信默认独立 side session，不读取 Telegram 凭据；不支持群聊、语音、共享主会话或跨进程唤醒聚合。真实账号和生产验收尚未完成。详见[部署指南](docs/wechat-integration/DEPLOYMENT.md)、[能力矩阵](docs/wechat-integration/CAPABILITY_MATRIX.md)和[测试报告](docs/wechat-integration/TEST_REPORT.md)。
+
+主聊天生成文件后自动转发到当前 Telegram 会话尚未实现：官方 SDK 目前只确认文本事件，没有可验证的结构化附件 schema。桥接层不会猜测文件路径或读取任意宿主机文件。
 
 ## [v3.2.0 · SDK 优先，Web Wake 按需唤醒](https://github.com/z1010223zero-pixel/telegram-muse-bridge/releases/tag/v3.2.0)
 
@@ -66,11 +74,13 @@ Telegram 发来的 `document` / `audio` / `voice` / `video` 等会下载到网�
 ## 自动化测试
 
 ```bash
+python3 -m pip install -r wechat-bridge/requirements.txt
 python3 -m unittest discover -s gadget-gateway/tests -v
+PYTHONPATH=gadget-gateway python3 -m unittest discover -s wechat-bridge/tests -v
 PYTHONPATH=gadget-gateway python3 -m unittest discover -s tests -v
 ```
 
-在 Linux 上使用 Python 3.11 和 Bash 运行 56 项网关测试与 39 项桥接测试。离线测试无需真实账号或 Chrome。
+在 Linux 上使用 Python 3.11、Bash 和 `jq`。当前离线结果为 97 项网关、96 项微信和 39 项旧桥接测试通过（1 项依赖平台符号链接权限的测试跳过）。Mock 通过不代表真实账号验收。
 
 ## License
 

@@ -1,5 +1,25 @@
 # Telegram Muse Bridge Plus
 
+## v3.3.0-unreleased · 2026-12-16
+
+### English
+
+- Adds a headless WeChat iLink channel sharing the existing Muse Gadget SDK, turn driver and SQLite ledger with Telegram.
+- Adds QR/PIN/redirect login, owner-only authorization, channel-isolated side sessions, durable inbound journaling, burst coalescing and idempotent session commands.
+- Adds durable text/file delivery receipts, context-token refresh replay, and explicit uncertainty handling without blind automatic retries.
+- Adds image/video/file transfer with AES encryption, DNS pinning, size limits and private inbox retention; voice remains unsupported.
+- Upgrades the ledger additively to schema v3 and fixes Telegram/WeChat recovery and delivery-ID isolation.
+- Offline suites pass: 97 gateway, 96 WeChat and 39 legacy bridge tests. Real-account and production acceptance remain pending.
+
+### 中文
+
+- 新增无头微信 iLink 渠道，与 Telegram 共用 Muse Gadget SDK、TurnDriver 和 SQLite 账本。
+- 支持 QR/PIN/redirect 登录、默认 owner-only、渠道隔离侧会话、入站 journal、连发合并和会话命令幂等。
+- 新增持久文本/文件投递回执、context token 失效补发；不确定结果不盲目自动重试。
+- 新增图片/视频/文件传输，包含 AES 加密、DNS 连接固定、大小限制和私有 inbox 保留期；语音暂不支持。
+- 账本加性升级到 schema v3，修复 Telegram/微信恢复与投递 ID 隔离问题。
+- 离线测试通过：网关 97 项、微信 96 项、旧桥接 39 项。真实账号和生产验收仍待完成。
+
 ## v3.2.0 · 2026-12-14
 
 ### English

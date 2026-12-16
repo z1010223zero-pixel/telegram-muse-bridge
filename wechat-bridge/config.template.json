@@ -1,0 +1,28 @@
+{
+  "turn_db": "/var/lib/tg-muse-gateway/turns.sqlite3",
+  "state_file": "/var/lib/wechat-muse-bridge/state.json",
+  "credential_dir": "/var/lib/wechat-muse-bridge/credentials",
+  "inbox_dir": "/var/lib/wechat-muse-inbox",
+  "inbox_max_bytes": 20971520,
+  "inbox_retention_sec": 86400,
+  "ilink_api_base": "https://ilinkai.weixin.qq.com",
+  "long_poll_timeout_sec": 35,
+  "burst_window_sec": 3,
+  "accounts": [
+    {
+      "name": "wechat1",
+      "muse_account": "account1",
+      "socket_path": "/run/musegadget-account1/musegadget.sock",
+      "systemd_unit": "musegadget@account1.service",
+      "allowed_user_ids": [],
+      "use_side_chat": true,
+      "notify_on_wake": true,
+      "idle_timeout_sec": 600,
+      "wake_timeout_sec": 600,
+      "web_wake_cookie_file": null,
+      "web_wake_profile": null,
+      "web_wake_vm_sha256": "",
+      "web_wake_after_sec": 15
+    }
+  ]
+}

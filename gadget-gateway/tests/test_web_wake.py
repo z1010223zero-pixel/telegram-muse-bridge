@@ -90,7 +90,7 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
 
 class RuntimeTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.cfg = gw.load_config(ROOT / "config.template.json").accounts[0]
+        self.cfg = gw.load_config(ROOT / "config.template.json", check_permissions=False).accounts[0]
         self.rt = gw.AccountRuntime(self.cfg, Mock(), Mock())
         self.rt._run_cmd = AsyncMock(return_value=(0, "", ""))
         self.rt.sock.probe_ready = AsyncMock(return_value=(False, None))
@@ -157,6 +157,17 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.rt.web_alert_at)
         self.wake.assert_not_called()
 
+    async def test_profile_alert_without_telegram_logs_only(self):
+        self.cfg.web_wake_profile = "muse-wake-example"
+        self.cfg.web_wake_vm_sha256 = "a" * 64
+        self.cfg.web_wake_admin_id = 123456789
+        self.rt.tg = None
+        with patch.object(gw, "wake_profile", return_value="needs_login"):
+            with self.assertLogs(gw.log, "WARNING") as logs:
+                await self.rt._web_fallback(None)
+        self.assertIn("no Telegram notifier attached", str(logs.output))
+        self.assertFalse(self.rt.web_waking)
+
     def test_reject_shared_profile_and_untrusted_admin(self):
         config = json.loads((ROOT / "config.template.json").read_text())
         with tempfile.TemporaryDirectory() as folder:
@@ -164,12 +175,14 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             for item in config["accounts"]:
                 item.update(web_wake_profile="muse-wake-example", web_wake_vm_sha256="a" * 64)
             path.write_text(json.dumps(config))
+            path.chmod(0o600)
             with self.assertRaises(ValueError):
                 gw.load_config(path)
             config["accounts"].pop()
             item = config["accounts"][0]
             item["web_wake_admin_id"] = 99
             path.write_text(json.dumps(config))
+            path.chmod(0o600)
             with self.assertRaises(ValueError):
                 gw.load_config(path)
 

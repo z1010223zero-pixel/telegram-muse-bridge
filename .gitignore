@@ -9,3 +9,12 @@ telegram-bridge/media/
 /dist/
 *.cookie
 /gadget-gateway/config.json
+/wechat-bridge/config.json
+/wechat-bridge/state/
+/wechat-bridge/credentials/
+/wechat-bridge/inbox/
+/.venv-wechat/
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+/research/

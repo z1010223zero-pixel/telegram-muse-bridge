@@ -54,8 +54,10 @@ class Notifier(Protocol):
     async def set_status(self, text: str) -> None:
         """Replace the progress line (best effort)."""
 
-    async def publish(self, text: str, *, first: bool) -> None:
-        """Deliver one completed assistant message to the chat."""
+    async def publish(
+        self, text: str, *, first: bool, message_id: str | None = None
+    ) -> bool | None:
+        """Deliver one completed assistant message; False means not confirmed."""
 
 
 class TurnDriver:
@@ -70,6 +72,7 @@ class TurnDriver:
         hub: SubscriptionHub,
         view: TurnView,
         notifier: Notifier,
+        channel: str = "telegram",
         no_event_stale_sec: int = DEFAULT_NO_EVENT_STALE_SEC,
         turn_max_sec: int = DEFAULT_TURN_MAX_SEC,
         linger_sec: float = POST_TERMINAL_LINGER_S,
@@ -81,9 +84,11 @@ class TurnDriver:
         self.turn_id = turn_id
         self.session_id = session_id
         self.socket_path = socket_path
+        self.channel = channel
         self.store = store
         self.hub = hub
         self.view = view
+        self.view.channel = channel
         self.notifier = notifier
         self.no_event_stale_sec = no_event_stale_sec
         self.turn_max_sec = turn_max_sec
@@ -283,13 +288,13 @@ class TurnDriver:
         # ones actually reached Telegram, so finalize/delivery neither lose nor
         # duplicate them.
         from muse_delivery import Reply
-        for saved in self.store.load_replies(self.turn_id):
+        for saved in self.store.load_replies(self.turn_id, channel=self.channel):
             mid = saved["muse_msg_id"]
             self.view.replies[mid] = Reply(
                 mid, saved.get("text") or "", "", bool(saved.get("done")), True
             )
             self.view.seen_message_ids.add(mid)
-            if self.store.was_delivered(self.account, mid):
+            if self.store.was_delivered(self.account, mid, channel=self.channel):
                 self._delivered.add(mid)
             else:
                 prefix = saved.get("sent_prefix") or ""
@@ -626,7 +631,7 @@ class TurnDriver:
                 continue
             if not reply.text.strip():
                 continue
-            if self.store.was_delivered(self.account, message_id):
+            if self.store.was_delivered(self.account, message_id, channel=self.channel):
                 continue
             return True
         return False
@@ -636,7 +641,9 @@ class TurnDriver:
         detail = item[1:]
         if kind == "reply" and detail and hasattr(detail[0], "as_dict"):
             try:
-                self.store.save_reply(self.account, self.turn_id, detail[0])
+                self.store.save_reply(
+                    self.account, self.turn_id, detail[0], channel=self.channel
+                )
             except Exception:
                 log.warning("[%s] could not persist reply for %s",
                             self.account, self.turn_id, exc_info=True)
@@ -689,7 +696,7 @@ class TurnDriver:
                 if reply.done:
                     self._delivered.add(message_id)
                 continue
-            if self.store.was_delivered(self.account, message_id):
+            if self.store.was_delivered(self.account, message_id, channel=self.channel):
                 self._delivered.add(message_id)
                 continue
             # A partial body sent at closing time is not "delivered": the full
@@ -704,7 +711,13 @@ class TurnDriver:
                 else:
                     out_text = text
                 try:
-                    await self.notifier.publish(out_text, first=not self._first_published)
+                    delivered = await self.notifier.publish(
+                        out_text,
+                        first=not self._first_published,
+                        message_id=message_id,
+                    )
+                    if delivered is False:
+                        continue
                 except Exception as exc:
                     self.store.event(
                         self.turn_id, "deliver_failed", {"id": message_id, "error": str(exc)}
@@ -713,7 +726,9 @@ class TurnDriver:
                                 self.account, message_id, exc)
                     continue
                 self._partial_sent[message_id] = raw
-                self.store.note_partial_sent(self.account, message_id, raw)
+                self.store.note_partial_sent(
+                    self.account, message_id, raw, channel=self.channel
+                )
                 self._first_published = True
                 self.store.update(self.turn_id, reply_text=self.view.joined_text()[:60000])
                 self.store.event(
@@ -726,7 +741,13 @@ class TurnDriver:
                 out_text = text
             try:
                 if out_text:
-                    await self.notifier.publish(out_text, first=not self._first_published)
+                    delivered = await self.notifier.publish(
+                        out_text,
+                        first=not self._first_published,
+                        message_id=message_id,
+                    )
+                    if delivered is False:
+                        continue
             except Exception as exc:
                 self.store.event(
                     self.turn_id, "deliver_failed", {"id": message_id, "error": str(exc)}
@@ -735,7 +756,9 @@ class TurnDriver:
                 continue
             # Recorded only after the send returned: a crash in between means
             # one repeated message on resume, never a silently dropped one.
-            self.store.note_delivered(self.account, message_id, self.turn_id)
+            self.store.note_delivered(
+                self.account, message_id, self.turn_id, channel=self.channel
+            )
             self._first_published = True
             self._delivered.add(message_id)
             self._partial_sent.pop(message_id, None)

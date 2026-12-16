@@ -1,0 +1,381 @@
+"""Durable WeChat text delivery and TurnDriver notifier."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import logging
+import os
+from typing import Iterable, Mapping
+
+from channel_models import DeliveryStatus
+from muse_delivery import TaskStore
+
+from .context_store import ContextTokenStore
+from .ilink_client import ILinkClient
+from .media import MediaError, WeChatMediaManager, validate_upload_path
+from .models import SendStatus
+
+log = logging.getLogger(__name__)
+MAX_TEXT_CHUNK_CHARS = 3500
+OUTBOX_POLL_SECONDS = 2.0
+
+
+def split_wechat_text(text: str, limit: int = MAX_TEXT_CHUNK_CHARS) -> list[str]:
+    if not isinstance(text, str) or not text:
+        return []
+    if limit < 1:
+        raise ValueError("chunk limit must be positive")
+    chunks: list[str] = []
+    remaining = text
+    while len(remaining) > limit:
+        split_at = remaining.rfind("\n", 0, limit + 1)
+        if split_at < limit // 2:
+            split_at = limit
+        chunk = remaining[:split_at]
+        if chunk:
+            chunks.append(chunk)
+        remaining = remaining[split_at:]
+        if remaining.startswith("\n"):
+            remaining = remaining[1:]
+    if remaining:
+        chunks.append(remaining)
+    return chunks
+
+
+def _stable_hash(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:20]
+
+
+class OutboundDeliveryManager:
+    def __init__(
+        self,
+        *,
+        store: TaskStore,
+        clients: Mapping[str, ILinkClient],
+        context_tokens: ContextTokenStore,
+        context_accounts: Mapping[str, str],
+        media_managers: Mapping[str, WeChatMediaManager] | None = None,
+        allowed_upload_roots: Mapping[str, Iterable[str | os.PathLike[str]]] | None = None,
+    ) -> None:
+        self.store = store
+        self.clients = dict(clients)
+        self.context_tokens = context_tokens
+        self.context_accounts = dict(context_accounts)
+        self.media_managers = dict(media_managers or {})
+        self.allowed_upload_roots = {
+            key: tuple(roots) for key, roots in (allowed_upload_roots or {}).items()
+        }
+        self._locks = tuple(asyncio.Lock() for _ in range(64))
+        self._closed = asyncio.Event()
+
+    async def publish(
+        self,
+        *,
+        account: str,
+        destination: str,
+        text: str,
+        turn_id: str | None,
+        muse_msg_id: str | None,
+        idempotency_key: str,
+    ) -> bool:
+        for index, chunk in enumerate(split_wechat_text(text)):
+            chunk_key = f"{idempotency_key}:{index}:{_stable_hash(chunk)}"
+            self.store.record_outbound_delivery(
+                channel="wechat",
+                account=account,
+                destination=destination,
+                muse_msg_id=muse_msg_id,
+                turn_id=turn_id,
+                idempotency_key=chunk_key,
+                chunk_index=index,
+                payload_text=chunk,
+            )
+            row = self.store.get_outbound_delivery(
+                "wechat", account, destination, chunk_key, index
+            )
+            if row is None or not await self.attempt(row):
+                return False
+        return True
+
+    def _allowed_roots_for(self, account: str) -> tuple[str | os.PathLike[str], ...]:
+        if account in self.allowed_upload_roots:
+            return self.allowed_upload_roots[account]
+        manager = self.media_managers.get(account)
+        if manager is not None:
+            return tuple(getattr(manager, "allowed_upload_roots", ()) or ())
+        return ()
+
+    async def publish_file(
+        self,
+        *,
+        account: str,
+        destination: str,
+        path: str,
+        text: str = "",
+        turn_id: str | None,
+        muse_msg_id: str | None,
+        idempotency_key: str,
+    ) -> bool:
+        from pathlib import Path
+
+        _, _, real_candidate = validate_upload_path(path, self._allowed_roots_for(account))
+        media_path = str(real_candidate)
+        self.store.record_outbound_delivery(
+            channel="wechat",
+            account=account,
+            destination=destination,
+            muse_msg_id=muse_msg_id,
+            turn_id=turn_id,
+            idempotency_key=idempotency_key,
+            payload_text=text,
+            payload_kind="file",
+            media_path=media_path,
+            media_name=Path(media_path).name,
+        )
+        row = self.store.get_outbound_delivery(
+            "wechat", account, destination, idempotency_key
+        )
+        if row is not None:
+            return await self.attempt(row)
+        return False
+
+    def _lock_for(self, row: Mapping[str, object]) -> asyncio.Lock:
+        key = (
+            str(row["channel"]), str(row["account"]), str(row["destination"]),
+            str(row["idempotency_key"]), int(row["chunk_index"]),
+        )
+        return self._locks[hash(key) % len(self._locks)]
+
+    async def attempt(self, row: Mapping[str, object]) -> bool:
+        status = str(row["status"])
+        if status not in ("pending", "pending_refresh"):
+            return status == "delivered"
+        async with self._lock_for(row):
+            current = self.store.get_outbound_delivery(
+                str(row["channel"]), str(row["account"]), str(row["destination"]),
+                str(row["idempotency_key"]), int(row["chunk_index"]),
+            )
+            if current is None or current["status"] not in ("pending", "pending_refresh"):
+                return current is not None and current["status"] == "delivered"
+            account = str(current["account"])
+            destination = str(current["destination"])
+            client = self.clients.get(account)
+            context_account = self.context_accounts.get(account)
+            if client is None or context_account is None:
+                return False
+            record = self.context_tokens.get(context_account, destination)
+            if record is None or record.invalid:
+                if (
+                    current["status"] == "pending_refresh"
+                    and current["last_error"] == "context token unavailable"
+                ):
+                    return False
+                self.store.update_outbound_delivery(
+                    "wechat", account, destination, str(current["idempotency_key"]),
+                    int(current["chunk_index"]), status=DeliveryStatus.PENDING_REFRESH,
+                    last_error="context token unavailable",
+                )
+                return False
+            attempts = int(current["attempts"]) + 1
+            client_id = "wm-" + hashlib.sha256(
+                f"{account}\0{destination}\0{current['idempotency_key']}"
+                f"\0{current['chunk_index']}".encode("utf-8")
+            ).hexdigest()[:32]
+            try:
+                if current["payload_kind"] == "file":
+                    manager = self.media_managers.get(account)
+                    if manager is None:
+                        self.store.update_outbound_delivery(
+                            "wechat", account, destination, str(current["idempotency_key"]),
+                            int(current["chunk_index"]), status=DeliveryStatus.UNCERTAIN,
+                            attempts=attempts, last_error="media adapter unavailable",
+                        )
+                        return False
+                    result = await manager.send_file(
+                        destination,
+                        str(current["media_path"]),
+                        str(current["payload_text"]),
+                        context_token=record.token,
+                        client_id=client_id,
+                        abort_signal=self._closed,
+                    )
+                else:
+                    result = await client.send_text(
+                        destination,
+                        str(current["payload_text"]),
+                        context_token=record.token,
+                        client_id=client_id,
+                        abort_signal=self._closed,
+                    )
+            except asyncio.CancelledError:
+                raise
+            except MediaError as exc:
+                status = (
+                    DeliveryStatus.REJECTED
+                    if exc.kind == "security"
+                    else DeliveryStatus.UNCERTAIN
+                )
+                self.store.update_outbound_delivery(
+                    "wechat", account, destination, str(current["idempotency_key"]),
+                    int(current["chunk_index"]), status=status,
+                    attempts=attempts, last_error="media send failed",
+                )
+                return False
+            except Exception:
+                self.store.update_outbound_delivery(
+                    "wechat", account, destination, str(current["idempotency_key"]),
+                    int(current["chunk_index"]), status=DeliveryStatus.UNCERTAIN,
+                    attempts=attempts, last_error="send failed",
+                )
+                return False
+
+            self._apply_result(account, context_account, destination, current, result, attempts)
+            return result.status == SendStatus.DELIVERED
+
+    def _apply_result(
+        self,
+        account: str,
+        context_account: str,
+        destination: str,
+        current: Mapping[str, object],
+        result: Any,
+        attempts: int,
+    ) -> None:
+        if result.status == SendStatus.DELIVERED:
+            self.store.update_outbound_delivery(
+                "wechat", account, destination, str(current["idempotency_key"]),
+                int(current["chunk_index"]), status=DeliveryStatus.DELIVERED,
+                attempts=attempts, last_error="",
+                receipt_id=result.message_id or result.client_id,
+            )
+        elif result.status == SendStatus.PENDING_REFRESH:
+            self.context_tokens.mark_invalid(context_account, destination)
+            self.store.update_outbound_delivery(
+                "wechat", account, destination, str(current["idempotency_key"]),
+                int(current["chunk_index"]), status=DeliveryStatus.PENDING_REFRESH,
+                attempts=attempts, last_error="context token refresh required",
+            )
+        elif result.status == SendStatus.SESSION_EXPIRED:
+            self.store.update_outbound_delivery(
+                "wechat", account, destination, str(current["idempotency_key"]),
+                int(current["chunk_index"]), status=DeliveryStatus.REJECTED,
+                attempts=attempts, last_error="session expired",
+            )
+        elif result.status == SendStatus.REJECTED:
+            self.store.update_outbound_delivery(
+                "wechat", account, destination, str(current["idempotency_key"]),
+                int(current["chunk_index"]), status=DeliveryStatus.REJECTED,
+                attempts=attempts, last_error="rejected",
+            )
+        else:
+            self.store.update_outbound_delivery(
+                "wechat", account, destination, str(current["idempotency_key"]),
+                int(current["chunk_index"]), status=DeliveryStatus.UNCERTAIN,
+                attempts=attempts, last_error=result.reason or "uncertain",
+            )
+
+    async def run(self) -> None:
+        while not self._closed.is_set():
+            try:
+                rows = self.store.pending_outbound_deliveries(
+                    limit=100, channel="wechat", statuses=("pending",)
+                )
+                rows.extend(self.store.pending_outbound_deliveries(
+                    limit=100, channel="wechat", statuses=("pending_refresh",)
+                ))
+                blocked: set[tuple[str, str, str]] = set()
+                for row in rows:
+                    sequence = (
+                        str(row["account"]), str(row["destination"]),
+                        str(row["idempotency_key"]).rsplit(":", 2)[0],
+                    )
+                    if sequence in blocked:
+                        continue
+                    if not await self.attempt(row):
+                        blocked.add(sequence)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("WeChat outbound recovery pass failed")
+            try:
+                await asyncio.wait_for(self._closed.wait(), OUTBOX_POLL_SECONDS)
+            except TimeoutError:
+                pass
+
+    def close(self) -> None:
+        self._closed.set()
+
+
+class WeChatNotifier:
+    def __init__(
+        self,
+        manager: OutboundDeliveryManager,
+        *,
+        account: str,
+        destination: str,
+        turn_id: str,
+    ) -> None:
+        self.manager = manager
+        self.account = account
+        self.destination = destination
+        self.turn_id = turn_id
+        self._status_visible = False
+
+    @property
+    def has_status(self) -> bool:
+        return self._status_visible
+
+    @property
+    def status_id(self) -> None:
+        return None
+
+    async def ensure_status(self, text: str) -> None:
+        self._status_visible = True
+        await self.manager.publish(
+            account=self.account,
+            destination=self.destination,
+            text=f"⏳ {text}",
+            turn_id=self.turn_id,
+            muse_msg_id=None,
+            idempotency_key=f"{self.turn_id}:status:start:{_stable_hash(text)}",
+        )
+
+    async def set_status(self, text: str) -> None:
+        if text[:1] not in ("✅", "⏹", "⚠️", "❌"):
+            return
+        await self.manager.publish(
+            account=self.account,
+            destination=self.destination,
+            text=text,
+            turn_id=self.turn_id,
+            muse_msg_id=None,
+            idempotency_key=f"{self.turn_id}:status:final:{_stable_hash(text)}",
+        )
+
+    async def publish_file(
+        self, path: str, text: str = "", *, message_id: str | None = None
+    ) -> bool:
+        key_id = message_id or ("file-" + _stable_hash(path + "\0" + text))
+        return await self.manager.publish_file(
+            account=self.account,
+            destination=self.destination,
+            path=path,
+            text=text,
+            turn_id=self.turn_id,
+            muse_msg_id=message_id,
+            idempotency_key=f"{self.turn_id}:{key_id}",
+        )
+
+    async def publish(
+        self, text: str, *, first: bool, message_id: str | None = None
+    ) -> bool:
+        key_id = message_id or ("notice-" + _stable_hash(text))
+        return await self.manager.publish(
+            account=self.account,
+            destination=self.destination,
+            text=text,
+            turn_id=self.turn_id,
+            muse_msg_id=message_id,
+            idempotency_key=f"{self.turn_id}:{key_id}",
+        )

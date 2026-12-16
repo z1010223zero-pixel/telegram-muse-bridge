@@ -178,7 +178,9 @@ class FakeNotifier:
     async def set_status(self, text: str) -> None:
         self.statuses.append(text)
 
-    async def publish(self, text: str, *, first: bool) -> None:
+    async def publish(
+        self, text: str, *, first: bool, message_id: str | None = None
+    ) -> None:
         self.published.append(text)
 
 
@@ -187,11 +189,13 @@ class FlakyNotifier(FakeNotifier):
         super().__init__()
         self.fail_next = 0
 
-    async def publish(self, text: str, *, first: bool) -> None:
+    async def publish(
+        self, text: str, *, first: bool, message_id: str | None = None
+    ) -> None:
         if self.fail_next:
             self.fail_next -= 1
             raise ConnectionResetError("telegram unavailable")
-        await super().publish(text, first=first)
+        await super().publish(text, first=first, message_id=message_id)
 
 
 def make_store() -> tuple[TaskStore, str]:
