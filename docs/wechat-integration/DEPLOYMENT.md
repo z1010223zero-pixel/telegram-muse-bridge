@@ -35,15 +35,15 @@
 - 同一 Muse 账号多渠道运行时，唤醒与休眠按底层账号聚合。
 - 不默认共享 Telegram main session；跨渠道共享必须显式授权。
 
-具体配置字段以代码合入后的 `config.template.json` 为准。
+具体配置字段以代码合入后的 `config.template.json` 为准。微信使用独立配置 `wechat-bridge/config.template.json`，其中 `turn_db` 必须指向 Telegram 网关正在使用的同一个 SQLite 账本；微信进程不读取 Telegram bot token。
 
 ## 安装
 
 1. 从审查过的 release 或 commit 部署，不使用自更新。
 2. 创建独立用户与目录，设置权限。
 3. 创建 Python venv，安装锁定依赖。
-4. 生成配置，先仅启用 Telegram，执行回归。
-5. 备份 SQLite 与状态文件。
+4. 生成 Telegram 与微信两份配置，先仅启用 Telegram，执行回归。
+5. 备份 SQLite 与状态文件；确认微信服务账号对共享账本目录有写权限，对 Muse socket 有连接权限。
 6. 启用微信渠道，执行本地 `login` 获取二维码。
 7. 用户在本机管理员会话扫码；二维码和 PIN 不进日志。
 8. 运行 `doctor`/`status`/`health`，确认凭据权限、journal、SQLite 和 SDK socket。
@@ -61,6 +61,8 @@
 - `Restart=always` 与有限 `RestartSec`。
 - `MemoryMax`、`TasksMax`、`LimitNOFILE`。
 - 日志轮转与保留期。
+
+可基于 `wechat-bridge/wechat-muse-bridge.service.template` 创建 unit，并按实际账号补充 Muse socket 的组/ACL 权限。Telegram 与微信必须使用不同 unit；停止微信 unit 不得停止 Telegram 网关或 Muse SDK。
 
 ## 健康检查
 

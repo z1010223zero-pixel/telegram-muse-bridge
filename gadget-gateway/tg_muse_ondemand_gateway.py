@@ -607,7 +607,7 @@ class MuseSocketClient:
 @dataclass
 class AccountRuntime:
     cfg: AccountConfig
-    tg: TelegramClient
+    tg: TelegramClient | None
     sock: MuseSocketClient
     bot_username: str = ""
     bot_id: int = 0
@@ -639,12 +639,14 @@ class AccountRuntime:
                 if result == "done":
                     self.web_alert_at = 0
                 elif result in {"needs_login", "vm_mismatch", "access_denied", "invalid_session"}:
-                    if self.cfg.web_wake_admin_id and time.monotonic() >= self.web_alert_at:
+                    if self.tg is not None and self.cfg.web_wake_admin_id and time.monotonic() >= self.web_alert_at:
                         await self.tg.send_message(
                             self.cfg.web_wake_admin_id,
                             f"{self.cfg.name} 的 Web Wake 无法使用（{result}）。请检查独立浏览器登录和账号绑定。SDK 仍在重连。",
                         )
                         self.web_alert_at = time.monotonic() + 21600
+                    elif self.tg is None:
+                        log.warning("[%s] Web Wake unavailable (%s); no Telegram notifier attached", self.cfg.name, result)
             elif cookie_file:
                 await asyncio.wait_for(wake_vm(self.cfg.name, cookie_file), timeout=90)
         except asyncio.TimeoutError:
