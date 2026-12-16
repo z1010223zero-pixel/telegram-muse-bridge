@@ -184,6 +184,7 @@ class WeChatService:
                     account_quota_bytes=self.cfg.inbox_account_quota_bytes,
                     global_quota_bytes=self.cfg.inbox_global_quota_bytes,
                     quota_root=Path(self.cfg.inbox_dir),
+                    inbox_group=self.cfg.inbox_group,
                 ),
                 credential_store=credential_store,
                 sync_store=SyncStore(state_dir / "sync" / account.name),

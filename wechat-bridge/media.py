@@ -276,6 +276,7 @@ class WeChatMediaManager:
         account_quota_bytes: int | None = None,
         global_quota_bytes: int | None = None,
         quota_root: str | os.PathLike[str] | None = None,
+        inbox_group: str | None = None,
     ) -> None:
         if not isinstance(cdn_base_url, str) or not cdn_base_url:
             raise MediaError("invalid CDN base URL")
@@ -316,6 +317,14 @@ class WeChatMediaManager:
         self.account_quota_bytes = account_quota_bytes
         self.global_quota_bytes = global_quota_bytes
         self.quota_root = Path(quota_root) if quota_root is not None else None
+        self.inbox_group = inbox_group
+        self._inbox_gid: int | None = None
+        if inbox_group is not None and os.name == "posix":
+            import grp
+            try:
+                self._inbox_gid = grp.getgrnam(inbox_group).gr_gid
+            except KeyError as exc:
+                raise MediaError(f"unknown inbox group: {inbox_group}", kind="security") from exc
 
     def _resolve(self, host: str, port: int) -> Iterable[tuple[Any, ...]]:
         if self.resolver is not None:
@@ -710,11 +719,21 @@ class WeChatMediaManager:
             private_directory = ensure_private_directory(directory)
             if private_directory.is_symlink():
                 raise MediaError("unsafe media destination directory", kind="security")
+            dir_mode = 0o750 if self._inbox_gid is not None else 0o700
+            file_mode = 0o640 if self._inbox_gid is not None else 0o600
+            if self._inbox_gid is not None and os.name == "posix":
+                for d in (private_directory.parent, private_directory):
+                    if d.exists() and not d.is_symlink():
+                        try:
+                            os.chown(d, -1, self._inbox_gid)
+                            os.chmod(d, dir_mode)
+                        except OSError:
+                            pass
             self._enforce_quotas(private_directory, len(content))
             destination = private_directory / f"{secrets.token_hex(16)}.bin"
             descriptor, temporary = tempfile.mkstemp(prefix=".wechat-media-", dir=private_directory)
             try:
-                os.fchmod(descriptor, 0o600)
+                os.fchmod(descriptor, file_mode)
                 with os.fdopen(descriptor, "wb") as handle:
                     descriptor = -1
                     handle.write(content)
@@ -724,7 +743,9 @@ class WeChatMediaManager:
                     raise MediaError("unsafe media destination file", kind="security")
                 os.replace(temporary, destination)
                 try:
-                    destination.chmod(0o600)
+                    if self._inbox_gid is not None and os.name == "posix":
+                        os.chown(destination, -1, self._inbox_gid)
+                    destination.chmod(file_mode)
                 except OSError:
                     pass
                 _fsync_directory(private_directory)

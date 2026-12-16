@@ -60,6 +60,7 @@ class WeChatGatewayConfig:
     inbox_account_quota_bytes: int = DEFAULT_INBOX_ACCOUNT_QUOTA_BYTES
     inbox_global_quota_bytes: int = DEFAULT_INBOX_GLOBAL_QUOTA_BYTES
     inbox_retention_sec: int = DEFAULT_INBOX_RETENTION_SEC
+    inbox_group: str | None = None
     accounts: tuple[WeChatAccountConfig, ...] = ()
 
 
@@ -122,6 +123,14 @@ def _bounded_int(raw: object, default: int, minimum: int, maximum: int, name: st
     if not minimum <= value <= maximum:
         raise ValueError(f"{name} must be between {minimum} and {maximum}")
     return value
+
+
+def _optional_group_name(raw: object) -> str | None:
+    if raw is None or raw == "":
+        return None
+    if not isinstance(raw, str) or not raw.strip() or any(c.isspace() or c in "/:\0" for c in raw):
+        raise ValueError("inbox_group must be a valid POSIX group name")
+    return raw.strip()
 
 
 def load_wechat_config(path: str | Path) -> WeChatGatewayConfig:
@@ -257,5 +266,6 @@ def load_wechat_config(path: str | Path) -> WeChatGatewayConfig:
             "inbox_global_quota_bytes",
         ),
         inbox_retention_sec=_bounded_int(raw.get("inbox_retention_sec"), DEFAULT_INBOX_RETENTION_SEC, 60, 30 * 86400, "inbox_retention_sec"),
+        inbox_group=_optional_group_name(raw.get("inbox_group")),
         accounts=tuple(accounts),
     )
