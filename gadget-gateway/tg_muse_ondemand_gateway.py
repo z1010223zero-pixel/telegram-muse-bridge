@@ -341,6 +341,7 @@ class GatewayConfig:
     inbox_account_quota_bytes: int = DEFAULT_INBOX_ACCOUNT_QUOTA_BYTES
     inbox_global_quota_bytes: int = DEFAULT_INBOX_GLOBAL_QUOTA_BYTES
     inbox_retention_sec: int = DEFAULT_INBOX_RETENTION_SEC
+    inbox_group: str | None = None
 
 
 def sanitize_inbox_filename(raw: str, fallback: str = "file.bin", max_len: int = 96) -> str:
@@ -572,6 +573,7 @@ def load_config(path: str | Path, *, check_permissions: bool = True) -> GatewayC
             1, int(raw.get("inbox_global_quota_bytes") or DEFAULT_INBOX_GLOBAL_QUOTA_BYTES)
         ),
         inbox_retention_sec=max(60, int(raw.get("inbox_retention_sec") or DEFAULT_INBOX_RETENTION_SEC)),
+        inbox_group=raw.get("inbox_group") or None,
     )
 
 
@@ -1596,14 +1598,22 @@ class Gateway:
         root = Path(self.cfg.inbox_dir)
         if root.is_symlink():
             raise OSError("Refusing to use symlinked inbox root directory")
-        root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        gid: int | None = None
+        if self.cfg.inbox_group and os.name == "posix":
+            import grp
+            gid = grp.getgrnam(self.cfg.inbox_group).gr_gid
+        dir_mode = 0o750 if gid is not None else 0o700
+        root.mkdir(parents=True, exist_ok=True, mode=dir_mode)
         folder = root / _validate_account_name(rt.cfg.name, "account.name")
         if folder.is_symlink():
             raise OSError("Refusing to use symlinked account inbox directory")
-        folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+        folder.mkdir(parents=True, exist_ok=True, mode=dir_mode)
         try:
-            os.chmod(root, 0o700)
-            os.chmod(folder, 0o700)
+            if gid is not None and os.name == "posix":
+                os.chown(root, -1, gid)
+                os.chown(folder, -1, gid)
+            os.chmod(root, dir_mode)
+            os.chmod(folder, dir_mode)
         except OSError as exc:
             log.warning("[%s] could not tighten inbox permissions: %s", rt.cfg.name, exc)
         return folder
@@ -1752,7 +1762,12 @@ class Gateway:
         tmp_name = ""
         try:
             fd, tmp_name = tempfile.mkstemp(prefix=".tg-inbox-", dir=str(folder))
-            os.fchmod(fd, 0o600)
+            file_gid: int | None = None
+            if self.cfg.inbox_group and os.name == "posix":
+                import grp
+                file_gid = grp.getgrnam(self.cfg.inbox_group).gr_gid
+            file_mode = 0o640 if file_gid is not None else 0o600
+            os.fchmod(fd, file_mode)
             with os.fdopen(fd, "wb") as handle:
                 fd = -1
                 handle.write(data)
@@ -1761,7 +1776,9 @@ class Gateway:
             if path.is_symlink():
                 raise OSError("Refusing to overwrite symlinked attachment target")
             os.replace(tmp_name, path)
-            os.chmod(path, 0o600)
+            if file_gid is not None and os.name == "posix":
+                os.chown(path, -1, file_gid)
+            os.chmod(path, file_mode)
         except OSError as exc:
             if fd >= 0:
                 try:
