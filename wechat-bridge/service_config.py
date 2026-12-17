@@ -61,6 +61,7 @@ class WeChatGatewayConfig:
     burst_window_sec: float = DEFAULT_BURST_WINDOW_SEC
     burst_idle_reset: bool = True
     enable_typing_indicator: bool = True
+    emit_status_messages: bool = False
     token_stale_grace_sec: int = DEFAULT_TOKEN_STALE_GRACE_SEC
     expiry_alert_repeat_sec: int = DEFAULT_EXPIRY_ALERT_REPEAT_SEC
     poll_fail_alert_sec: int = DEFAULT_POLL_FAIL_ALERT_SEC
@@ -256,6 +257,9 @@ def load_wechat_config(path: str | Path) -> WeChatGatewayConfig:
     enable_typing_indicator = raw.get("enable_typing_indicator", True)
     if not isinstance(enable_typing_indicator, bool):
         raise ValueError("enable_typing_indicator must be a boolean")
+    emit_status_messages = raw.get("emit_status_messages", False)
+    if not isinstance(emit_status_messages, bool):
+        raise ValueError("emit_status_messages must be a boolean")
 
     return WeChatGatewayConfig(
         turn_db=_required_path(raw.get("turn_db"), "turn_db"),
@@ -270,6 +274,7 @@ def load_wechat_config(path: str | Path) -> WeChatGatewayConfig:
         burst_window_sec=burst_window,
         burst_idle_reset=burst_idle_reset,
         enable_typing_indicator=enable_typing_indicator,
+        emit_status_messages=emit_status_messages,
         token_stale_grace_sec=_bounded_int(
             raw.get("token_stale_grace_sec"),
             DEFAULT_TOKEN_STALE_GRACE_SEC,

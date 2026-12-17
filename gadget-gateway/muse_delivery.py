@@ -109,10 +109,17 @@ MAX_SOCKET_LINE = 4 * 1024 * 1024
 ROW_EVENTS = ("message.user", "message.assistant")
 
 _CONTROL_CHARACTERS = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\ud800-\udfff]")
+# Meta Muse embeds internal web UI card placeholders like [[hatch_widget:widget-...]]
+# in display_text; external chat channels (WeChat / Telegram) cannot render them.
+_INTERNAL_WIDGET_RE = re.compile(r"[ \t]*\[\[hatch_widget:[^\]]+\]\][ \t]*")
 
 
 def strip_controls(text: str) -> str:
-    return _CONTROL_CHARACTERS.sub("", text)
+    cleaned = _CONTROL_CHARACTERS.sub("", text)
+    if "[[hatch_widget:" in cleaned:
+        cleaned = _INTERNAL_WIDGET_RE.sub("", cleaned)
+        cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).rstrip()
+    return cleaned
 
 
 def _cap_utf8_bytes(text: str, max_bytes: int, suffix: str = "\n…[truncated]") -> str:

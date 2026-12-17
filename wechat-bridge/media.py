@@ -126,6 +126,28 @@ def _parse_hex_aes_key(value: Any) -> bytes:
     return bytes.fromhex(value)
 
 
+def sniff_image_mime(content: bytes) -> tuple[str, str] | None:
+    """Detect real image MIME type and safe file extension from magic bytes."""
+    if len(content) >= 3 and content[:3] == b"\xff\xd8\xff":
+        return ("image/jpeg", ".jpg")
+    if len(content) >= 8 and content[:8] == b"\x89PNG\r\n\x1a\n":
+        return ("image/png", ".png")
+    if len(content) >= 12 and content[:4] == b"RIFF" and content[8:12] == b"WEBP":
+        return ("image/webp", ".webp")
+    if len(content) >= 6 and content[:6] in (b"GIF87a", b"GIF89a"):
+        return ("image/gif", ".gif")
+    return None
+
+
+def _sniff_file_extension(content: bytes) -> str:
+    img = sniff_image_mime(content)
+    if img is not None:
+        return img[1]
+    if len(content) >= 5 and content[:5] == b"%PDF-":
+        return ".pdf"
+    return ".bin"
+
+
 def _safe_basename(value: str) -> str:
     # Treat both separator styles as separators even when running on POSIX.
     name = str(value).replace("\\", "/").rsplit("/", 1)[-1]
@@ -943,7 +965,8 @@ class WeChatMediaManager:
                         except OSError:
                             pass
             self._enforce_quotas(private_directory, len(content))
-            destination = private_directory / f"{secrets.token_hex(16)}.bin"
+            ext = _sniff_file_extension(content)
+            destination = private_directory / f"{secrets.token_hex(16)}{ext}"
             descriptor, temporary = tempfile.mkstemp(prefix=".wechat-media-", dir=private_directory)
             try:
                 os.fchmod(descriptor, file_mode)
