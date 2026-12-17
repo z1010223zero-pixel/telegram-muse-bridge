@@ -5,6 +5,11 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+# For dual-channel deployments (Telegram + WeChat sharing /var/lib/tg-muse-gateway WAL files
+# across different UIDs), uncomment Group=muse-bridge + UMask=0007 and set the directory
+# group to muse-bridge with mode 2770 (setgid) so newly created -wal/-shm files stay group-writable.
+# Group=muse-bridge
+# UMask=0007
 ExecStart=/usr/bin/python3 /opt/telegram-muse-bridge/gadget-gateway/tg_muse_ondemand_gateway.py --config /etc/tg-muse-gateway/config.json
 Restart=always
 RestartSec=5

@@ -302,6 +302,66 @@ class MediaResumeAndOutboundTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(saved.read_bytes(), plaintext)
                 self.assertEqual(attempt, 3)
 
+    async def test_malformed_206_content_range_resets_instead_of_appending(self):
+        plaintext = b"strict 206 content-range header check payload!!" * 3
+        ciphertext = _encrypt_aes_ecb(plaintext, KEY)
+        half = len(ciphertext) // 2
+        attempt = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal attempt
+            attempt += 1
+            if attempt == 1:
+                return httpx.Response(
+                    206,
+                    content=ciphertext[:half],
+                    headers={
+                        "Content-Range": f"bytes 0-{half - 1}/{len(ciphertext)}",
+                        "Content-Length": str(half),
+                    },
+                )
+            if attempt == 2:
+                # Malformed Content-Range on resumed 206 MUST fail closed & reset buf
+                return httpx.Response(
+                    206,
+                    content=b"CORRUPT" * 4,
+                    headers={"Content-Range": "bytes garbage-range"},
+                )
+            # After reset, client must NOT send Range (starts fresh from byte 0)
+            self.assertIsNone(request.headers.get("range"))
+            return httpx.Response(
+                200,
+                content=ciphertext,
+                headers={"Content-Length": str(len(ciphertext))},
+            )
+
+        with tempfile.TemporaryDirectory() as temp:
+            store = CredentialStore(temp)
+            store.save(Credentials("bot-secret", "bot-1", "user-1", BASE))
+            transport = httpx.MockTransport(handler)
+            cfg = ILinkClientConfig(resolver=_public_resolver)
+            async with ILinkClient(cfg, transport=transport, credential_store=store) as client:
+                mgr = WeChatMediaManager(
+                    client,
+                    resolver=_public_resolver,
+                    download_retries=3,
+                    download_backoff_sec=0.0,
+                )
+                item = MessageItem.from_dict(
+                    {
+                        "type": 2,
+                        "image_item": {
+                            "media": {
+                                "encrypt_query_param": "p2",
+                                "aes_key": base64.b64encode(KEY).decode("ascii"),
+                            }
+                        },
+                    }
+                )
+                saved = await mgr.download_item(item, Path(temp) / "dl")
+                self.assertEqual(saved.read_bytes(), plaintext)
+                self.assertEqual(attempt, 3)
+
     async def test_send_image_and_video_via_notifier_outbox(self):
         sent_bodies: list[dict] = []
 

@@ -245,7 +245,7 @@ def main():
 
         gcfg = groups_map.get(cid_s) or {}
         g_allow_from = {int(x) for x in (gcfg.get("allow_from") or []) if str(x).lstrip("-").isdigit()}
-        if g_allow_from and fid not in g_allow_from and not msg.get("from_is_bot"):
+        if g_allow_from and fid not in g_allow_from:
             drop_count += 1
             if not args.dry_run:
                 _record_unknown_sender(args.base_dir, msg, "unauthorized_group_user", now, lock_path)

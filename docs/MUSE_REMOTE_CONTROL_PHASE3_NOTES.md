@@ -3,9 +3,9 @@
 更新时间：2026-12-16  
 分支：`feat/muse-remote-control-phase3`
 
-## 1. 实机协议验证（2026-12-16，`多吉咖啡`）
+## 1. 实机协议验证（2026-12-16，`示例账号`）
 
-沿用 `muse_profile.py` 的无特权进程隔离边界（以 `muse-wake-duoji` 运行、不导出 Cookie/Token、严格校验 `sha256(vm_id)` 绑定），在页面内通过 `POST /api/hatch/token` 获取短期网关令牌后，使用官方 `musegadget.link_client.LinkSession(..., register_device=False)` 直连 `wss://hatch.metaaivm.com/v1/noise` 执行只读探测：
+沿用 `muse_profile.py` 的无特权进程隔离边界（以 `muse-wake-demo` 运行、不导出 Cookie/Token、严格校验 `sha256(vm_id)` 绑定），在页面内通过 `POST /api/hatch/token` 获取短期网关令牌后，使用官方 `musegadget.link_client.LinkSession(..., register_device=False)` 直连 `wss://hatch.metaaivm.com/v1/noise` 执行只读探测：
 
 | Service | Method & Path | 实测 HTTP Status | 返回顶层结构 |
 |---|---|---|---|

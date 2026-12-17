@@ -90,7 +90,7 @@ class NativeApprovalSanitizationTest(unittest.TestCase):
         self.assertTrue(rec.is_sensitive_payment)
         self.assertEqual(rec.display_name, "")
         self.assertEqual(rec.reason, "")
-        notice = format_approval_notice(rec, account="多吉咖啡")
+        notice = format_approval_notice(rec, account="示例账号")
         self.assertNotIn("199.00", notice)
         self.assertNotIn("4111", notice)
         self.assertNotIn("cs_live_secret", notice)

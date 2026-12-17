@@ -3,9 +3,9 @@
 更新时间：2026-12-17  
 分支：`feat/phase4-live-browser-preview`
 
-## 1. 实机协议实证（2026-12-17，`多吉咖啡`）
+## 1. 实机协议实证（2026-12-17，`示例账号`）
 
-沿用 Phase 3 的无特权隔离 Web 控制 Worker（`muse-wake-duoji`、`sha256(vm_id)` 强绑定、零 Cookie/Token 外泄），对活跃 Meta Muse VM 的云端浏览器与租约接口执行了只读实机探测：
+沿用 Phase 3 的无特权隔离 Web 控制 Worker（`muse-wake-demo`、`sha256(vm_id)` 强绑定、零 Cookie/Token 外泄），对活跃 Meta Muse VM 的云端浏览器与租约接口执行了只读实机探测：
 
 | Service | Method & Path | 实测 HTTP Status | 关键返回字段 / 结论 |
 | :--- | :--- | :---: | :--- |

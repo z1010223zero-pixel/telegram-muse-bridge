@@ -31,7 +31,7 @@
 
 ## 3. 真实单次测量（2026-12-16）
 
-- 多吉咖啡 SDK 初次连接返回 HTTP 502；现有 Web Wake 返回 `done` 后，`muse_name` 在约 24 秒内就绪。该值仅为单次唤醒观察，不是 P50/P95，也不代表完全关机恢复。
+- 示例账号 SDK 初次连接返回 HTTP 502；现有 Web Wake 返回 `done` 后，`muse_name` 在约 24 秒内就绪。该值仅为单次唤醒观察，不是 P50/P95，也不代表完全关机恢复。
 - 截图实验从 Gateway 转发请求到最终 `delta.message_done` 约 40 秒；期间执行 `browser.browse`、`look` 和文本回复。该值包含模型/工具开销，但没有 PNG 落盘或 Telegram 投递，不能作为截图端到端延迟。
 - 实验结束后服务恢复 `inactive`，无 Web Wake Chrome 残留；未新增常驻进程或周期任务。
 

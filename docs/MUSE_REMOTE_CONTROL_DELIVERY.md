@@ -9,7 +9,7 @@
 - Muse 原生审批、云端浏览器、Muse4AI 与目标仓库的源码审计结果。
 - 审批与浏览器架构、真实实验矩阵和安全发布门禁。
 - 旧 Telegram 审批回调的 P1 幂等修复及回归测试。
-- 用户授权家服“多吉咖啡”的受控真实实验：A1 `PASS`，真实 `look` 观察成功但 VPS PNG 回传 `BLOCKED`。
+- 用户授权家服“示例账号”的受控真实实验：A1 `PASS`，真实 `look` 观察成功但 VPS PNG 回传 `BLOCKED`。
 - Windows/Linux 离线回归和 Linux A–E 进程故障注入证据。
 
 本分支**没有交付可启用的原生审批、截图、实时预览或人工接管功能**。A1 为 `PASS`，A2–A9 与 B 组为 `BLOCKED`，C/D 组为 `UNTESTED`。不得把研究文档或 mock 测试描述为功能验收。

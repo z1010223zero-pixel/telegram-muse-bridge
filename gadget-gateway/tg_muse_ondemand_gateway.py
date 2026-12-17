@@ -83,6 +83,7 @@ from runtime_lease import (
     LEASE_SESSION,
     LEASE_TURN_SUBMIT,
     LEASE_WAKE,
+    LeaseTimeoutError,
     RuntimeLeaseStore,
     SESSION_CONFLICTING_KINDS,
     TURN_SUBMIT_CONFLICTING_KINDS,
@@ -2111,7 +2112,7 @@ class Gateway:
                     artifact_store=self.artifact_store,
                     channel="telegram",
                     turn_id=turn_tag,
-                    session_id=rt.resolve_session_id(chat_id, thread_id),
+                    session_id=rt.resolve_session_id(chat_id, thread_id) or "default",
                     task_id=locked_task_id,
                     include_task_lease=True,
                     **extra_kw,
@@ -2123,6 +2124,8 @@ class Gateway:
                         err_msg = "💤 Muse VM 当前处于休眠状态（/watch 默认不唤醒休眠 VM）。"
                     elif code == "no_active_browser_task":
                         err_msg = "🌐 当前没有活跃的 Muse 云端浏览器任务可供实时预览。"
+                    elif code == "session_task_not_found":
+                        err_msg = "⚠️ 当前会话下未找到对应的云端浏览器任务，已拒绝跨会话回退。"
                     elif code == "task_not_found":
                         avail_text = f"\n当前可用任务：{', '.join(avail[:5])}" if avail else ""
                         err_msg = f"⚠️ 未找到指定的浏览器任务 `{task_arg}`，已拒绝回退。{avail_text}"
@@ -2157,7 +2160,7 @@ class Gateway:
                     reply_markup=self._watch_keyboard(token),
                 )
                 watch_msg_id = int(sent.get("message_id") or 0) or None
-                if watch_key in self._active_watches:
+                if self._active_watches.get(watch_key, {}).get("token") == token:
                     self._active_watches[watch_key]["message_id"] = watch_msg_id
 
                 consecutive_errors = 0
@@ -2196,7 +2199,7 @@ class Gateway:
                         artifact_store=self.artifact_store,
                         channel="telegram",
                         turn_id=next_tag,
-                        session_id=rt.resolve_session_id(chat_id, thread_id),
+                        session_id=rt.resolve_session_id(chat_id, thread_id) or "default",
                         task_id=locked_task_id,
                         if_none_match_sha256=last_sha,
                         include_task_lease=True,
@@ -2269,9 +2272,26 @@ class Gateway:
         except asyncio.CancelledError:
             end_reason = "已取消"
             raise
+        except LeaseTimeoutError:
+            log.warning("[%s] live browser watch timed out waiting for browser lease", rt.cfg.name)
+            end_reason = "浏览器会话被占用"
+            if watch_msg_id is None:
+                await rt.tg.send_message(
+                    chat_id,
+                    "⏳ 当前账号已有其他实时预览或截图正在占用浏览器会话，请稍后再试。",
+                    reply_to_message_id=reply_to,
+                    thread_id=thread_id,
+                )
         except Exception as exc:
             log.warning("[%s] live browser watch failed: %s", rt.cfg.name, exc)
             end_reason = "预览异常结束"
+            if watch_msg_id is None:
+                await rt.tg.send_message(
+                    chat_id,
+                    "⚠️ 无法启动实时预览，请稍后重试。",
+                    reply_to_message_id=reply_to,
+                    thread_id=thread_id,
+                )
         finally:
             if watch_msg_id is not None:
                 final_caption = self._format_watch_caption(
@@ -2695,7 +2715,9 @@ class Gateway:
                 }
         return None
 
-    _PRIVILEGED_COMMANDS = frozenset({"/sleep", "/approvals", "/screen", "/watch", "/main"})
+    _PRIVILEGED_COMMANDS = frozenset(
+        {"/sleep", "/approvals", "/screen", "/watch", "/main", "/new", "/rename", "/use", "/switch"}
+    )
 
     async def _handle_command(
         self,
@@ -2709,7 +2731,14 @@ class Gateway:
         enforce_user_acl: bool = False,
     ) -> bool:
         reply_to = msg_id or None
-        base_cmd = cmd.split()[0].split("@")[0].lower()
+        raw_token = cmd.split()[0]
+        if "@" in raw_token:
+            cmd_part, target_bot = raw_token.split("@", 1)
+            if rt.bot_username and target_bot.strip().lower() != rt.bot_username.lower():
+                return False
+            base_cmd = cmd_part.lower()
+        else:
+            base_cmd = raw_token.lower()
         if (
             (enforce_user_acl or sender_user_id is not None)
             and base_cmd in self._PRIVILEGED_COMMANDS
@@ -2842,27 +2871,36 @@ class Gateway:
             task_arg = parts[1].strip() if len(parts) >= 2 else None
             turn_tag = f"screen-{int(time.time())}-{msg_id or 0}"
             extra_kw = {"worker_python": self.cfg.web_control_python} if self.cfg.web_control_python else {}
-            async with self.lease_store.hold_lease(
-                f"{rt.cfg.name}:browser",
-                LEASE_BROWSER_SESSION,
-                account=rt.cfg.name,
-                channel="telegram",
-                ttl_sec=60.0,
-                wait_timeout_sec=15.0,
-                conflict_kinds=SESSION_CONFLICTING_KINDS,
-                metadata={"op": "screen", "task_id": task_arg or ""},
-            ):
-                artifact, meta = await self._capture_browser_screenshot(
-                    rt.cfg.name,
-                    rt.cfg.web_wake_profile,
-                    rt.cfg.web_wake_vm_sha256,
-                    artifact_store=self.artifact_store,
+            try:
+                async with self.lease_store.hold_lease(
+                    f"{rt.cfg.name}:browser",
+                    LEASE_BROWSER_SESSION,
+                    account=rt.cfg.name,
                     channel="telegram",
-                    turn_id=turn_tag,
-                    session_id=rt.resolve_session_id(chat_id, thread_id),
-                    task_id=task_arg,
-                    **extra_kw,
+                    ttl_sec=60.0,
+                    wait_timeout_sec=15.0,
+                    conflict_kinds=SESSION_CONFLICTING_KINDS,
+                    metadata={"op": "screen", "task_id": task_arg or ""},
+                ):
+                    artifact, meta = await self._capture_browser_screenshot(
+                        rt.cfg.name,
+                        rt.cfg.web_wake_profile,
+                        rt.cfg.web_wake_vm_sha256,
+                        artifact_store=self.artifact_store,
+                        channel="telegram",
+                        turn_id=turn_tag,
+                        session_id=rt.resolve_session_id(chat_id, thread_id) or "default",
+                        task_id=task_arg,
+                        **extra_kw,
+                    )
+            except LeaseTimeoutError:
+                await rt.tg.send_message(
+                    chat_id,
+                    "⏳ 当前账号已有其他实时预览或截图正在占用浏览器会话，请稍后再试。",
+                    reply_to_message_id=reply_to,
+                    thread_id=thread_id,
                 )
+                return True
             if artifact is None:
                 code = str(meta.get("code") or "unavailable")
                 avail = meta.get("available_tasks") or []
@@ -2870,6 +2908,8 @@ class Gateway:
                     err_msg = "💤 Muse VM 当前处于休眠状态（/screen 默认不唤醒休眠 VM）。"
                 elif code == "no_active_browser_task":
                     err_msg = "🌐 当前没有活跃的 Muse 云端浏览器任务画面。"
+                elif code == "session_task_not_found":
+                    err_msg = "⚠️ 当前会话下未找到对应的云端浏览器任务，已拒绝跨会话回退。"
                 elif code == "task_not_found":
                     avail_text = f"\n当前可用任务：{', '.join(avail[:5])}" if avail else ""
                     err_msg = f"⚠️ 未找到指定的浏览器任务 `{task_arg}`，已拒绝回退到其他任务。{avail_text}"
@@ -3679,6 +3719,7 @@ class Gateway:
                 or w_key is None
                 or w_key[0] != rt.cfg.name
                 or w_key[1] != chat_id
+                or w_key[2] != thread_id
                 or (entry.get("message_id") is not None and entry.get("message_id") != msg_id)
             ):
                 if cq_id:
@@ -4313,6 +4354,15 @@ class Gateway:
                 store=self.store,
             )
 
+        # Recover any native approval rows left in APPROVAL_SUBMITTING by a prior crash
+        # immediately on startup so /sleep and card recovery aren't blocked for 5 minutes.
+        try:
+            recovered = self.store.recover_stuck_native_approvals(stale_after_sec=10.0)
+            if recovered:
+                log.warning("Recovered %d stuck native approval submission(s) on startup", recovered)
+        except Exception:
+            log.exception("Startup stuck native approval recovery failed")
+
         tasks = [asyncio.create_task(self._resume_open_turns())]
         tasks.extend(asyncio.create_task(self._poll_account(rt)) for rt in self.runtimes)
         tasks.append(asyncio.create_task(self._idle_watchdog()))
@@ -4370,16 +4420,24 @@ def main() -> int:
 
     cfg = load_config(args.config)
     if args.check:
-        store = TaskStore(cfg.turn_db)
-        try:
-            healthy = True
-            for acc in cfg.accounts:
-                health = store.database_health(channel="telegram", account=acc.name)
-                healthy = healthy and health["integrity"] == ["ok"]
-                print(f"OK {acc.name} (socket={acc.socket_path})")
-            raise SystemExit(0 if healthy else 1)
-        finally:
-            store.close()
+        import sqlite3
+
+        db_path = Path(cfg.turn_db).resolve()
+        healthy = True
+        if db_path.exists():
+            # Strictly read-only ledger check: never create, mutate, migrate, or chmod files.
+            conn = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)
+            try:
+                integrity = [r[0] for r in conn.execute("PRAGMA integrity_check").fetchall()]
+                healthy = integrity == ["ok"]
+            finally:
+                conn.close()
+        else:
+            parent = db_path.parent
+            healthy = parent.exists() and os.access(parent, os.W_OK)
+        for acc in cfg.accounts:
+            print(f"OK {acc.name} (socket={acc.socket_path})")
+        raise SystemExit(0 if healthy else 1)
     redactor = TokenRedactingFilter(acc.bot_token for acc in cfg.accounts)
     root_logger = logging.getLogger()
     root_logger.addFilter(redactor)

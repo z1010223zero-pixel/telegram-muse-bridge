@@ -49,10 +49,15 @@ NATIVE_CALLBACK_RE = re.compile(r"^ma:([A-Za-z0-9_-]{16,40}):([ad])$")
 
 _CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\ud800-\udfff]")
 _BEARER_RE = re.compile(r"(?i)\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{6,}")
+_COOKIE_HEADER_RE = re.compile(
+    r"(?i)(?:['\"])?\b(cookie|set-cookie)\b(?:['\"])?\s*[:=]\s*"
+    r"(?:\"[^\"]*\"|'[^']*'|[^\r\n}\]]+)"
+)
 _SECRET_KV_RE = re.compile(
-    r"(?i)\b(authorization|token|access_token|refresh_token|api_key|apikey|"
-    r"secret|password|passwd|cookie|set-cookie|session_id|signature|sig|"
-    r"cvv|cvc|card_number|pan|iban)\s*[:=]\s*(?:\"[^\"]*\"|'[^']*'|[^\s,}\]<>]+)"
+    r"(?i)(?:['\"])?\b(authorization|token|access_token|refresh_token|api_key|apikey|"
+    r"secret|password|passwd|session_id|signature|sig|"
+    r"cvv|cvc|card_number|pan|iban)\b(?:['\"])?\s*[:=]\s*"
+    r"(?:\"[^\"]*\"|'[^']*'|[^\s,}\]<>]+)"
 )
 _URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 _CARD_DIGITS_RE = re.compile(r"\b(?:\d[ -]?){13,19}\b")
@@ -111,7 +116,10 @@ _SENSITIVE_PAYMENT_KEYWORDS = (
     "invoice",
     "bank",
     "iban",
-    "transfer",
+    "wire_transfer",
+    "bank_transfer",
+    "money_transfer",
+    "fund_transfer",
     "currency",
     "pay",
 )
@@ -127,6 +135,7 @@ def redact_approval_text(text: str, *, max_chars: int = 240) -> str:
     if not cleaned:
         return ""
     cleaned = _BEARER_RE.sub("Bearer [REDACTED]", cleaned)
+    cleaned = _COOKIE_HEADER_RE.sub(lambda m: f"{m.group(1)}=[REDACTED]", cleaned)
     cleaned = _SECRET_KV_RE.sub(lambda m: f"{m.group(1)}=[REDACTED]", cleaned)
 
     def _safe_url(match: re.Match[str]) -> str:
@@ -233,10 +242,7 @@ def _detect_sensitive_payment(
     parts.extend(_iter_payment_tokens(item))
     haystack = " ".join(p for p in parts if p)
     for kw in _SENSITIVE_PAYMENT_KEYWORDS:
-        if len(kw) <= 4:
-            if re.search(rf"(?:^|[^a-z0-9]){re.escape(kw)}(?:$|[^a-z0-9])", haystack):
-                return True
-        elif kw in haystack:
+        if re.search(rf"(?:^|[^a-z0-9]){re.escape(kw)}(?:$|[^a-z0-9])", haystack):
             return True
     return False
 

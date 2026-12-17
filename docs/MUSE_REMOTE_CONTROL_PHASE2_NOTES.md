@@ -5,7 +5,7 @@
 
 ## 1. 受控协议探查结论（轨道 B）
 
-通过家服已登录账号 **多吉咖啡** 的隔离 Chrome Profile（`muse-wake-duoji`，只读检查前端静态资产，未导出 Cookie/Token、未触发业务写操作）与官方 Gadget SDK（`LinkSession`）只读探针，确认了以下协议事实：
+通过家服已登录账号 **示例账号** 的隔离 Chrome Profile（`muse-wake-demo`，只读检查前端静态资产，未导出 Cookie/Token、未触发业务写操作）与官方 Gadget SDK（`LinkSession`）只读探针，确认了以下协议事实：
 
 ### 1.1 官方 Noise RPC 路由表（来源：`muse.ai` 官方生产前端脚本）
 
@@ -26,7 +26,7 @@
 
 ### 1.2 Gadget SDK 设备令牌权限实测（2026-12-16 实机验证）
 
-使用 `多吉咖啡` 的官方 Gadget SDK 配对凭据（`vm_auth_token`）建立 Noise 连接后，执行只读 `GET` 探测结果：
+使用 `示例账号` 的官方 Gadget SDK 配对凭据（`vm_auth_token`）建立 Noise 连接后，执行只读 `GET` 探测结果：
 
 | Service | Method & Path | 实测 HTTP Status |
 |---|---|---|
