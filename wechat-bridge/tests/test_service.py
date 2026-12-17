@@ -720,6 +720,62 @@ class WeChatServiceTests(unittest.IsolatedAsyncioTestCase):
             store.was_delivered(MUSE_ACCOUNT, "shared-muse-message", channel="telegram")
         )
 
+    def test_readonly_check_has_zero_filesystem_or_sqlite_side_effects(self):
+        import sqlite3
+        from wechat_bridge.service import _run_readonly_check
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cred_root = root / "creds"
+            acct_dir = cred_root / ACCOUNT
+            acct_dir.mkdir(parents=True, mode=0o700)
+            cred_file = acct_dir / "credentials.json"
+            cred_file.write_text(
+                json.dumps(
+                    {
+                        "token": "readonly-secret-token",
+                        "bot_id": "bot-ro-1",
+                        "user_id": OWNER,
+                        "baseurl": "https://ilinkai.weixin.qq.com",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.chmod(cred_file, 0o600)
+
+            db_dir = root / "db"
+            db_dir.mkdir(mode=0o700)
+            db_path = db_dir / "turns.sqlite3"
+            conn = sqlite3.connect(db_path)
+            conn.execute("CREATE TABLE dummy (id INTEGER PRIMARY KEY)")
+            conn.commit()
+            conn.close()
+
+            state_dir = root / "state_not_created"
+            inbox_dir = root / "inbox_not_created"
+            cfg = WeChatGatewayConfig(
+                turn_db=str(db_path),
+                state_file=str(state_dir / "state.json"),
+                credential_dir=str(cred_root),
+                inbox_dir=str(inbox_dir),
+                accounts=(
+                    WeChatAccountConfig(
+                        name=ACCOUNT,
+                        muse_account=MUSE_ACCOUNT,
+                        socket_path=str(root / "muse.sock"),
+                        systemd_unit="musegadget-test.service",
+                    ),
+                ),
+            )
+            rc = _run_readonly_check(cfg)
+            self.assertEqual(rc, 0)
+            # Zero directories, WAL/SHM files, or _artifacts created
+            self.assertFalse(state_dir.exists())
+            self.assertFalse(inbox_dir.exists())
+            self.assertFalse((db_dir / "turns.sqlite3-wal").exists())
+            self.assertFalse((db_dir / "turns.sqlite3-shm").exists())
+            self.assertFalse((db_dir / "leases.sqlite3").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2173,7 +2173,7 @@ class Gateway:
                             rt.cfg.name,
                             rt.cfg.web_wake_profile,
                             rt.cfg.web_wake_vm_sha256,
-                            max_duration_sec=duration_sec + 15,
+                            max_duration_sec=duration_sec + 45,
                             idle_timeout_sec=max(30.0, interval_sec * 3),
                             **extra_kw,
                         )
@@ -2249,6 +2249,9 @@ class Gateway:
                     last_sha = artifact.sha256
                     last_meta = dict(meta)
                     frame_num = 1
+                    # Start the preview countdown once Frame 1 is ready so lease wait
+                    # and Chromium cold-start latency do not eat into short /watch windows.
+                    deadline = loop.time() + float(duration_sec)
                     raw_bytes = self.artifact_store.read_verified_bytes(artifact.private_path, expected_sha256=artifact.sha256)
                     rem = max(0, int(deadline - loop.time()))
                     caption = self._format_watch_caption(
@@ -4212,6 +4215,10 @@ class Gateway:
                     self.store.recover_stuck_native_approvals()
                 except Exception:
                     log.debug("approval recovery error (ignored)", exc_info=True)
+                try:
+                    await asyncio.to_thread(self.store.run_maintenance, force=False)
+                except Exception:
+                    log.debug("ledger maintenance error (ignored)", exc_info=True)
                 for rt in self.runtimes:
                     if rt.hub is not None:
                         try:

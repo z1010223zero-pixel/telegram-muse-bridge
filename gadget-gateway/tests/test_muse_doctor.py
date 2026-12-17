@@ -445,11 +445,12 @@ class MuseDoctorTests(unittest.IsolatedAsyncioTestCase):
     def test_preflight_wechat_disabled_and_per_account_override_skips_web_control(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            # Case 1: both disabled globally and unset on account -> skip
+            # Case 1: both disabled globally and unset on account (no web_wake_profile) -> skip
             wc_off, _ = self._make_wechat_preflight_config(
                 root / "c1",
                 global_native=False,
                 global_screen=False,
+                web_wake_profile=None,
             )
             items = run_preflight(wechat_config=wc_off, wechat_service_unit=None)
             by_name = {i.name: i for i in items}
@@ -460,13 +461,14 @@ class MuseDoctorTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(by_name["wechat.web_control_venv"].status, "skip")
             self.assertEqual(by_name["wechat.web_control_permissions"].status, "skip")
 
-            # Case 2: global True overridden by explicit per-account False -> skip
+            # Case 2: global True overridden by explicit per-account False (no web_wake_profile) -> skip
             wc_override, _ = self._make_wechat_preflight_config(
                 root / "c2",
                 global_native=True,
                 global_screen=True,
                 acct_native=False,
                 acct_screen=False,
+                web_wake_profile=None,
             )
             items2 = run_preflight(
                 wechat_config=wc_override,
@@ -681,6 +683,16 @@ class MuseDoctorTests(unittest.IsolatedAsyncioTestCase):
                     "[Service]\nCapabilityBoundingSet=\n",
                     "CapabilityBoundingSet=",
                 ),
+                (
+                    "protect_home",
+                    "[Service]\nUser=root\nProtectHome=true\n",
+                    "ProtectHome=true",
+                ),
+                (
+                    "protect_system_strict_missing_profile_rw",
+                    "[Service]\nUser=root\nProtectSystem=strict\nReadWritePaths=/var/lib/tg-muse-gateway /var/lib/wechat-muse-bridge\n",
+                    "/var/lib/muse-wake-demo",
+                ),
             ):
                 with self.subTest(case=label):
                     unit = root / f"{label}.service"
@@ -691,7 +703,7 @@ class MuseDoctorTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(perm.status, "warn")
                     self.assertIn(expected_token, perm.detail)
 
-            # 3. Compatible systemd unit (comments ignored, User=root) + 0644 script + valid profile -> ok
+            # 3. Compatible systemd unit (comments ignored, User=root, ProtectSystem=strict WITH profile rw) -> ok
             good_unit = root / "good.service"
             good_unit.write_text(
                 "[Unit]\nDescription=WeChat Bridge\n"
@@ -699,7 +711,9 @@ class MuseDoctorTests(unittest.IsolatedAsyncioTestCase):
                 "# User=wechat-muse\n"
                 "; NoNewPrivileges=true\n"
                 "User=root\n"
-                "UMask=0007\n",
+                "UMask=0007\n"
+                "ProtectSystem=strict\n"
+                "ReadWritePaths=/var/lib/tg-muse-gateway /var/lib/muse-wake-demo\n",
                 encoding="utf-8",
             )
             with (
@@ -709,6 +723,26 @@ class MuseDoctorTests(unittest.IsolatedAsyncioTestCase):
                 items_good = run_preflight(wechat_config=wc_cfg, wechat_service_unit=good_unit)
             perm_good = next(i for i in items_good if i.name == "wechat.web_control_permissions")
             self.assertEqual(perm_good.status, "ok")
+
+            # 3b. web_wake_profile-only account (approvals & /screen disabled) is still inspected
+            wc_wake_only, _ = self._make_wechat_preflight_config(
+                root / "wake_only",
+                global_native=False,
+                acct_native=False,
+                acct_screen=False,
+                web_control_python=sys.executable,
+                web_wake_profile="muse-wake-alice",
+            )
+            bad_rw_unit = root / "bad_rw.service"
+            bad_rw_unit.write_text(
+                "[Service]\nUser=root\nProtectSystem=strict\nReadWritePaths=/var/lib/tg-muse-gateway\n",
+                encoding="utf-8",
+            )
+            with mock.patch("muse_doctor._WEB_CONTROL_SCRIPT", script_0644):
+                items_wo = run_preflight(wechat_config=wc_wake_only, wechat_service_unit=bad_rw_unit)
+            perm_wo = next(i for i in items_wo if i.name == "wechat.web_control_permissions")
+            self.assertEqual(perm_wo.status, "warn")
+            self.assertIn("/var/lib/muse-wake-alice", perm_wo.detail)
 
             # 4. Missing web_wake_profile -> warn even with compatible unit
             wc_noprof, _ = self._make_wechat_preflight_config(
@@ -754,10 +788,11 @@ class MuseDoctorTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(perm_sym.status, "warn")
             self.assertIn("symlink", perm_sym.detail)
 
-            # 6. Zero secrets leaked in JSON or text output
+            # 6. Zero secrets leaked in JSON or text output (hermetic even on stdlib-only Python)
             buf_json = io.StringIO()
             with (
                 mock.patch("muse_doctor._WEB_CONTROL_SCRIPT", script_0644),
+                mock.patch("muse_doctor.importlib.util.find_spec", return_value=object()),
                 redirect_stdout(buf_json),
             ):
                 rc = main(
@@ -765,6 +800,8 @@ class MuseDoctorTests(unittest.IsolatedAsyncioTestCase):
                         "preflight",
                         "--wechat-config",
                         str(wc_cfg),
+                        "--wechat-python",
+                        sys.executable,
                         "--wechat-service-unit",
                         str(good_unit),
                         "--json",
@@ -776,6 +813,7 @@ class MuseDoctorTests(unittest.IsolatedAsyncioTestCase):
             buf_text = io.StringIO()
             with (
                 mock.patch("muse_doctor._WEB_CONTROL_SCRIPT", script_0644),
+                mock.patch("muse_doctor.importlib.util.find_spec", return_value=object()),
                 redirect_stdout(buf_text),
             ):
                 rc_text = main(
@@ -783,6 +821,8 @@ class MuseDoctorTests(unittest.IsolatedAsyncioTestCase):
                         "preflight",
                         "--wechat-config",
                         str(wc_cfg),
+                        "--wechat-python",
+                        sys.executable,
                         "--wechat-service-unit",
                         str(good_unit),
                     ]

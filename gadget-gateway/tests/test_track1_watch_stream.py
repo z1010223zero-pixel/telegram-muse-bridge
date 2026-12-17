@@ -1566,6 +1566,86 @@ class GatewayWatchStreamingIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 gw.store.close()
                 gw.lease_store.close()
 
+    async def test_watch_deadline_starts_after_frame_one_cold_start(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            gw, rt, tg = self._make_gateway(Path(tmp))
+            try:
+                captured_calls = 0
+                open_max_durations: list[int] = []
+                stop_evt = asyncio.Event()
+
+                class SlowStartupSession:
+                    closed = False
+
+                    async def capture(self, *, artifact_store, channel, turn_id, **_kw):
+                        nonlocal captured_calls
+                        captured_calls += 1
+                        png = _make_png(16, 12, f"cold-{captured_calls}".encode())
+                        art = artifact_store.ingest_image_bytes(
+                            png,
+                            account=rt.cfg.name,
+                            channel=channel,
+                            turn_id=turn_id,
+                            session_id="default",
+                            native_artifact_id=f"cold-{captured_calls}",
+                        )
+                        if captured_calls >= 2:
+                            stop_evt.set()
+                        return art, {
+                            "ok": True,
+                            "unchanged": False,
+                            "task_id": "t-cold",
+                            "domain": "example.com",
+                            "sha256": art.sha256,
+                        }
+
+                    async def close(self) -> None:
+                        self.closed = True
+
+                async def fake_open(*_args, **kwargs):
+                    open_max_durations.append(int(kwargs.get("max_duration_sec", 0)))
+                    # Simulate Chromium cold start (0.25s) exceeding duration_sec (0.15s)
+                    await asyncio.sleep(0.25)
+                    return SlowStartupSession(), {"type": "ready", "ok": True, "vm_state": "RUNNING"}
+
+                gw._open_browser_watch_session = fake_open
+                refresh_evt = asyncio.Event()
+
+                async def trigger_refresh():
+                    await asyncio.sleep(0.30)
+                    refresh_evt.set()
+
+                refresher = asyncio.create_task(trigger_refresh())
+                try:
+                    # Cold start (0.25s) > duration_sec (0.15s): without post-Frame-1 deadline
+                    # reset, remaining <= 0 immediately after Frame 1 and Frame 2 never runs.
+                    await gw._run_live_watch(
+                        rt,
+                        chat_id=1001,
+                        thread_id=None,
+                        reply_to=1,
+                        duration_sec=0.15,  # type: ignore[arg-type]
+                        task_arg=None,
+                        watch_key=("duoji", 1001, None),
+                        token="tokcold12345",
+                        stop_evt=stop_evt,
+                        refresh_evt=refresh_evt,
+                    )
+                finally:
+                    refresher.cancel()
+                    try:
+                        await refresher
+                    except asyncio.CancelledError:
+                        pass
+
+                self.assertGreaterEqual(captured_calls, 2)
+                self.assertEqual(open_max_durations, [45])
+                self.assertGreaterEqual(len(tg.sent_photos), 1)
+                self.assertGreaterEqual(len(tg.edited_media), 1)
+            finally:
+                gw.store.close()
+                gw.lease_store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

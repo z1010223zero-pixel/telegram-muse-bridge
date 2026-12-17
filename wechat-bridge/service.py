@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import signal
+import sqlite3
 import stat
 import sys
 import tempfile
@@ -69,7 +70,14 @@ from .media import DEFAULT_CDN_BASE_URL, MediaError, WeChatMediaManager, sniff_i
 from .models import Credentials, ILinkError, ILinkMessage
 from .notifier import OutboundDeliveryManager, WeChatNotifier
 from .quote_cache import QuoteCache
-from .security import CredentialStore, RedactingFilter, _fsync_directory, ensure_private_directory
+from .security import (
+    CredentialStore,
+    RedactingFilter,
+    SecurityError,
+    _fsync_directory,
+    ensure_private_directory,
+    read_private_json,
+)
 from .service_config import WeChatAccountConfig, WeChatGatewayConfig, load_wechat_config
 from .sessions import SessionLimitError, WeChatSessionStore
 from .sync_store import SyncStore
@@ -1773,6 +1781,7 @@ class WeChatService:
 
     async def _idle_watchdog(self) -> None:
         """Auto-sleep WeChat-woken Muse units after idle_timeout_sec via shared lease gate."""
+        last_maintenance = 0.0
         while not self.stop_event.is_set():
             try:
                 await asyncio.wait_for(self.stop_event.wait(), timeout=60.0)
@@ -1782,6 +1791,12 @@ class WeChatService:
             now = time.monotonic()
             wall_now = time.time()
             assert self.store is not None
+            if now - last_maintenance >= 300.0:
+                last_maintenance = now
+                try:
+                    await asyncio.to_thread(self.store.run_maintenance, force=False)
+                except Exception:
+                    log.debug("WeChat ledger maintenance error (ignored)", exc_info=True)
             for runtime in self.runtimes.values():
                 try:
                     rt = runtime.rt
@@ -1893,8 +1908,101 @@ def _install_signal_handlers(stop_event: asyncio.Event) -> None:
             continue
 
 
+def _run_readonly_check(cfg: WeChatGatewayConfig) -> int:
+    """Strictly read-only ``--check``: validate config, credentials, and ledger without writes."""
+    cred_root = Path(cfg.credential_dir)
+    if cred_root.is_symlink():
+        raise SecurityError("refusing symlink for WeChat credential_dir")
+
+    seen_tokens: set[str] = set()
+    seen_bot_ids: set[str] = set()
+    tokens: list[str] = []
+    for account in cfg.accounts:
+        acct_dir = cred_root / account.name
+        if acct_dir.is_symlink():
+            raise SecurityError(f"refusing symlink for WeChat account credential dir: {account.name}")
+        raw = read_private_json(acct_dir / "credentials.json")
+        if raw is None:
+            raise FileNotFoundError(
+                f"WeChat account {account.name} has no credentials; run the login CLI first"
+            )
+        if not isinstance(raw, Mapping):
+            raise ValueError(f"WeChat account {account.name} credential file must contain an object")
+        credentials = Credentials.from_dict(raw)
+        if credentials.token in seen_tokens:
+            raise ValueError(
+                f"WeChat account {account.name} has duplicate WeChat credentials (token)"
+            )
+        if credentials.bot_id in seen_bot_ids:
+            raise ValueError(
+                f"WeChat account {account.name} has duplicate WeChat credentials (bot_id)"
+            )
+        seen_tokens.add(credentials.token)
+        seen_bot_ids.add(credentials.bot_id)
+        tokens.append(credentials.token)
+
+    redactor = RedactingFilter(tokens)
+    for handler in logging.getLogger().handlers:
+        handler.addFilter(redactor)
+
+    db_path = Path(cfg.turn_db).resolve()
+    healthy = True
+    integrity: list[str] = []
+    inbound_counts: dict[str, dict[str, int]] = {}
+    outbound_counts: dict[str, dict[str, int]] = {}
+    if db_path.exists():
+        # Strictly read-only SQLite URI: never create, mutate, migrate, chmod, or touch WAL/SHM.
+        conn = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)
+        try:
+            integrity = [str(r[0]) for r in conn.execute("PRAGMA integrity_check").fetchall()]
+            healthy = integrity == ["ok"]
+            tables = {
+                str(r[0])
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            for account in cfg.accounts:
+                inb: dict[str, int] = {}
+                if "inbound_events" in tables:
+                    for status, cnt in conn.execute(
+                        "SELECT status, COUNT(*) FROM inbound_events"
+                        " WHERE channel=? AND account=? GROUP BY status",
+                        ("wechat", account.muse_account),
+                    ).fetchall():
+                        inb[str(status)] = int(cnt)
+                outb: dict[str, int] = {}
+                if "outbound_deliveries" in tables:
+                    for status, cnt in conn.execute(
+                        "SELECT status, COUNT(*) FROM outbound_deliveries"
+                        " WHERE channel=? AND account=? GROUP BY status",
+                        ("wechat", account.muse_account),
+                    ).fetchall():
+                        outb[str(status)] = int(cnt)
+                inbound_counts[account.name] = inb
+                outbound_counts[account.name] = outb
+        finally:
+            conn.close()
+    else:
+        parent = db_path.parent
+        healthy = parent.exists() and os.access(parent, os.W_OK)
+        integrity = ["not_created"] if healthy else ["unwritable_parent"]
+
+    for account in cfg.accounts:
+        health = {
+            "inbound": inbound_counts.get(account.name, {}),
+            "integrity": integrity,
+            "outbound": outbound_counts.get(account.name, {}),
+        }
+        print(f"OK {account.name} -> {account.muse_account} (owner-only by default)")
+        print(f"LEDGER {account.name} {json.dumps(health, sort_keys=True)}")
+    return 0 if healthy else 1
+
+
 async def _run(args: argparse.Namespace) -> int:
     cfg = load_wechat_config(args.config)
+    if args.check:
+        return _run_readonly_check(cfg)
     service = WeChatService(cfg)
     service.initialize()
     redactor = RedactingFilter(
@@ -1902,18 +2010,6 @@ async def _run(args: argparse.Namespace) -> int:
     )
     for handler in logging.getLogger().handlers:
         handler.addFilter(redactor)
-    if args.check:
-        healthy = True
-        assert service.store is not None
-        for name, runtime in service.runtimes.items():
-            health = service.store.database_health(
-                channel="wechat", account=runtime.cfg.muse_account
-            )
-            healthy = healthy and health["integrity"] == ["ok"]
-            print(f"OK {runtime.cfg.name} -> {name} (owner-only by default)")
-            print(f"LEDGER {runtime.cfg.name} {json.dumps(health, sort_keys=True)}")
-        await service.shutdown()
-        return 0 if healthy else 1
     _install_signal_handlers(service.stop_event)
     await service.run()
     return 0

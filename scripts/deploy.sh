@@ -232,63 +232,18 @@ RSYNC_BASE_ARGS=(
   --exclude 'tests'
 )
 
-if [[ "$DRY_RUN" -eq 1 ]]; then
-  echo "[deploy] DRY-RUN: previewing rsync from $REPO_REAL to $TARGET_REAL (target will not be modified)"
-  for subdir in "${SYNC_SUBDIRS[@]}"; do
-    echo "[deploy] DRY-RUN rsync $subdir/"
-    rsync --dry-run -i "${RSYNC_BASE_ARGS[@]}" \
-      "$REPO_REAL/$subdir/" "$TARGET_REAL/$subdir/"
-  done
-else
-  echo "[deploy] Syncing from $REPO_REAL to $TARGET_REAL"
-  for subdir in "${SYNC_SUBDIRS[@]}"; do
-    mkdir -p "$TARGET_REAL/$subdir"
-    rsync "${RSYNC_BASE_ARGS[@]}" \
-      "$REPO_REAL/$subdir/" "$TARGET_REAL/$subdir/"
-    chmod 0755 "$TARGET_REAL/$subdir"
-  done
-
-  if [[ -f "$TARGET_REAL/gadget-gateway/muse_web_control.py" ]]; then
-    chmod 0644 "$TARGET_REAL/gadget-gateway/muse_web_control.py"
-  fi
-  if [[ -f "$TARGET_REAL/scripts/deploy.sh" ]]; then
-    chmod 0755 "$TARGET_REAL/scripts/deploy.sh"
-  fi
-  if [[ -f "$TARGET_REAL/scripts/setup.py" ]]; then
-    chmod 0755 "$TARGET_REAL/scripts/setup.py"
-  fi
-
-  if [[ "$NO_CHOWN" -eq 0 ]]; then
-    for subdir in "${SYNC_SUBDIRS[@]}"; do
-      chown -R root:root "$TARGET_REAL/$subdir"
-    done
-  fi
-fi
-
-if [[ "$DRY_RUN" -eq 1 ]]; then
-  CHECK_ROOT="$REPO_REAL"
-else
-  CHECK_ROOT="$TARGET_REAL"
-fi
-
-echo "[deploy] Validating Telegram gateway config (--check)..."
-"$TG_PYTHON" "$CHECK_ROOT/gadget-gateway/tg_muse_ondemand_gateway.py" \
-  --config "$TG_CONFIG" --check
-
-if [[ "$SKIP_WECHAT" -eq 0 ]]; then
-  echo "[deploy] Validating WeChat bridge config (--check)..."
-  "$WECHAT_PYTHON" "$CHECK_ROOT/wechat-bridge/service.py" \
-    --config "$WECHAT_CONFIG" --check
-fi
-
 run_doctor() {
-  local subcmd="$1"
+  local doctor_root="$1"
+  local subcmd="$2"
   local doctor_args=("$subcmd" --tg-config "$TG_CONFIG")
   if [[ "$SKIP_WECHAT" -eq 0 ]]; then
     doctor_args+=(--wechat-config "$WECHAT_CONFIG")
+    if [[ "$subcmd" == "preflight" ]]; then
+      doctor_args+=(--wechat-python "$WECHAT_PYTHON")
+    fi
   fi
   local rc=0
-  "$TG_PYTHON" "$CHECK_ROOT/gadget-gateway/muse_doctor.py" "${doctor_args[@]}" || rc=$?
+  "$TG_PYTHON" "$doctor_root/gadget-gateway/muse_doctor.py" "${doctor_args[@]}" || rc=$?
   if [[ "$rc" -eq 2 ]]; then
     echo "ERROR: muse_doctor.py $subcmd reported CRIT (exit=2)" >&2
     return 2
@@ -306,13 +261,63 @@ run_doctor() {
   return 0
 }
 
-echo "[deploy] Running muse_doctor.py preflight..."
-run_doctor preflight
+# Always validate configs and code strictly read-only against $REPO_REAL BEFORE
+# touching $TARGET_REAL so a broken commit or bad config never overwrites live files.
+echo "[deploy] Pre-sync validating Telegram gateway config (--check)..."
+"$TG_PYTHON" "$REPO_REAL/gadget-gateway/tg_muse_ondemand_gateway.py" \
+  --config "$TG_CONFIG" --check
+
+if [[ "$SKIP_WECHAT" -eq 0 ]]; then
+  echo "[deploy] Pre-sync validating WeChat bridge config (--check)..."
+  "$WECHAT_PYTHON" "$REPO_REAL/wechat-bridge/service.py" \
+    --config "$WECHAT_CONFIG" --check
+fi
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
+  echo "[deploy] DRY-RUN: previewing rsync from $REPO_REAL to $TARGET_REAL (target will not be modified)"
+  for subdir in "${SYNC_SUBDIRS[@]}"; do
+    echo "[deploy] DRY-RUN rsync $subdir/"
+    rsync --dry-run -i "${RSYNC_BASE_ARGS[@]}" \
+      "$REPO_REAL/$subdir/" "$TARGET_REAL/$subdir/"
+  done
+  DOCTOR_ROOT="$REPO_REAL"
+  if [[ -f "$TARGET_REAL/gadget-gateway/muse_doctor.py" ]]; then
+    DOCTOR_ROOT="$TARGET_REAL"
+  fi
+  echo "[deploy] Running muse_doctor.py preflight (dry-run)..."
+  run_doctor "$DOCTOR_ROOT" preflight
   echo "[deploy] DRY-RUN complete (no files modified, no services restarted)."
   exit 0
 fi
+
+echo "[deploy] Syncing from $REPO_REAL to $TARGET_REAL"
+for subdir in "${SYNC_SUBDIRS[@]}"; do
+  mkdir -p "$TARGET_REAL/$subdir"
+  rsync "${RSYNC_BASE_ARGS[@]}" \
+    "$REPO_REAL/$subdir/" "$TARGET_REAL/$subdir/"
+  chmod 0755 "$TARGET_REAL/$subdir"
+done
+
+if [[ -f "$TARGET_REAL/gadget-gateway/muse_web_control.py" ]]; then
+  chmod 0644 "$TARGET_REAL/gadget-gateway/muse_web_control.py"
+fi
+if [[ -f "$TARGET_REAL/scripts/deploy.sh" ]]; then
+  chmod 0755 "$TARGET_REAL/scripts/deploy.sh"
+fi
+if [[ -f "$TARGET_REAL/scripts/setup.py" ]]; then
+  chmod 0755 "$TARGET_REAL/scripts/setup.py"
+fi
+
+if [[ "$NO_CHOWN" -eq 0 ]]; then
+  for subdir in "${SYNC_SUBDIRS[@]}"; do
+    chown -R root:root "$TARGET_REAL/$subdir"
+  done
+fi
+
+CHECK_ROOT="$TARGET_REAL"
+
+echo "[deploy] Running muse_doctor.py preflight..."
+run_doctor "$CHECK_ROOT" preflight
 
 if [[ "$NO_RESTART" -eq 1 ]]; then
   echo "[deploy] Sync and preflight complete (--no-restart set)."
@@ -342,7 +347,7 @@ fi
 
 if [[ "$SKIP_HEALTH" -eq 0 ]]; then
   echo "[deploy] Running post-restart muse_doctor.py health..."
-  run_doctor health
+  run_doctor "$CHECK_ROOT" health
 fi
 
 echo "[deploy] Deployment succeeded."

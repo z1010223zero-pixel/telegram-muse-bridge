@@ -486,9 +486,12 @@ class SetupWizardNonInteractiveAndSystemdTests(unittest.TestCase):
 
             self.assertIn("SupplementaryGroups=muse-bridge", unit_text)
             self.assertIn("UMask=0007", unit_text)
+            self.assertIn("/var/lib/muse-wake-demo", unit_text)
 
-            # Verify muse_doctor unit inspector finds zero conflicts
-            inspected, conflicts = muse_doctor._inspect_systemd_unit_web_control_directives(res.wechat_unit_path)
+            # Verify muse_doctor unit inspector finds zero conflicts WITH required_profiles
+            inspected, conflicts = muse_doctor._inspect_systemd_unit_web_control_directives(
+                res.wechat_unit_path, required_profiles=["muse-wake-demo"]
+            )
             self.assertTrue(inspected)
             self.assertEqual(conflicts, [])
 
@@ -548,7 +551,10 @@ class SetupWizardNonInteractiveAndSystemdTests(unittest.TestCase):
             systemd_dir = root / "systemd"
 
             outputs: list[str] = []
-            with mock.patch.dict(os.environ, {setup_wizard.DEFAULT_BOT_TOKEN_ENV: _FAKE_TOKEN}, clear=False):
+            with (
+                mock.patch.dict(os.environ, {setup_wizard.DEFAULT_BOT_TOKEN_ENV: _FAKE_TOKEN}, clear=False),
+                mock.patch("muse_doctor.importlib.util.find_spec", return_value=object()),
+            ):
                 res = setup_wizard.run_wizard(
                     [
                         "--non-interactive",
@@ -663,7 +669,10 @@ class SetupWizardNonInteractiveAndSystemdTests(unittest.TestCase):
         # Verify CLI --channels telegram without --shared-group produces UMask=0077
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            with mock.patch.dict(os.environ, {setup_wizard.DEFAULT_BOT_TOKEN_ENV: _FAKE_TOKEN}, clear=False):
+            with (
+                mock.patch.dict(os.environ, {setup_wizard.DEFAULT_BOT_TOKEN_ENV: _FAKE_TOKEN}, clear=False),
+                mock.patch("muse_doctor.importlib.util.find_spec", return_value=object()),
+            ):
                 res = setup_wizard.run_wizard(
                     [
                         "--non-interactive",

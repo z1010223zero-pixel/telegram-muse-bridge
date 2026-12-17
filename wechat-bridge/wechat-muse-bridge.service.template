@@ -21,7 +21,9 @@ Type=simple
 #      `ProtectHome=true`, `RestrictSUIDSGID=true`, and `CapabilityBoundingSet=`
 #      (running as root solely to drop privileges into `muse-wake-<account>`).
 #   2. Retain `0600 root:root` permissions on `/etc/wechat-muse-bridge/config.json`.
-#   3. For dual-channel deployments sharing `/var/lib/tg-muse-gateway` SQLite WAL files
+#   3. If `ProtectSystem=strict` remains enabled, include `/var/lib/muse-wake-<account>`
+#      in `ReadWritePaths` so Chromium can write `.session.lock` and its persistent profile.
+#   4. For dual-channel deployments sharing `/var/lib/tg-muse-gateway` SQLite WAL files
 #      with `tg-muse-gateway`, configure `SupplementaryGroups=muse-bridge` (or shared group)
 #      and `UMask=0007` (while keeping config/credential files `0600`).
 User=wechat-muse

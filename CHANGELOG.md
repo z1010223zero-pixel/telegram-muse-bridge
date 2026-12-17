@@ -1,5 +1,43 @@
 # Telegram Muse Bridge Plus
 
+## v3.6.1 · 2026-12-17
+
+### English
+
+- **WeChat Live Delivery Confirmation (PR #44)**:
+  - Extracted shared `parse_sendmessage_response()` in `wechat-bridge/ilink_client.py` (reused in `wechat-bridge/media.py`) to treat live Tencent iLink proto3 HTTP 200 responses returning `{"message_id": <positive uint64>}` (with omitted default `ret=0`/`errcode=0` and optional empty `errmsg`) as `SendStatus.DELIVERED` while preserving `message_id` for receipts and quote caching, keeping fail-closed `UNCERTAIN` on unknown/error payloads with key-name-only `WARNING` logs.
+- **Post-v3.6.0 Audit Hardening (PR #45)**:
+  - Included `/var/lib/<web_wake_profile>` in `ReadWritePaths` when `scripts/setup.py` generates WeChat Web-Control systemd units under `ProtectSystem=strict`, and updated `muse_doctor.py` to detect `ProtectHome=true`, `ProtectSystem=strict` missing profile `ReadWritePaths`, and `web_wake_profile`-only WeChat accounts.
+  - Made `wechat-bridge/service.py --check` strictly read-only (`?mode=ro`, zero directory creation/chmod/WAL writes), reordered `scripts/deploy.sh` to validate `--check` against the source repo before `rsync`, and exposed `--wechat-python` on `muse_doctor.py` (`preflight` & `smoke-test`) with full passthrough from `deploy.sh` and `setup.py`.
+  - Expanded `TaskStore.prune_expired()` to clean expired rows across all child/large ledger tables (`turn_replies`, `channel_turn_replies`, `delivered_messages`, `channel_delivered_messages`, `inbound_events`, `callbacks`, `subscription_gaps`, `processed_updates`, `issued_approvals`) and moved periodic TTL pruning + `PRAGMA wal_checkpoint(TRUNCATE)` off hot write paths into `_idle_watchdog` via `asyncio.to_thread`.
+  - Started `/watch` preview `deadline` after Frame 1 cold start completes (with expanded worker `max_duration_sec` headroom), and made all stdlib-only offline tests hermetic without requiring `httpx` (**470/470** tests passing).
+
+### 中文
+
+- **微信真机投递确认修复（PR #44）**：
+  - 在 `wechat-bridge/ilink_client.py` 抽出共享 `parse_sendmessage_response()`（由 `wechat-bridge/media.py` 复用），兼容腾讯 iLink proto3 省略默认值 `ret=0`/`errcode=0` 时返回的 `{"message_id": <正整数 uint64>}`（及可选空 `errmsg`），直接判定为 `SendStatus.DELIVERED` 并保留 `message_id` 回执与引用缓存；未知或异常字段继续 fail-closed 返回 `UNCERTAIN` 且仅记录顶层 key 名。
+- **v3.6.0 审计加固修复（PR #45）**：
+  - `scripts/setup.py` 生成启用 Web Control 的微信 systemd unit 时，在 `ProtectSystem=strict` 下自动把 `/var/lib/<web_wake_profile>` 加入 `ReadWritePaths`；`muse_doctor.py` 同步检出 `ProtectHome=true`、`ProtectSystem=strict` 漏写 profile 路径以及仅配置 `web_wake_profile` 的微信账号。
+  - 将 `wechat-bridge/service.py --check` 改为严格只读（`?mode=ro`，零目录创建/改权/WAL 写入）；调整 `scripts/deploy.sh` 先对源仓库执行 `--check` 通过后再 `rsync`；为 `muse_doctor.py`（`preflight` / `smoke-test`）补齐 `--wechat-python` CLI 参数并由 `deploy.sh` 与 `setup.py` 透传。
+  - 扩展 `TaskStore.prune_expired()` 同步清理 `turn_replies`、`channel_turn_replies`、`delivered_messages`、`channel_delivered_messages`、`inbound_events`、`callbacks`、`subscription_gaps`、`processed_updates`、`issued_approvals` 过期行，并将周期性清理与 `PRAGMA wal_checkpoint(TRUNCATE)` 移出热写入主线程，改为在 `_idle_watchdog` 中通过 `asyncio.to_thread` 异步执行。
+  - `/watch` 预览倒计时改为首帧就绪后再重置（并放宽 worker `max_duration_sec` 裕量），同时补齐纯 stdlib 无 `httpx` 环境下的测试 mock，全量离线测试增至 **470 项全绿**。
+
+## v3.6.0 · 2026-12-17
+
+### English
+
+- **Track 0 Audit Fixes (PR #40)**: Closed all 6 P1/P2 findings (cross-channel approval token rotation race & hash binding, `TelegramClient.edit_message()` bool return & retryable card sync, pre-submit local error rollback from `APPROVAL_SUBMITTING` + WeChat `LeaseTimeoutError` handling, `TurnView._presentation` key collision, group `/screen <bad_task_id>` domain leak filtering, and `persist_idle_approvals` auto-sleep gate).
+- **Track 1 Single-Session `/watch` Streaming (PR #41)**: Added `watch-browser` NDJSON streaming mode (`BrowserWatchSession`) to reuse a single Noise session across the `/watch` window without cold-starting Chromium per frame.
+- **Track 2 24/7 Ops Hardening (PR #42)**: Added configurable 30-day SQLite TTL retention & `PRAGMA wal_checkpoint(TRUNCATE)`, cross-user `muse_web_control.py` worker probes in `muse_doctor.py preflight`, and idempotent `scripts/deploy.sh`.
+- **Track 3 Onboarding Wizard & Showcase Assets (PR #43)**: Added pure-stdlib `scripts/setup.py` wizard (`0600` configs + systemd units + preflight) and sanitized `docs/assets/` showcase diagrams linked in both READMEs.
+
+### 中文
+
+- **Track 0 审计修复（PR #40）**：闭环全部 6 项 P1/P2 问题（跨通道审批 token 覆盖竞态与 hash 校验、`edit_message()` 返回 `bool` 失败可重试、网络请求前本地错误回滚与微信 `LeaseTimeoutError` 捕获、`TurnView._presentation` 键冲突、群聊 `/screen <bad_task_id>` 域名过滤、`persist_idle_approvals` 自动休眠修复）。
+- **Track 1 单会话 `/watch` 流式复用（PR #41）**：新增 `watch-browser` NDJSON 持久单会话模式，整个预览窗口复用单个 Noise 会话而不再逐帧冷启动 Chromium。
+- **Track 2 24/7 运维加固（PR #42）**：新增可配置 30 天 SQLite TTL 留存与 WAL checkpoint、`muse_doctor.py preflight` 跨用户可读/可导入探针及幂等 `scripts/deploy.sh`。
+- **Track 3 初始化向导与展示素材（PR #43）**：新增纯标准库 `scripts/setup.py` 初始化向导与脱敏版 `docs/assets/` 功能/架构展示图。
+
 ## v3.5.0 · 2026-12-17
 
 ### English

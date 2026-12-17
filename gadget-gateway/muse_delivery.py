@@ -1714,7 +1714,6 @@ class TaskStore:
                 (turn_id, account, session_id, session_key, chat_id, thread_id,
                  user_tg_msg_id, now, now),
             )
-        self._maybe_run_maintenance()
         return turn_id
 
     def create_channel_turn(
@@ -1790,7 +1789,6 @@ class TaskStore:
                  session_id, session_key, chat_projection, thread_projection,
                  message_projection, now, now),
             )
-        self._maybe_run_maintenance()
         return turn_id
 
     def update(self, turn_id: str, **fields: Any) -> None:
@@ -1891,16 +1889,26 @@ class TaskStore:
         now: float | None = None,
         batch_limit: int = DEFAULT_PRUNE_BATCH_LIMIT,
     ) -> dict[str, int]:
-        """Delete expired terminal rows across ledger tables without touching live state."""
+        """Delete expired terminal rows across all ledger tables without touching live state."""
+        zero_counts = {
+            "turn_events": 0,
+            "turn_replies": 0,
+            "channel_turn_replies": 0,
+            "delivered_messages": 0,
+            "channel_delivered_messages": 0,
+            "inbound_events": 0,
+            "callbacks": 0,
+            "subscription_gaps": 0,
+            "processed_updates": 0,
+            "issued_approvals": 0,
+            "outbound_deliveries": 0,
+            "approval_requests": 0,
+            "turns": 0,
+        }
         days = self.retention_days if retention_days is None else int(retention_days)
         limit = int(batch_limit)
         if days <= 0 or limit <= 0:
-            return {
-                "turn_events": 0,
-                "turns": 0,
-                "outbound_deliveries": 0,
-                "approval_requests": 0,
-            }
+            return zero_counts
         cutoff = (time.time() if now is None else float(now)) - (days * 86400.0)
         with self._lock:
             self._db.execute("BEGIN IMMEDIATE")
@@ -1914,6 +1922,103 @@ class TaskStore:
                     "  WHERE t.turn_id = turn_events.turn_id"
                     "  AND t.status IN ('submitting', 'submitted', 'resumed', 'unknown', 'running')"
                     " )"
+                    " LIMIT ?"
+                    ")",
+                    (cutoff, limit),
+                ).rowcount
+                c_turn_replies = self._db.execute(
+                    "DELETE FROM turn_replies WHERE rowid IN ("
+                    " SELECT rowid FROM turn_replies"
+                    " WHERE updated_at < ?"
+                    " AND NOT EXISTS ("
+                    "  SELECT 1 FROM turns t"
+                    "  WHERE t.turn_id = turn_replies.turn_id"
+                    "  AND t.status IN ('submitting', 'submitted', 'resumed', 'unknown', 'running')"
+                    " )"
+                    " LIMIT ?"
+                    ")",
+                    (cutoff, limit),
+                ).rowcount
+                c_channel_turn_replies = self._db.execute(
+                    "DELETE FROM channel_turn_replies WHERE rowid IN ("
+                    " SELECT rowid FROM channel_turn_replies"
+                    " WHERE updated_at < ?"
+                    " AND NOT EXISTS ("
+                    "  SELECT 1 FROM turns t"
+                    "  WHERE t.turn_id = channel_turn_replies.turn_id"
+                    "  AND t.status IN ('submitting', 'submitted', 'resumed', 'unknown', 'running')"
+                    " )"
+                    " LIMIT ?"
+                    ")",
+                    (cutoff, limit),
+                ).rowcount
+                c_delivered = self._db.execute(
+                    "DELETE FROM delivered_messages WHERE rowid IN ("
+                    " SELECT rowid FROM delivered_messages"
+                    " WHERE ts < ?"
+                    " AND NOT EXISTS ("
+                    "  SELECT 1 FROM turns t"
+                    "  WHERE t.turn_id = delivered_messages.turn_id"
+                    "  AND t.status IN ('submitting', 'submitted', 'resumed', 'unknown', 'running')"
+                    " )"
+                    " LIMIT ?"
+                    ")",
+                    (cutoff, limit),
+                ).rowcount
+                c_channel_delivered = self._db.execute(
+                    "DELETE FROM channel_delivered_messages WHERE rowid IN ("
+                    " SELECT rowid FROM channel_delivered_messages"
+                    " WHERE ts < ?"
+                    " AND NOT EXISTS ("
+                    "  SELECT 1 FROM turns t"
+                    "  WHERE t.turn_id = channel_delivered_messages.turn_id"
+                    "  AND t.status IN ('submitting', 'submitted', 'resumed', 'unknown', 'running')"
+                    " )"
+                    " LIMIT ?"
+                    ")",
+                    (cutoff, limit),
+                ).rowcount
+                c_inbound = self._db.execute(
+                    "DELETE FROM inbound_events WHERE rowid IN ("
+                    " SELECT rowid FROM inbound_events"
+                    " WHERE updated_at < ?"
+                    " AND status NOT IN ('pending', 'processing')"
+                    " LIMIT ?"
+                    ")",
+                    (cutoff, limit),
+                ).rowcount
+                c_callbacks = self._db.execute(
+                    "DELETE FROM callbacks WHERE rowid IN ("
+                    " SELECT rowid FROM callbacks"
+                    " WHERE ts < ?"
+                    " AND submitted != 0"
+                    " AND notice_due IS NULL"
+                    " LIMIT ?"
+                    ")",
+                    (cutoff, limit),
+                ).rowcount
+                c_gaps = self._db.execute(
+                    "DELETE FROM subscription_gaps WHERE rowid IN ("
+                    " SELECT rowid FROM subscription_gaps"
+                    " WHERE ended_at IS NOT NULL"
+                    " AND ended_at < ?"
+                    " LIMIT ?"
+                    ")",
+                    (cutoff, limit),
+                ).rowcount
+                c_updates = self._db.execute(
+                    "DELETE FROM processed_updates WHERE rowid IN ("
+                    " SELECT rowid FROM processed_updates"
+                    " WHERE ts < ?"
+                    " LIMIT ?"
+                    ")",
+                    (cutoff, limit),
+                ).rowcount
+                c_issued = self._db.execute(
+                    "DELETE FROM issued_approvals WHERE rowid IN ("
+                    " SELECT rowid FROM issued_approvals"
+                    " WHERE expires_at < ?"
+                    " AND status != 'pending'"
                     " LIMIT ?"
                     ")",
                     (cutoff, limit),
@@ -1973,9 +2078,18 @@ class TaskStore:
                 raise
         return {
             "turn_events": max(0, int(c_events or 0)),
-            "turns": max(0, int(c_turns or 0)),
+            "turn_replies": max(0, int(c_turn_replies or 0)),
+            "channel_turn_replies": max(0, int(c_channel_turn_replies or 0)),
+            "delivered_messages": max(0, int(c_delivered or 0)),
+            "channel_delivered_messages": max(0, int(c_channel_delivered or 0)),
+            "inbound_events": max(0, int(c_inbound or 0)),
+            "callbacks": max(0, int(c_callbacks or 0)),
+            "subscription_gaps": max(0, int(c_gaps or 0)),
+            "processed_updates": max(0, int(c_updates or 0)),
+            "issued_approvals": max(0, int(c_issued or 0)),
             "outbound_deliveries": max(0, int(c_outbound or 0)),
             "approval_requests": max(0, int(c_approvals or 0)),
+            "turns": max(0, int(c_turns or 0)),
         }
 
     def checkpoint_wal(self, mode: str = "TRUNCATE") -> dict[str, Any]:
@@ -2334,7 +2448,6 @@ class TaskStore:
                  media_path, media_name, now, now),
             )
             inserted = cur.rowcount == 1
-        self._maybe_run_maintenance()
         return inserted
 
     def get_outbound_delivery(

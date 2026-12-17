@@ -23,6 +23,7 @@ import importlib.util
 import json
 import os
 import re
+import shlex
 import shutil
 import sqlite3
 import stat
@@ -169,8 +170,12 @@ def _check_wechat_credential_account_dir(acct_dir: Path, label: str) -> CheckIte
     return CheckItem(label, "ok", "present")
 
 
-def _inspect_systemd_unit_web_control_directives(unit_path: Path) -> tuple[bool, list[str]]:
-    """Inspect a systemd unit's ``[Service]`` section for directives incompatible with setuid/runuser."""
+def _inspect_systemd_unit_web_control_directives(
+    unit_path: Path,
+    *,
+    required_profiles: Sequence[str] = (),
+) -> tuple[bool, list[str]]:
+    """Inspect a systemd unit's ``[Service]`` section for directives incompatible with Web Wake/Control."""
     if unit_path.is_symlink() or not unit_path.exists() or not unit_path.is_file():
         return False, []
     try:
@@ -180,6 +185,7 @@ def _inspect_systemd_unit_web_control_directives(unit_path: Path) -> tuple[bool,
 
     in_service = False
     directives: dict[str, str] = {}
+    rw_paths: list[Path] = []
     for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#") or line.startswith(";"):
@@ -192,8 +198,27 @@ def _inspect_systemd_unit_web_control_directives(unit_path: Path) -> tuple[bool,
         key, val = line.split("=", 1)
         key = key.strip()
         val = val.strip()
-        if key in ("User", "NoNewPrivileges", "RestrictSUIDSGID", "CapabilityBoundingSet"):
+        if key in (
+            "User",
+            "NoNewPrivileges",
+            "RestrictSUIDSGID",
+            "CapabilityBoundingSet",
+            "ProtectHome",
+            "ProtectSystem",
+        ):
             directives[key] = val
+        elif key == "ReadWritePaths":
+            if val == "":
+                rw_paths = []
+            else:
+                try:
+                    tokens = shlex.split(val)
+                except ValueError:
+                    tokens = val.split()
+                for tok in tokens:
+                    cleaned = tok.lstrip("-+")
+                    if cleaned.startswith("/"):
+                        rw_paths.append(Path(cleaned))
 
     conflicts: list[str] = []
     user_val = directives.get("User")
@@ -208,6 +233,28 @@ def _inspect_systemd_unit_web_control_directives(unit_path: Path) -> tuple[bool,
     cbs_val = directives.get("CapabilityBoundingSet")
     if cbs_val is not None and cbs_val == "":
         conflicts.append("CapabilityBoundingSet=")
+    ph_val = directives.get("ProtectHome")
+    if ph_val is not None and ph_val.lower() in ("true", "yes", "1", "read-only", "tmpfs"):
+        conflicts.append(f"ProtectHome={ph_val}")
+    ps_val = directives.get("ProtectSystem")
+    if ps_val is not None and ps_val.lower() == "strict":
+        missing_rw: list[str] = []
+        seen_profiles: set[str] = set()
+        for profile in required_profiles:
+            prof = str(profile or "").strip()
+            if not prof or prof in seen_profiles or not _PROFILE_USER_RE.fullmatch(prof):
+                continue
+            seen_profiles.add(prof)
+            expected_dir = Path("/var/lib") / prof
+            covered = any(
+                rw == expected_dir or rw in expected_dir.parents for rw in rw_paths
+            )
+            if not covered:
+                missing_rw.append(str(expected_dir))
+        if missing_rw:
+            conflicts.append(
+                f"ProtectSystem=strict (ReadWritePaths missing {', '.join(missing_rw)})"
+            )
     return True, conflicts
 
 
@@ -258,7 +305,14 @@ def _check_wechat_web_control_permissions(
                 f"refusing symlink for systemd unit {unit_path}; cannot verify service privileges"
             )
         else:
-            unit_inspected, conflicts = _inspect_systemd_unit_web_control_directives(unit_path)
+            required_profiles = [
+                str(getattr(acct, "web_wake_profile", "") or "").strip()
+                for acct in web_control_accounts
+                if getattr(acct, "web_wake_profile", None)
+            ]
+            unit_inspected, conflicts = _inspect_systemd_unit_web_control_directives(
+                unit_path, required_profiles=required_profiles
+            )
             if unit_inspected and conflicts:
                 warnings.append(
                     f"systemd unit {unit_path} contains non-root/no-setuid directive(s) incompatible with "
@@ -807,7 +861,12 @@ def run_preflight(
                         a
                         for a in wcfg.accounts
                         if _eff(a.enable_native_approvals, wcfg.enable_native_approvals)
+                        or _eff(
+                            getattr(a, "notify_native_approvals", None),
+                            getattr(wcfg, "notify_native_approvals", False),
+                        )
                         or _eff(a.enable_browser_screenshots, wcfg.enable_browser_screenshots)
+                        or bool(getattr(a, "web_wake_profile", None))
                     ]
                     needs_wechat_web_worker = bool(web_control_accounts)
                     if needs_wechat_web_worker:
@@ -1237,6 +1296,7 @@ async def run_smoke_test(
     wechat_config: str | Path | None = None,
     no_send: bool = True,
     worker_python: str = DEFAULT_WORKER_PYTHON,
+    wechat_python: str = DEFAULT_WECHAT_PYTHON,
     wechat_service_unit: str | Path | None = DEFAULT_WECHAT_SERVICE_UNIT,
     tg_probe_factory: Callable[[str], Any] = TelegramClient,
 ) -> list[CheckItem]:
@@ -1244,6 +1304,7 @@ async def run_smoke_test(
         tg_config=tg_config,
         wechat_config=wechat_config,
         worker_python=worker_python,
+        wechat_python=wechat_python,
         wechat_service_unit=wechat_service_unit,
     )
     items.extend(
@@ -1297,6 +1358,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pre = sub.add_parser("preflight", help="Validate environment, configs, permissions, and venvs")
     _add_common(p_pre)
     p_pre.add_argument("--worker-python", default=DEFAULT_WORKER_PYTHON)
+    p_pre.add_argument("--wechat-python", default=DEFAULT_WECHAT_PYTHON)
     p_pre.add_argument("--wechat-service-unit", default=DEFAULT_WECHAT_SERVICE_UNIT)
 
     p_health = sub.add_parser("health", help="Inspect ledger, leases, sessions, alerts, and live probes")
@@ -1310,6 +1372,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common(p_smoke)
     p_smoke.add_argument("--no-send", action="store_true", help="Offline smoke check without live probes")
     p_smoke.add_argument("--worker-python", default=DEFAULT_WORKER_PYTHON)
+    p_smoke.add_argument("--wechat-python", default=DEFAULT_WECHAT_PYTHON)
     p_smoke.add_argument("--wechat-service-unit", default=DEFAULT_WECHAT_SERVICE_UNIT)
 
     return parser
@@ -1322,6 +1385,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             tg_config=args.tg_config,
             wechat_config=args.wechat_config,
             worker_python=args.worker_python,
+            wechat_python=args.wechat_python,
             wechat_service_unit=args.wechat_service_unit,
         )
         return _print_report("preflight", items, as_json=args.json)
@@ -1352,6 +1416,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 wechat_config=args.wechat_config,
                 no_send=args.no_send,
                 worker_python=args.worker_python,
+                wechat_python=args.wechat_python,
                 wechat_service_unit=args.wechat_service_unit,
             )
         )

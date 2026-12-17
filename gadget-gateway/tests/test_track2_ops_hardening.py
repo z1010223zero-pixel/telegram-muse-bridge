@@ -290,9 +290,130 @@ class TaskStoreRetentionAndMaintenanceTests(unittest.TestCase):
                     (recent_ts, recent_ts),
                 )
 
+            # Also populate child/large tables (expired terminal vs protected live/recent)
+            with store._lock, store._db:
+                # turn_replies: old terminal (prune) + old open (keep) + recent (keep)
+                store._db.execute(
+                    "INSERT INTO turn_replies (account, turn_id, muse_msg_id, text, done, updated_at)"
+                    " VALUES (?,?,?,?,?,?)",
+                    ("bot-a", old_finished_ids[0], "rm-old", "x" * 1024, 1, old_ts),
+                )
+                store._db.execute(
+                    "INSERT INTO turn_replies (account, turn_id, muse_msg_id, text, done, updated_at)"
+                    " VALUES (?,?,?,?,?,?)",
+                    ("bot-a", old_open_ids[0], "rm-open", "live", 0, old_ts),
+                )
+                store._db.execute(
+                    "INSERT INTO turn_replies (account, turn_id, muse_msg_id, text, done, updated_at)"
+                    " VALUES (?,?,?,?,?,?)",
+                    ("bot-a", recent_turn, "rm-recent", "recent", 1, recent_ts),
+                )
+                # channel_turn_replies
+                store._db.execute(
+                    "INSERT INTO channel_turn_replies"
+                    " (channel, account, turn_id, muse_msg_id, text, done, updated_at)"
+                    " VALUES (?,?,?,?,?,?,?)",
+                    ("wechat", "bot-a", old_finished_ids[0], "crm-old", "y" * 1024, 1, old_ts),
+                )
+                store._db.execute(
+                    "INSERT INTO channel_turn_replies"
+                    " (channel, account, turn_id, muse_msg_id, text, done, updated_at)"
+                    " VALUES (?,?,?,?,?,?,?)",
+                    ("wechat", "bot-a", old_open_ids[0], "crm-open", "live", 0, old_ts),
+                )
+                # delivered_messages & channel_delivered_messages
+                store._db.execute(
+                    "INSERT INTO delivered_messages (account, muse_msg_id, turn_id, ts)"
+                    " VALUES (?,?,?,?)",
+                    ("bot-a", "dm-old", old_finished_ids[0], old_ts),
+                )
+                store._db.execute(
+                    "INSERT INTO delivered_messages (account, muse_msg_id, turn_id, ts)"
+                    " VALUES (?,?,?,?)",
+                    ("bot-a", "dm-open", old_open_ids[0], old_ts),
+                )
+                store._db.execute(
+                    "INSERT INTO channel_delivered_messages (channel, account, muse_msg_id, turn_id, ts)"
+                    " VALUES (?,?,?,?,?)",
+                    ("wechat", "bot-a", "cdm-old", old_finished_ids[0], old_ts),
+                )
+                # inbound_events: old processed (prune) vs old pending/processing (keep)
+                store._db.execute(
+                    "INSERT INTO inbound_events"
+                    " (channel, account, external_event_id, payload_json, status, created_at, updated_at)"
+                    " VALUES (?,?,?,?,?,?,?)",
+                    ("wechat", "bot-a", "ev-old-done", '{"big": 1}', "processed", old_ts, old_ts),
+                )
+                store._db.execute(
+                    "INSERT INTO inbound_events"
+                    " (channel, account, external_event_id, payload_json, status, created_at, updated_at)"
+                    " VALUES (?,?,?,?,?,?,?)",
+                    ("wechat", "bot-a", "ev-old-pending", '{"live": 1}', "pending", old_ts, old_ts),
+                )
+                # callbacks: old submitted w/o notice_due (prune) vs unsubmitted/notice_due (keep)
+                store._db.execute(
+                    "INSERT INTO callbacks"
+                    " (account, callback_query_id, approval_id, verdict, ts, submitted, notice_due)"
+                    " VALUES (?,?,?,?,?,?,?)",
+                    ("bot-a", "cb-old-done", "ap1", "allow", old_ts, 1, None),
+                )
+                store._db.execute(
+                    "INSERT INTO callbacks"
+                    " (account, callback_query_id, approval_id, verdict, ts, submitted, notice_due)"
+                    " VALUES (?,?,?,?,?,?,?)",
+                    ("bot-a", "cb-old-pending", "ap2", "allow", old_ts, 0, None),
+                )
+                store._db.execute(
+                    "INSERT INTO callbacks"
+                    " (account, callback_query_id, approval_id, verdict, ts, submitted, notice_due)"
+                    " VALUES (?,?,?,?,?,?,?)",
+                    ("bot-a", "cb-old-notice", "ap3", "allow", old_ts, 2, old_ts),
+                )
+                # subscription_gaps: old closed (prune) vs open (keep)
+                store._db.execute(
+                    "INSERT INTO subscription_gaps (account, session_id, started_at, ended_at, reason)"
+                    " VALUES (?,?,?,?,?)",
+                    ("bot-a", "s1", old_ts - 10, old_ts, "closed-old"),
+                )
+                store._db.execute(
+                    "INSERT INTO subscription_gaps (account, session_id, started_at, ended_at, reason)"
+                    " VALUES (?,?,?,?,?)",
+                    ("bot-a", "s1", old_ts, None, "still-open"),
+                )
+                # processed_updates & issued_approvals
+                store._db.execute(
+                    "INSERT INTO processed_updates (account, upd_id, ts) VALUES (?,?,?)",
+                    ("bot-a", 1, old_ts),
+                )
+                store._db.execute(
+                    "INSERT INTO processed_updates (account, upd_id, ts) VALUES (?,?,?)",
+                    ("bot-a", 2, recent_ts),
+                )
+                store._db.execute(
+                    "INSERT INTO issued_approvals"
+                    " (approval_id, account, chat_id, status, created_at, expires_at)"
+                    " VALUES (?,?,?,?,?,?)",
+                    ("ia-old-done", "bot-a", 10, "approved", old_ts, old_ts),
+                )
+                store._db.execute(
+                    "INSERT INTO issued_approvals"
+                    " (approval_id, account, chat_id, status, created_at, expires_at)"
+                    " VALUES (?,?,?,?,?,?)",
+                    ("ia-old-pending", "bot-a", 10, "pending", old_ts, old_ts),
+                )
+
             counts = store.prune_expired(now=now)
             self.assertEqual(counts["turns"], len(old_finished_ids))
             self.assertEqual(counts["turn_events"], len(old_finished_ids) + 1)  # +1 orphan
+            self.assertEqual(counts["turn_replies"], 1)
+            self.assertEqual(counts["channel_turn_replies"], 1)
+            self.assertEqual(counts["delivered_messages"], 1)
+            self.assertEqual(counts["channel_delivered_messages"], 1)
+            self.assertEqual(counts["inbound_events"], 1)
+            self.assertEqual(counts["callbacks"], 1)
+            self.assertEqual(counts["subscription_gaps"], 1)
+            self.assertEqual(counts["processed_updates"], 1)
+            self.assertEqual(counts["issued_approvals"], 1)
             self.assertEqual(counts["outbound_deliveries"], 4)
             self.assertEqual(counts["approval_requests"], 3)
 
@@ -315,6 +436,30 @@ class TaskStoreRetentionAndMaintenanceTests(unittest.TestCase):
                 remaining_approvals = {
                     r[0] for r in store._db.execute("SELECT native_approval_id FROM approval_requests")
                 }
+                remaining_replies = {
+                    r[0] for r in store._db.execute("SELECT muse_msg_id FROM turn_replies")
+                }
+                remaining_ch_replies = {
+                    r[0] for r in store._db.execute("SELECT muse_msg_id FROM channel_turn_replies")
+                }
+                remaining_delivered = {
+                    r[0] for r in store._db.execute("SELECT muse_msg_id FROM delivered_messages")
+                }
+                remaining_inbound = {
+                    r[0] for r in store._db.execute("SELECT external_event_id FROM inbound_events")
+                }
+                remaining_callbacks = {
+                    r[0] for r in store._db.execute("SELECT callback_query_id FROM callbacks")
+                }
+                remaining_gaps = {
+                    r[0] for r in store._db.execute("SELECT reason FROM subscription_gaps")
+                }
+                remaining_updates = {
+                    r[0] for r in store._db.execute("SELECT upd_id FROM processed_updates")
+                }
+                remaining_issued = {
+                    r[0] for r in store._db.execute("SELECT approval_id FROM issued_approvals")
+                }
             self.assertEqual(remaining_event_turns, set(old_open_ids) | {recent_turn})
             self.assertEqual(
                 remaining_outbound_keys,
@@ -324,6 +469,14 @@ class TaskStoreRetentionAndMaintenanceTests(unittest.TestCase):
                 remaining_approvals,
                 {"ap-old-waiting", "ap-old-submitting", "ap-old-unclosed-card", "ap-recent-closed"},
             )
+            self.assertEqual(remaining_replies, {"rm-open", "rm-recent"})
+            self.assertEqual(remaining_ch_replies, {"crm-open"})
+            self.assertEqual(remaining_delivered, {"dm-open"})
+            self.assertEqual(remaining_inbound, {"ev-old-pending"})
+            self.assertEqual(remaining_callbacks, {"cb-old-pending", "cb-old-notice"})
+            self.assertEqual(remaining_gaps, {"still-open"})
+            self.assertEqual(remaining_updates, {2})
+            self.assertEqual(remaining_issued, {"ia-old-pending"})
             store.close()
 
     def test_retention_disabled_env_override_and_never_prunes_in_init(self):
@@ -354,14 +507,10 @@ class TaskStoreRetentionAndMaintenanceTests(unittest.TestCase):
             reopened = TaskStore(db_path, retention_days=1, maintenance_interval_sec=0.0)
             self.assertIsNotNone(reopened.get(tid))
             # Explicit retention_days <= 0 disables pruning
-            self.assertEqual(
-                reopened.prune_expired(retention_days=0),
-                {"turn_events": 0, "turns": 0, "outbound_deliveries": 0, "approval_requests": 0},
-            )
-            self.assertEqual(
-                reopened.prune_expired(retention_days=-10),
-                {"turn_events": 0, "turns": 0, "outbound_deliveries": 0, "approval_requests": 0},
-            )
+            for disabled_days in (0, -10):
+                disabled_counts = reopened.prune_expired(retention_days=disabled_days)
+                self.assertTrue(all(v == 0 for v in disabled_counts.values()))
+                self.assertGreaterEqual(len(disabled_counts), 13)
             self.assertIsNotNone(reopened.get(tid))
             reopened.close()
 
@@ -481,8 +630,8 @@ class TaskStoreRetentionAndMaintenanceTests(unittest.TestCase):
             self.assertEqual(sum(1 for r in results if r is not None), 1)
             self.assertEqual(sum(1 for r in results if r is None), 5)
 
-            # Automatic trigger on create_turn / create_channel_turn / record_outbound_delivery
-            # must NEVER break writes even if prune_expired raises OperationalError
+            # Hot write paths MUST NOT synchronously run WAL checkpoint/prune on the
+            # asyncio event loop thread; background run_maintenance handles OperationalError safely.
             trigger_count = 0
 
             def _failing_prune(**_kwargs):
@@ -523,7 +672,14 @@ class TaskStoreRetentionAndMaintenanceTests(unittest.TestCase):
                 )
                 self.assertTrue(inserted)
 
-            self.assertEqual(trigger_count, 3)
+                self.assertEqual(trigger_count, 0)
+                # Explicit background maintenance still runs and swallows OperationalError
+                res_err = store.run_maintenance(force=False)
+                self.assertIsNotNone(res_err)
+                assert res_err is not None
+                self.assertIn("locked", str(res_err["pruned"].get("error", "")))
+
+            self.assertEqual(trigger_count, 1)
             store.close()
 
 
@@ -599,7 +755,7 @@ class MuseDoctorCrossUserWorkerTests(unittest.TestCase):
     def test_disabled_web_control_emits_skip(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            tg_cfg, wc_cfg, unit = self._make_configs(root, enable_web=False)
+            tg_cfg, wc_cfg, unit = self._make_configs(root, enable_web=False, profile=None)
             items = run_preflight(
                 tg_config=tg_cfg,
                 wechat_config=wc_cfg,
@@ -749,6 +905,7 @@ class MuseDoctorCrossUserWorkerTests(unittest.TestCase):
             with (
                 mock.patch("muse_doctor._WEB_CONTROL_SCRIPT", script_ok),
                 mock.patch("muse_doctor.os.geteuid", return_value=1000),
+                mock.patch("muse_doctor.importlib.util.find_spec", return_value=object()),
                 redirect_stdout(buf),
             ):
                 rc = doctor_main(
@@ -758,6 +915,8 @@ class MuseDoctorCrossUserWorkerTests(unittest.TestCase):
                         str(tg_cfg),
                         "--wechat-config",
                         str(wc_cfg),
+                        "--wechat-python",
+                        sys.executable,
                         "--wechat-service-unit",
                         str(unit),
                         "--json",
@@ -828,10 +987,9 @@ class DeployScriptTests(unittest.TestCase):
         # Hard production guardrail: NEVER use --delete anywhere in deploy.sh
         self.assertNotIn("--delete", raw)
         self.assertIn("--chmod=D755,F644", raw)
-        # Never pass nonexistent --wechat-python flag to muse_doctor.py
-        for line in raw.splitlines():
-            if "muse_doctor.py" in line:
-                self.assertNotIn("--wechat-python", line)
+        # Forward --wechat-python to muse_doctor.py preflight and validate --check before rsync
+        self.assertIn("--wechat-python", raw)
+        self.assertLess(raw.index("--check"), raw.index('rsync "${RSYNC_BASE_ARGS[@]}"'))
 
     @unittest.skipIf(os.name != "posix", "POSIX deploy.sh execution tests")
     def test_deploy_script_end_to_end_preserves_host_only_and_guards(self):
@@ -1017,6 +1175,38 @@ class DeployScriptTests(unittest.TestCase):
             self.assertNotEqual(bad_cfg_proc.returncode, 0)
             self.assertIn("600", bad_cfg_proc.stderr)
             self.assertNotIn("DEPLOY_SECRET_DO_NOT_LEAK", bad_cfg_proc.stdout + bad_cfg_proc.stderr)
+
+            # 5. Pre-sync --check failure MUST abort BEFORE overwriting $TARGET
+            os.chmod(tg_cfg, 0o600)
+            broken_cfg = _write_private_json(
+                root / "broken_tg.json",
+                {"turn_db": str(root / "turns.sqlite3"), "accounts": []},
+                mode=0o600,
+            )
+            marker = fake_repo / "gadget-gateway" / "NEW_UNSYNCED_MARKER.py"
+            marker.write_text("# must not reach target on failed --check\n", encoding="utf-8")
+            bad_check = subprocess.run(
+                [
+                    "bash",
+                    str(self.DEPLOY_SCRIPT),
+                    "--repo",
+                    str(fake_repo),
+                    "--target",
+                    str(target),
+                    "--tg-config",
+                    str(broken_cfg),
+                    "--skip-wechat",
+                    "--no-restart",
+                    "--no-chown",
+                    "--tg-python",
+                    sys.executable,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertNotEqual(bad_check.returncode, 0)
+            self.assertFalse((target / "gadget-gateway" / "NEW_UNSYNCED_MARKER.py").exists())
 
 
 if __name__ == "__main__":

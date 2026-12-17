@@ -444,6 +444,8 @@ def _compute_wechat_rw_paths(
     state_file: str,
     credential_dir: str,
     inbox_dir: str,
+    web_wake_profile: str | None = None,
+    web_control_enabled: bool = False,
 ) -> list[str]:
     """Derive deduplicated ReadWritePaths entries dynamically from configured WeChat paths."""
     raw_candidates = [
@@ -452,6 +454,11 @@ def _compute_wechat_rw_paths(
         Path(validate_absolute_path(credential_dir, "credential_dir")),
         Path(validate_absolute_path(inbox_dir, "inbox_dir")),
     ]
+    if web_control_enabled and web_wake_profile:
+        prof = str(web_wake_profile).strip()
+        if not _WAKE_PROFILE_RE.fullmatch(prof):
+            raise ValueError("web_wake_profile must match ^muse-wake-[a-z0-9-]+$")
+        raw_candidates.append(Path("/var/lib") / prof)
     selected: list[Path] = []
     for candidate in raw_candidates:
         if any(candidate == existing or existing in candidate.parents for existing in selected):
@@ -472,6 +479,7 @@ def render_wechat_systemd_unit(
     shared_group: str | None = None,
     dual_channel: bool = True,
     web_control_enabled: bool = False,
+    web_wake_profile: str | None = None,
 ) -> str:
     """Render ``wechat-muse-bridge.service`` for SDK-only or Web-Control mode."""
     inst = validate_absolute_path(install_dir, "install_dir")
@@ -484,6 +492,8 @@ def render_wechat_systemd_unit(
         state_file=state_file,
         credential_dir=credential_dir,
         inbox_dir=inbox_dir,
+        web_wake_profile=web_wake_profile,
+        web_control_enabled=web_control_enabled,
     )
     rw_line = " ".join(_systemd_quote_token(p, "ReadWritePaths") for p in rw_paths)
 
@@ -746,6 +756,7 @@ def _run_muse_doctor_preflight(
     tg_config: Path | None,
     wechat_config: Path | None,
     wechat_service_unit: Path | None,
+    wechat_python: str | Path | None = None,
 ) -> tuple[int, list[Any]]:
     repo_root = _resolve_repo_root()
     gw_dir = repo_root / "gadget-gateway"
@@ -753,11 +764,14 @@ def _run_muse_doctor_preflight(
         sys.path.insert(0, str(gw_dir))
     import muse_doctor  # type: ignore[import-not-found]
 
-    items = muse_doctor.run_preflight(
-        tg_config=tg_config,
-        wechat_config=wechat_config,
-        wechat_service_unit=wechat_service_unit,
-    )
+    kwargs: dict[str, Any] = {
+        "tg_config": tg_config,
+        "wechat_config": wechat_config,
+        "wechat_service_unit": wechat_service_unit,
+    }
+    if wechat_python is not None:
+        kwargs["wechat_python"] = str(wechat_python)
+    items = muse_doctor.run_preflight(**kwargs)
     code = muse_doctor._overall_exit_code(items)
     return code, items
 
@@ -1244,6 +1258,7 @@ def run_wizard(
                 shared_group=unit_shared_group_arg,
                 dual_channel=dual_channel,
                 web_control_enabled=wx_web_control,
+                web_wake_profile=web_wake_profile,
             )
             wechat_unit_path = systemd_dir / "wechat-muse-bridge.service"
             planned_text_writes.append((wechat_unit_path, wx_unit, f"[OK] Wrote WeChat systemd unit (0644): {wechat_unit_path}"))
@@ -1279,6 +1294,7 @@ def run_wizard(
                 tg_config=tg_config_path,
                 wechat_config=wechat_config_path,
                 wechat_service_unit=wechat_unit_path,
+                wechat_python=args.wechat_python if use_wx else None,
             )
         output_fn(f"[PREFLIGHT] Completed with exit code {preflight_code} ({len(preflight_items)} checks)")
         for item in preflight_items:
