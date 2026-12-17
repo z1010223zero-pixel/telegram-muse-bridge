@@ -1098,13 +1098,13 @@ class TaskStore:
                     self._db.commit()
                     return None, "not_found"
                 rec = dict(row)
-                if rec.get("card_chat_id") is not None and str(rec["card_chat_id"]) != str(chat_id):
+                if rec.get("card_chat_id") is None or str(rec["card_chat_id"]) != str(chat_id):
                     self._db.commit()
                     return rec, "chat_mismatch"
                 if rec.get("card_thread_id") != thread_id:
                     self._db.commit()
                     return rec, "thread_mismatch"
-                if rec.get("card_message_id") is not None and message_id != rec["card_message_id"]:
+                if rec.get("card_message_id") is None or message_id != rec["card_message_id"]:
                     self._db.commit()
                     return rec, "message_mismatch"
                 if rec.get("is_sensitive_payment") and decision == "allow_once":
@@ -1207,8 +1207,15 @@ class TaskStore:
                     next_state = STATE_APPROVAL_EXPIRED
                     dispatch_state = "expired"
                 elif norm_out == "rejected":
-                    next_state = STATE_APPROVAL_DENIED
-                    dispatch_state = "rejected"
+                    if norm_remote in ("approved", "allowed"):
+                        next_state = STATE_APPROVAL_CONFIRMED
+                        dispatch_state = "already_confirmed"
+                    elif norm_remote in ("denied", "rejected"):
+                        next_state = STATE_APPROVAL_DENIED
+                        dispatch_state = "rejected"
+                    else:
+                        next_state = STATE_APPROVAL_UNKNOWN
+                        dispatch_state = "rejected"
                 else:
                     next_state = STATE_APPROVAL_UNKNOWN
                     dispatch_state = "unknown"
@@ -1228,6 +1235,39 @@ class TaskStore:
                 self._db.rollback()
                 raise
 
+    def recover_stuck_native_approvals(
+        self,
+        account: str | None = None,
+        *,
+        stale_sec: float = 120.0,
+        now: float | None = None,
+    ) -> int:
+        """Recover APPROVAL_SUBMITTING rows orphaned by a crash so /sleep cannot deadlock forever."""
+        ts = time.time() if now is None else float(now)
+        cutoff = ts - max(10.0, float(stale_sec))
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                if account is not None:
+                    cur = self._db.execute(
+                        "UPDATE approval_requests SET state=?, dispatch_state='recovered_unknown',"
+                        " last_error='submit_interrupted', updated_at=?"
+                        " WHERE account=? AND state=? AND updated_at <= ?",
+                        (STATE_APPROVAL_UNKNOWN, ts, account, STATE_APPROVAL_SUBMITTING, cutoff),
+                    )
+                else:
+                    cur = self._db.execute(
+                        "UPDATE approval_requests SET state=?, dispatch_state='recovered_unknown',"
+                        " last_error='submit_interrupted', updated_at=?"
+                        " WHERE state=? AND updated_at <= ?",
+                        (STATE_APPROVAL_UNKNOWN, ts, STATE_APPROVAL_SUBMITTING, cutoff),
+                    )
+                self._db.commit()
+                return int(cur.rowcount or 0)
+            except Exception:
+                self._db.rollback()
+                raise
+
     def sync_native_approval_snapshot(
         self,
         account: str,
@@ -1237,6 +1277,7 @@ class TaskStore:
         now: float | None = None,
     ) -> list[str]:
         """Reconcile externally resolved approvals (e.g. decided in Muse App/Web)."""
+        self.recover_stuck_native_approvals(account, now=now)
         active = set(pending_ids)
         recent = recent_statuses or {}
         ts = time.time() if now is None else float(now)

@@ -146,12 +146,23 @@ async def wake_profile(account: str, user: str, expected: str) -> str:
         return PROFILE_RESULTS.get(await proc.wait(), "worker_error")
     finally:
         if proc.returncode is None:
+            import signal as _signal
+
             try:
-                proc.terminate()
-            except ProcessLookupError:
-                pass
+                os.killpg(proc.pid, _signal.SIGTERM)
+            except (ProcessLookupError, PermissionError, OSError):
+                try:
+                    proc.terminate()
+                except ProcessLookupError:
+                    pass
             try:
                 await asyncio.wait_for(proc.wait(), 5)
             except asyncio.TimeoutError:
-                proc.kill()
+                try:
+                    os.killpg(proc.pid, _signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
                 await proc.wait()

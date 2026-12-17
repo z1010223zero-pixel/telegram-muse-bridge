@@ -180,7 +180,8 @@ def markdown_to_telegram_html(text):
     # 8. Italic *text* (avoid matching list bullets at line start)
     out = re.sub(r"(?<!\*)\*(?!\s)(.+?)(?<!\s)\*(?!\*)", r"<i>\1</i>", out)
 
-    for token, rendered in placeholders.items():
+    # Restore placeholders in reverse order so nested placeholders (e.g. [`code`](url)) expand cleanly.
+    for token, rendered in reversed(list(placeholders.items())):
         out = out.replace(token, rendered)
     return out
 
@@ -422,8 +423,22 @@ def split_text(text, limit=TEXT_LIMIT):
                 suffix = "\n```" if not current.endswith("\n") else "```"
                 chunks.append(current + suffix)
                 reopen = f"```{open_fence}\n" if open_fence else "```\n"
-                current = reopen + unit
-                open_fence = _update_fence_state(unit, open_fence)
+                if len(reopen) >= limit:
+                    reopen = "```\n"
+                if len(reopen) + len(unit) + 5 > limit:
+                    budget = max(1, limit - len(reopen) - 5)
+                    piece, rest = unit[:budget], unit[budget:]
+                    current = reopen + piece
+                    open_fence = _update_fence_state(piece, open_fence)
+                    if rest:
+                        # Flush oversized tail cleanly on next iteration via strict cap
+                        suffix2 = "\n```" if (open_fence is not None and not current.endswith("\n")) else ("```" if open_fence is not None else "")
+                        chunks.append((current + suffix2)[:limit])
+                        current = (reopen + rest) if open_fence is not None else rest
+                        open_fence = _update_fence_state(rest, open_fence)
+                else:
+                    current = reopen + unit
+                    open_fence = _update_fence_state(unit, open_fence)
             else:
                 chunks.append(current)
                 current = unit
@@ -434,7 +449,15 @@ def split_text(text, limit=TEXT_LIMIT):
 
     if current:
         chunks.append(current)
-    return chunks
+    # Final hard length guarantee: never emit a chunk > limit.
+    bounded = []
+    for ch in chunks:
+        if len(ch) <= limit:
+            bounded.append(ch)
+        else:
+            for i in range(0, len(ch), limit):
+                bounded.append(ch[i : i + limit])
+    return bounded
 
 
 def _prepare_text_payload(

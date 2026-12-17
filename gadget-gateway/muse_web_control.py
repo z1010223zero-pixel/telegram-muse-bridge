@@ -48,10 +48,10 @@ from muse_native_approvals import (
 
 NOISE_HOST = "hatch.metaaivm.com"
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _SLEEPING_STATES = frozenset({"OFF", "STOPPED", "SUSPENDED", "DISABLED"})
 
-_FETCH_SESSION_AND_TOKEN_JS = """async (needToken) => {
+_FETCH_SESSION_ONLY_JS = """async () => {
     const headers = {"x-app-id": "hatch-web", "accept": "application/json"};
     const sr = await fetch("/api/session?vm_state=live", {
         headers, credentials: "same-origin", redirect: "manual",
@@ -63,23 +63,20 @@ _FETCH_SESSION_AND_TOKEN_JS = """async (needToken) => {
     const vmName = s.vm_name || s.vmName || "";
     const vmState = String(s.vm_state || "").toUpperCase();
     const endpointUrl = s.endpoint_url || "";
-    const out = {status: 200, vm_id: vmId, vm_name: vmName, vm_state: vmState};
-    if (!needToken || !vmId) return out;
+    return {status: 200, vm_id: vmId, vm_name: vmName, vm_state: vmState, endpoint_url: endpointUrl};
+}"""
+
+_FETCH_HATCH_TOKEN_JS = """async (params) => {
     const tr = await fetch("/api/hatch/token", {
         method: "POST",
         headers: {"content-type": "application/json", "x-app-id": "hatch-web"},
         credentials: "same-origin", redirect: "manual",
-        body: JSON.stringify({vmAddress: endpointUrl, vmName: vmName}),
+        body: JSON.stringify({vmAddress: params.endpointUrl || "", vmName: params.vmName || ""}),
         signal: AbortSignal.timeout(8000),
     });
-    if (!tr.ok) {
-        out.token_status = tr.status;
-        return out;
-    }
+    if (!tr.ok) return {token_status: tr.status, token: ""};
     const td = await tr.json().catch(() => ({}));
-    out.token_status = 200;
-    out.token = td.token || "";
-    return out;
+    return {token_status: 200, token: td.token || ""};
 }"""
 
 
@@ -149,9 +146,9 @@ def extract_preview_candidates(context_result: Any) -> list[dict[str, str]]:
                         }
                     )
             return
-        if clean in seen:
+        if clean in seen or ".." in clean:
             return
-        if re.fullmatch(r"/api/browser-activity/actions/[A-Za-z0-9._:-]{1,128}/snapshot", clean):
+        if re.fullmatch(r"/api/browser-activity/actions/[A-Za-z0-9][A-Za-z0-9._:-]{0,127}/snapshot", clean):
             seen.add(clean)
             candidates.append(
                 {
@@ -169,7 +166,7 @@ def extract_preview_candidates(context_result: Any) -> list[dict[str, str]]:
                     "updated_at_ms": updated_at_ms,
                 }
             )
-        elif re.fullmatch(r"/api/computer/previews/[A-Za-z0-9._:-]{1,128}/[0-9a-fA-F]{16,128}", clean):
+        elif re.fullmatch(r"/api/computer/previews/[A-Za-z0-9][A-Za-z0-9._:-]{0,127}/[0-9a-fA-F]{16,128}", clean):
             seen.add(clean)
             parts = clean.split("/")
             candidates.append(
@@ -404,34 +401,44 @@ async def _fetch_web_session(expected_sha256: str, *, need_token: bool = True) -
             try:
                 page = ctx.pages[0]
                 resp = await page.goto("https://muse.ai/robots.txt", timeout=15000)
-                if not resp or not resp.ok:
+                if not resp or not resp.ok or not str(page.url or "").startswith("https://muse.ai/"):
                     return {"ok": False, "code": "session_error"}
-                data = await page.evaluate(_FETCH_SESSION_AND_TOKEN_JS, need_token)
+                data = await page.evaluate(_FETCH_SESSION_ONLY_JS)
+                status = int(data.get("status", 0))
+                if status in (0, 401):
+                    await page.goto("about:blank")
+                    return {"ok": False, "code": "needs_login"}
+                if status == 403:
+                    await page.goto("about:blank")
+                    return {"ok": False, "code": "access_denied"}
+                if status != 200:
+                    await page.goto("about:blank")
+                    return {"ok": False, "code": f"http_{status}"}
+                vm_id = str(data.get("vm_id") or "")
+                if not vm_id or hashlib.sha256(vm_id.encode("utf-8")).hexdigest() != expected_sha256:
+                    await page.goto("about:blank")
+                    return {"ok": False, "code": "vm_mismatch"}
+                vm_state = str(data.get("vm_state") or "UNKNOWN")
+                token_str = ""
+                if need_token and vm_state not in _SLEEPING_STATES:
+                    tok = await page.evaluate(
+                        _FETCH_HATCH_TOKEN_JS,
+                        {"endpointUrl": data.get("endpoint_url", ""), "vmName": data.get("vm_name", "")},
+                    )
+                    token_str = str(tok.get("token") or "")
+                    if not token_str:
+                        await page.goto("about:blank")
+                        return {"ok": False, "code": f"token_http_{tok.get('token_status', 0)}"}
                 await page.goto("about:blank")
             finally:
                 await ctx.close()
-
-    status = int(data.get("status", 0))
-    if status in (0, 401):
-        return {"ok": False, "code": "needs_login"}
-    if status == 403:
-        return {"ok": False, "code": "access_denied"}
-    if status != 200:
-        return {"ok": False, "code": f"http_{status}"}
-
-    vm_id = str(data.get("vm_id") or "")
-    if not vm_id or hashlib.sha256(vm_id.encode("utf-8")).hexdigest() != expected_sha256:
-        return {"ok": False, "code": "vm_mismatch"}
-
-    if need_token and not data.get("token"):
-        return {"ok": False, "code": f"token_http_{data.get('token_status', 0)}"}
 
     return {
         "ok": True,
         "vm_id": vm_id,
         "vm_name": str(data.get("vm_name") or ""),
-        "vm_state": str(data.get("vm_state") or "UNKNOWN"),
-        "token": str(data.get("token") or ""),
+        "vm_state": vm_state,
+        "token": token_str,
     }
 
 

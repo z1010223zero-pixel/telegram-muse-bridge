@@ -326,11 +326,16 @@ class WeChatService:
             )
 
         def _record_outbound_quote(
-            context_account: str, message_id: str, text: str, kind: str
+            context_account: str, destination: str, message_id: str, text: str, kind: str
         ) -> None:
             if self.quote_cache is not None and message_id and text:
                 self.quote_cache.record(
-                    context_account, message_id, text=text, kind=kind, sender="bot"
+                    context_account,
+                    message_id,
+                    user_id=destination,
+                    text=text,
+                    kind=kind,
+                    sender="bot",
                 )
 
         self.outbox = OutboundDeliveryManager(
@@ -368,24 +373,29 @@ class WeChatService:
     async def _sweep_pending(self) -> None:
         assert self.store is not None
         while not self.stop_event.is_set():
-            self._drain_recovery()
-            for runtime in self.runtimes.values():
-                capacity = MAX_BATCH_TASKS - len(self._tasks)
-                if capacity < 1:
-                    break
-                rows = self.store.pending_inbound_events(
-                    limit=capacity, channel="wechat", account=runtime.cfg.muse_account
-                )
-                for row in rows:
-                    try:
-                        payload = json.loads(row["payload_json"])
-                    except (TypeError, ValueError):
-                        self.store.mark_inbound_failed(
-                            "wechat", runtime.cfg.muse_account, row["external_event_id"]
-                        )
-                        continue
-                    if isinstance(payload, dict) and payload.get("from_user_id"):
-                        self._schedule_batch(runtime, payload)
+            try:
+                self._drain_recovery()
+                for runtime in self.runtimes.values():
+                    capacity = MAX_BATCH_TASKS - len(self._tasks)
+                    if capacity < 1:
+                        break
+                    rows = self.store.pending_inbound_events(
+                        limit=capacity, channel="wechat", account=runtime.cfg.muse_account
+                    )
+                    for row in rows:
+                        try:
+                            payload = json.loads(row["payload_json"])
+                        except (TypeError, ValueError):
+                            self.store.mark_inbound_failed(
+                                "wechat", runtime.cfg.muse_account, row["external_event_id"]
+                            )
+                            continue
+                        if isinstance(payload, dict) and payload.get("from_user_id"):
+                            self._schedule_batch(runtime, payload)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.warning("WeChat pending sweep iteration failed (retrying)", exc_info=True)
             try:
                 await asyncio.wait_for(self.stop_event.wait(), PENDING_SWEEP_SECONDS)
             except TimeoutError:
@@ -397,9 +407,14 @@ class WeChatService:
             for runtime in self.runtimes.values():
                 try:
                     account_dir = Path(self.cfg.inbox_dir) / runtime.cfg.name
-                    if account_dir.is_symlink():
+                    if account_dir.is_symlink() or not account_dir.is_dir():
                         continue
-                    directory = ensure_private_directory(account_dir)
+                    # Never call ensure_private_directory() when inbox_group is configured:
+                    # it would clobber 0750 group-read back to 0700 and lock out muse user.
+                    if self.cfg.inbox_group is None:
+                        directory = ensure_private_directory(account_dir)
+                    else:
+                        directory = account_dir
                     if directory.is_symlink():
                         continue
                     for path in directory.iterdir():
@@ -544,7 +559,7 @@ class WeChatService:
         quoted_contexts: list[dict[str, Any]] = []
         if authorized and self.quote_cache is not None:
             for ref in message.ref_msgs:
-                resolved = self.quote_cache.resolve(runtime.cfg.name, ref)
+                resolved = self.quote_cache.resolve(runtime.cfg.name, ref, user_id=user_id)
                 if resolved:
                     quoted_contexts.append(resolved)
             cache_text = "\n".join(part for part in (text.strip(), voice_text.strip()) if part)
@@ -555,6 +570,7 @@ class WeChatService:
                 self.quote_cache.record(
                     runtime.cfg.name,
                     message.message_id,
+                    user_id=user_id,
                     text=cache_text or "[媒体消息]",
                     kind=kind,
                     sender="user",
@@ -614,12 +630,14 @@ class WeChatService:
                     )
                 for message in result.msgs:
                     if message.message_type == 2:
-                        if self.quote_cache is not None and message.message_id:
+                        peer_uid = message.to_user_id or message.from_user_id
+                        if self.quote_cache is not None and message.message_id and peer_uid:
                             echo_text = (message.text or "").strip()
                             if echo_text:
                                 self.quote_cache.record(
                                     runtime.cfg.name,
                                     message.message_id,
+                                    user_id=peer_uid,
                                     text=echo_text,
                                     kind="text",
                                     sender="bot",
