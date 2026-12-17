@@ -395,6 +395,10 @@ class GatewayPhase3IntegrationTest(unittest.IsolatedAsyncioTestCase):
             async def clear_inline_keyboard(self, chat_id, message_id):
                 self.cleared.append((chat_id, message_id))
 
+            async def set_my_commands(self, commands):
+                self.commands = list(commands)
+                return True
+
         fake_tg = FakeTG()
         rt = AccountRuntime(cfg=cfg.accounts[0], tg=fake_tg, sock=AsyncMock())
         return gw, rt, fake_tg
@@ -598,6 +602,31 @@ class GatewayPhase3IntegrationTest(unittest.IsolatedAsyncioTestCase):
             finally:
                 gw.lease_store.close()
                 gw.store.close()
+
+    async def test_bot_commands_menu_reflects_feature_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            gw_on, rt_on, tg_on = self._build_gateway(tmp, enable_native=True, enable_screen=True)
+            try:
+                await gw_on._sync_bot_commands(rt_on)
+                names_on = [c["command"] for c in tg_on.commands]
+                self.assertIn("status", names_on)
+                self.assertIn("approvals", names_on)
+                self.assertIn("screen", names_on)
+            finally:
+                gw_on.lease_store.close()
+                gw_on.store.close()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gw_off, rt_off, tg_off = self._build_gateway(tmp, enable_native=False, enable_screen=False)
+            try:
+                await gw_off._sync_bot_commands(rt_off)
+                names_off = [c["command"] for c in tg_off.commands]
+                self.assertIn("status", names_off)
+                self.assertNotIn("approvals", names_off)
+                self.assertNotIn("screen", names_off)
+            finally:
+                gw_off.lease_store.close()
+                gw_off.store.close()
 
 
 if __name__ == "__main__":
