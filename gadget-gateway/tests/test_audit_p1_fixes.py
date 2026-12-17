@@ -61,7 +61,7 @@ class AuditP1Tests(unittest.TestCase):
         self.assertIn("[REDACTED]", redacted)
 
     def test_safe_segment_disambiguates_cjk_prefix_collisions(self):
-        a = _safe_segment("多吉1", field_name="account")
+        a = _safe_segment("账号1", field_name="account")
         b = _safe_segment("测试1", field_name="account")
         self.assertNotEqual(a, b)
 

@@ -2542,6 +2542,20 @@ class TaskStore:
             ).fetchone()
         return int(row[0]) if row else 0
 
+    def last_turn_activity(self, account: str) -> float:
+        """Return wall-clock epoch of the latest turn update for ``account`` across all channels."""
+        with self._lock:
+            row = self._db.execute(
+                "SELECT MAX(updated_at) FROM turns WHERE account = ?",
+                (account,),
+            ).fetchone()
+        if row and row[0] is not None:
+            try:
+                return float(row[0])
+            except (TypeError, ValueError):
+                return 0.0
+        return 0.0
+
     def timeline(self, turn_id: str) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._db.execute(

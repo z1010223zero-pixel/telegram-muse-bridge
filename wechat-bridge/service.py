@@ -625,6 +625,8 @@ class WeChatService:
                 # Only clear stale/error alert state on a real HTTP 200 response — never
                 # when a read timeout was converted into an empty long-poll result.
                 if not result.timed_out:
+                    if self.outbox is not None:
+                        self.outbox.notify_session_recovered(runtime.cfg.muse_account)
                     recovered = runtime.alert_tracker.note_poll_ok()
                     if recovered == "recovered":
                         await self._emit_alert(
@@ -1224,19 +1226,45 @@ class WeChatService:
             except TimeoutError:
                 pass
             now = time.monotonic()
+            wall_now = time.time()
             assert self.store is not None
             for runtime in self.runtimes.values():
                 try:
                     rt = runtime.rt
-                    if not rt.awake or rt.in_flight > 0:
+                    try:
+                        await runtime.hub.prune_idle(idle_sec=float(rt.cfg.idle_timeout_sec))
+                    except Exception:
+                        log.debug("[%s] idle subscription prune failed", runtime.cfg.name, exc_info=True)
+                    if rt.in_flight > 0:
                         continue
                     if self.store.count_open(rt.cfg.name) > 0:
+                        rt.last_active_at = now
                         continue
-                    idle = now - rt.last_active_at
-                    if idle >= rt.cfg.idle_timeout_sec:
-                        await rt.sleep_now(
-                            reason=f"wechat idle {int(idle)}s >= {rt.cfg.idle_timeout_sec}s"
-                        )
+                    if self.store.list_pending_native_approvals(rt.cfg.name):
+                        rt.last_active_at = now
+                        continue
+                    lease_store = rt.lease_store or self.lease_store
+                    if lease_store is not None and lease_store.sleep_blockers(
+                        rt.cfg.name, open_turns_checker=self.store.count_open
+                    ):
+                        rt.last_active_at = now
+                        continue
+                    # Compute shared idle across both channels (Telegram + WeChat)
+                    # using MAX(updated_at) from the shared SQLite turns table so
+                    # WeChat never sleeps a VM that Telegram is actively conversing with.
+                    local_idle = (now - rt.last_active_at) if rt.last_active_at > 0 else float("inf")
+                    last_turn_wall = self.store.last_turn_activity(rt.cfg.name)
+                    ledger_idle = (
+                        max(0.0, wall_now - last_turn_wall)
+                        if last_turn_wall > 0
+                        else float("inf")
+                    )
+                    effective_idle = min(local_idle, ledger_idle)
+                    if effective_idle != float("inf") and effective_idle >= rt.cfg.idle_timeout_sec:
+                        if rt.awake or await rt.is_service_active():
+                            await rt.sleep_now(
+                                reason=f"wechat idle {int(effective_idle)}s >= {rt.cfg.idle_timeout_sec}s"
+                            )
                 except asyncio.CancelledError:
                     raise
                 except Exception:
