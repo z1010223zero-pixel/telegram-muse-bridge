@@ -8,7 +8,7 @@ Type=simple
 User=wechat-muse
 Group=wechat-muse
 WorkingDirectory=/opt/telegram-muse-bridge
-ExecStart=/opt/telegram-muse-bridge/.venv-wechat/bin/python /opt/telegram-muse-bridge/wechat-bridge/service.py --config /etc/wechat-muse-bridge/config.json
+ExecStart=/opt/wechat-muse-bridge/venv/bin/python /opt/telegram-muse-bridge/wechat-bridge/service.py --config /etc/wechat-muse-bridge/config.json
 Restart=always
 RestartSec=5
 Environment=PYTHONUNBUFFERED=1

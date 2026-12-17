@@ -198,13 +198,13 @@ PY
 确认没有正在运行的任务后，先备份安装目录、配置和数据库。进入新版本解压目录下的 `gadget-gateway/` 后运行以下命令。
 
 ```bash
-sudo install -m 644 tg_muse_ondemand_gateway.py /opt/telegram-muse-bridge/gadget-gateway/
-sudo install -m 644 muse_profile.py             /opt/telegram-muse-bridge/gadget-gateway/
-sudo install -m 644 muse_web_wake.py            /opt/telegram-muse-bridge/gadget-gateway/
-sudo install -m 644 muse_delivery.py            /opt/telegram-muse-bridge/gadget-gateway/
-sudo install -m 644 muse_turn_driver.py         /opt/telegram-muse-bridge/gadget-gateway/
+sudo rsync -a --exclude '__pycache__' --exclude 'tests' \
+  gadget-gateway/ /opt/telegram-muse-bridge/gadget-gateway/
+sudo chmod -R a+rX /opt/telegram-muse-bridge/gadget-gateway
+sudo python3 /opt/telegram-muse-bridge/gadget-gateway/tg_muse_ondemand_gateway.py \
+  --config /etc/tg-muse-gateway/config.json --check
 sudo systemctl restart tg-muse-gateway
-sudo journalctl -u tg-muse-gateway -n 5 --no-pager   # 应看到 Gateway v3.2.0 starting
+sudo journalctl -u tg-muse-gateway -n 10 --no-pager
 ```
 
 ### 验收

@@ -37,8 +37,10 @@ if str(_HERE) not in sys.path:
 
 from muse_delivery import TaskStore
 from muse_web_bridge import DEFAULT_WORKER_PYTHON
-from runtime_lease import RuntimeLeaseStore, default_lease_db_path
+from runtime_lease import ACTIVE_TURN_STATUSES, default_lease_db_path
 from tg_muse_ondemand_gateway import GatewayConfig, TelegramClient, load_config
+
+DEFAULT_WECHAT_PYTHON = "/opt/wechat-muse-bridge/venv/bin/python"
 
 EXIT_OK = 0
 EXIT_WARN = 1
@@ -134,6 +136,7 @@ def run_preflight(
     tg_config: str | Path | None = None,
     wechat_config: str | Path | None = None,
     worker_python: str = DEFAULT_WORKER_PYTHON,
+    wechat_python: str | None = None,
 ) -> list[CheckItem]:
     items: list[CheckItem] = []
 
@@ -187,11 +190,16 @@ def run_preflight(
                     items.append(
                         CheckItem("tg.turn_db_dir", "warn", f"not writable or missing: {db_parent}")
                     )
-                needs_web_worker = any(
-                    a.enable_native_approvals
-                    or a.enable_browser_screenshots
-                    or a.enable_live_browser_preview
-                    for a in cfg.accounts
+                needs_web_worker = bool(
+                    cfg.enable_native_approvals
+                    or cfg.enable_browser_screenshots
+                    or cfg.enable_live_browser_preview
+                    or any(
+                        a.enable_native_approvals
+                        or a.enable_browser_screenshots
+                        or a.enable_live_browser_preview
+                        for a in cfg.accounts
+                    )
                 )
                 if needs_web_worker:
                     wp = Path(worker_python)
@@ -224,6 +232,18 @@ def run_preflight(
         missing_deps = [
             dep for dep in ("httpx", "cryptography") if importlib.util.find_spec(dep) is None
         ]
+        if missing_deps:
+            alt_py = Path(wechat_python or DEFAULT_WECHAT_PYTHON)
+            if alt_py.exists() and os.access(alt_py, os.X_OK):
+                import subprocess
+
+                probe = subprocess.run(
+                    [str(alt_py), "-c", "import httpx, cryptography"],
+                    capture_output=True,
+                    timeout=10,
+                )
+                if probe.returncode == 0:
+                    missing_deps = []
         if missing_deps:
             items.append(
                 CheckItem(
@@ -282,10 +302,11 @@ def _inspect_ledger(db_path: Path) -> list[CheckItem]:
         items.append(CheckItem("ledger.db", "warn", f"database not created yet: {db_path}"))
         return items
     conn: sqlite3.Connection | None = None
-    lease_store: RuntimeLeaseStore | None = None
+    lease_conn: sqlite3.Connection | None = None
     try:
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         integrity = [r[0] for r in conn.execute("PRAGMA integrity_check").fetchall()]
+        journal_mode = str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
         tables = {
             r[0]
             for r in conn.execute(
@@ -294,9 +315,11 @@ def _inspect_ledger(db_path: Path) -> list[CheckItem]:
         }
         open_turns = 0
         if "turns" in tables:
+            marks = ",".join("?" for _ in ACTIVE_TURN_STATUSES)
             open_turns = int(
                 conn.execute(
-                    "SELECT COUNT(*) FROM turns WHERE status NOT IN ('done', 'failed', 'unknown', 'cancelled')"
+                    f"SELECT COUNT(*) FROM turns WHERE status IN ({marks})",
+                    tuple(ACTIVE_TURN_STATUSES),
                 ).fetchone()[0]
             )
         pending_outbound = 0
@@ -314,16 +337,18 @@ def _inspect_ledger(db_path: Path) -> list[CheckItem]:
             )
         health = {
             "integrity": integrity,
+            "journal_mode": journal_mode,
             "open_turns": open_turns,
             "pending_outbound": pending_outbound,
             "failed_outbound": failed_outbound,
         }
         if integrity == ["ok"]:
+            mode_status = "ok" if journal_mode == "wal" else "warn"
             items.append(
                 CheckItem(
                     "ledger.integrity",
-                    "ok",
-                    f"SQLite WAL ok (open_turns={open_turns}, pending_outbound={pending_outbound})",
+                    mode_status,
+                    f"SQLite {journal_mode.upper()} ok (open_turns={open_turns}, pending_outbound={pending_outbound})",
                     meta=health,
                 )
             )
@@ -339,16 +364,30 @@ def _inspect_ledger(db_path: Path) -> list[CheckItem]:
                     f"{failed_outbound} failed/uncertain outbound delivery row(s)",
                 )
             )
-        lease_db = default_lease_db_path(str(db_path))
-        if Path(lease_db).exists():
-            lease_store = RuntimeLeaseStore(lease_db, turn_db_path=str(db_path))
-            active = lease_store.list_active()
+        lease_db = Path(default_lease_db_path(str(db_path)))
+        if lease_db.exists():
+            # Strictly read-only inspection: never mutate or chmod the live lease DB.
+            lease_conn = sqlite3.connect(f"file:{lease_db}?mode=ro", uri=True)
+            ltables = {
+                r[0]
+                for r in lease_conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            active_count = 0
+            if "runtime_leases" in ltables:
+                active_count = int(
+                    lease_conn.execute(
+                        "SELECT COUNT(*) FROM runtime_leases WHERE expires_at > ?",
+                        (time.time(),),
+                    ).fetchone()[0]
+                )
             items.append(
                 CheckItem(
                     "ledger.leases",
                     "ok",
-                    f"{len(active)} active cross-process lease(s)",
-                    meta={"active_leases": len(active)},
+                    f"{active_count} active cross-process lease(s) (read-only)",
+                    meta={"active_leases": active_count},
                 )
             )
     except Exception as exc:
@@ -356,8 +395,8 @@ def _inspect_ledger(db_path: Path) -> list[CheckItem]:
     finally:
         if conn is not None:
             conn.close()
-        if lease_store is not None:
-            lease_store.close()
+        if lease_conn is not None:
+            lease_conn.close()
     return items
 
 
@@ -393,7 +432,15 @@ async def run_health(
                     )
                     continue
                 try:
-                    tg = tg_probe_factory(acct.bot_token)
+                    if tg_probe_factory is TelegramClient:
+                        tg = TelegramClient(
+                            acct.bot_token,
+                            api_base=cfg.telegram_api_base,
+                            allowed_hosts=cfg.telegram_api_allowed_hosts,
+                            allow_insecure_localhost=cfg.allow_insecure_localhost,
+                        )
+                    else:
+                        tg = tg_probe_factory(acct.bot_token)
                     me = await tg.get_me()
                     username = str(me.get("username") or "")
                     items.append(
@@ -532,10 +579,17 @@ def collect_stats(
             inbox_files, inbox_bytes = _dir_regular_stats(Path(wcfg.inbox_dir))
             quote_counts: dict[str, int] = {}
             for acct in wcfg.accounts:
-                qdata = _read_json_safe(state_dir / "quotes" / f"{acct.name}.json")
-                quote_counts[acct.name] = (
-                    len(qdata.get("by_id", {})) if isinstance(qdata, dict) else 0
-                )
+                count = 0
+                qdir = state_dir / "quotes" / acct.name
+                if qdir.is_dir() and not qdir.is_symlink():
+                    for qf in qdir.glob("*.json"):
+                        qdata = _read_json_safe(qf)
+                        if isinstance(qdata, dict):
+                            count += len(qdata.get("by_id", {}))
+                legacy_q = _read_json_safe(state_dir / "quotes" / f"{acct.name}.json")
+                if isinstance(legacy_q, dict):
+                    count += len(legacy_q.get("by_id", {}))
+                quote_counts[acct.name] = count
             snapshot["wechat"] = {
                 "accounts": [a.name for a in wcfg.accounts],
                 "inbox_files": inbox_files,
