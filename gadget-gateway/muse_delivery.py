@@ -1712,10 +1712,10 @@ class TaskStore:
         ):
             if not isinstance(value, str) or not value:
                 raise ValueError(f"{name} must be a non-empty string")
-        if payload_kind not in ("text", "file"):
+        if payload_kind not in ("text", "file", "image", "video"):
             raise ValueError("invalid outbound payload kind")
-        if payload_kind == "file" and (not media_path or not media_name):
-            raise ValueError("file deliveries require media_path and media_name")
+        if payload_kind in ("file", "image", "video") and (not media_path or not media_name):
+            raise ValueError(f"{payload_kind} deliveries require media_path and media_name")
         if not isinstance(chunk_index, int) or chunk_index < 0:
             raise ValueError("chunk_index must be a non-negative integer")
         if not isinstance(attempts, int) or attempts < 0:

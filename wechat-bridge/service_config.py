@@ -13,6 +13,9 @@ DEFAULT_INBOX_MAX_BYTES = 20 * 1024 * 1024
 DEFAULT_INBOX_ACCOUNT_QUOTA_BYTES = 200 * 1024 * 1024
 DEFAULT_INBOX_GLOBAL_QUOTA_BYTES = 1024 * 1024 * 1024
 DEFAULT_INBOX_RETENTION_SEC = 86400
+DEFAULT_TOKEN_STALE_GRACE_SEC = 3600
+DEFAULT_EXPIRY_ALERT_REPEAT_SEC = 3600
+DEFAULT_POLL_FAIL_ALERT_SEC = 600
 WAKE_PROFILE_RE = re.compile(r"muse-wake-[a-z0-9-]+")
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
 
@@ -56,6 +59,11 @@ class WeChatGatewayConfig:
     allow_fake_ip_dns: bool = False
     long_poll_timeout_sec: int = DEFAULT_LONG_POLL_TIMEOUT_SEC
     burst_window_sec: float = DEFAULT_BURST_WINDOW_SEC
+    burst_idle_reset: bool = True
+    enable_typing_indicator: bool = True
+    token_stale_grace_sec: int = DEFAULT_TOKEN_STALE_GRACE_SEC
+    expiry_alert_repeat_sec: int = DEFAULT_EXPIRY_ALERT_REPEAT_SEC
+    poll_fail_alert_sec: int = DEFAULT_POLL_FAIL_ALERT_SEC
     inbox_max_bytes: int = DEFAULT_INBOX_MAX_BYTES
     inbox_account_quota_bytes: int = DEFAULT_INBOX_ACCOUNT_QUOTA_BYTES
     inbox_global_quota_bytes: int = DEFAULT_INBOX_GLOBAL_QUOTA_BYTES
@@ -242,6 +250,12 @@ def load_wechat_config(path: str | Path) -> WeChatGatewayConfig:
     notify_native_approvals = raw.get("notify_native_approvals", False)
     if not isinstance(notify_native_approvals, bool):
         raise ValueError("notify_native_approvals must be a boolean")
+    burst_idle_reset = raw.get("burst_idle_reset", True)
+    if not isinstance(burst_idle_reset, bool):
+        raise ValueError("burst_idle_reset must be a boolean")
+    enable_typing_indicator = raw.get("enable_typing_indicator", True)
+    if not isinstance(enable_typing_indicator, bool):
+        raise ValueError("enable_typing_indicator must be a boolean")
 
     return WeChatGatewayConfig(
         turn_db=_required_path(raw.get("turn_db"), "turn_db"),
@@ -254,6 +268,29 @@ def load_wechat_config(path: str | Path) -> WeChatGatewayConfig:
             raw.get("long_poll_timeout_sec"), DEFAULT_LONG_POLL_TIMEOUT_SEC, 1, 60, "long_poll_timeout_sec"
         ),
         burst_window_sec=burst_window,
+        burst_idle_reset=burst_idle_reset,
+        enable_typing_indicator=enable_typing_indicator,
+        token_stale_grace_sec=_bounded_int(
+            raw.get("token_stale_grace_sec"),
+            DEFAULT_TOKEN_STALE_GRACE_SEC,
+            0,
+            86400,
+            "token_stale_grace_sec",
+        ),
+        expiry_alert_repeat_sec=_bounded_int(
+            raw.get("expiry_alert_repeat_sec"),
+            DEFAULT_EXPIRY_ALERT_REPEAT_SEC,
+            60,
+            86400,
+            "expiry_alert_repeat_sec",
+        ),
+        poll_fail_alert_sec=_bounded_int(
+            raw.get("poll_fail_alert_sec"),
+            DEFAULT_POLL_FAIL_ALERT_SEC,
+            30,
+            86400,
+            "poll_fail_alert_sec",
+        ),
         inbox_max_bytes=_bounded_int(raw.get("inbox_max_bytes"), DEFAULT_INBOX_MAX_BYTES, 1, 1024 * 1024 * 1024, "inbox_max_bytes"),
         inbox_account_quota_bytes=_bounded_int(
             raw.get("inbox_account_quota_bytes"),
