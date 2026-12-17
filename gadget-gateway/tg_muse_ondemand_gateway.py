@@ -374,6 +374,7 @@ class GatewayConfig:
     live_preview_interval_sec: float = 5.0
     live_preview_max_duration_sec: int = 60
     web_control_python: str | None = None
+    enable_voice_entry: bool = False
 
 
 def sanitize_inbox_filename(raw: str, fallback: str = "file.bin", max_len: int = 96) -> str:
@@ -714,6 +715,7 @@ def load_config(path: str | Path, *, check_permissions: bool = True) -> GatewayC
         live_preview_interval_sec=live_preview_interval,
         live_preview_max_duration_sec=live_preview_max_duration,
         web_control_python=(str(raw.get("web_control_python") or "").strip() or None),
+        enable_voice_entry=bool(raw.get("enable_voice_entry", False)),
     )
 
 
@@ -4317,19 +4319,20 @@ class Gateway:
         tasks.append(asyncio.create_task(self._callback_claim_renewal_loop()))
         tasks.append(asyncio.create_task(self._redelivery_loop()))
 
-        # 本机语音入口：voicepilot-turns -> 本 Unix Socket -> 配置的语音账号
-        try:
-            import voice_entry
-        except ImportError:
-            log.info("Voice entry not installed on this host; Telegram path unaffected")
-        except Exception:
-            log.exception("Voice entry failed to import; Telegram path unaffected")
-        else:
+        # Optional host-local voice entry module (explicitly opt-in via enable_voice_entry=true).
+        if self.cfg.enable_voice_entry:
             try:
-                tasks.append(asyncio.create_task(voice_entry.serve(self)))
-                log.info("Voice entry enabled (local Unix socket)")
+                import voice_entry  # type: ignore[import-not-found]
+            except ImportError:
+                log.warning("enable_voice_entry=true but voice_entry module is not installed")
             except Exception:
-                log.exception("Voice entry failed to start; Telegram path unaffected")
+                log.exception("Voice entry failed to import; Telegram path unaffected")
+            else:
+                try:
+                    tasks.append(asyncio.create_task(voice_entry.serve(self)))
+                    log.info("Voice entry enabled (local Unix socket)")
+                except Exception:
+                    log.exception("Voice entry failed to start; Telegram path unaffected")
 
         await self.stop_event.wait()
         for t in tasks:
@@ -4353,6 +4356,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="On-demand Telegram gateway for Meta Muse Gadget SDK (v3.2.0)")
     parser.add_argument("--config", required=True, help="Path to JSON config file")
     parser.add_argument("--verbose", "-v", action="store_true", help="Enable debug logging")
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Validate configuration, permissions, and SQLite ledger health, then exit",
+    )
     args = parser.parse_args()
 
     logging.basicConfig(
@@ -4361,6 +4369,17 @@ def main() -> int:
     )
 
     cfg = load_config(args.config)
+    if args.check:
+        store = TaskStore(cfg.turn_db)
+        try:
+            healthy = True
+            for acc in cfg.accounts:
+                health = store.database_health(channel="telegram", account=acc.name)
+                healthy = healthy and health["integrity"] == ["ok"]
+                print(f"OK {acc.name} (socket={acc.socket_path})")
+            raise SystemExit(0 if healthy else 1)
+        finally:
+            store.close()
     redactor = TokenRedactingFilter(acc.bot_token for acc in cfg.accounts)
     root_logger = logging.getLogger()
     root_logger.addFilter(redactor)
