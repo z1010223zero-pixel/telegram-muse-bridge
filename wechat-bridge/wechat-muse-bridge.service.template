@@ -7,6 +7,9 @@ Wants=network-online.target
 Type=simple
 User=wechat-muse
 Group=wechat-muse
+# For dual-channel deployments sharing /var/lib/tg-muse-gateway WAL files with tg-muse-gateway,
+# add SupplementaryGroups=muse-bridge and change UMask=0007 (while keeping config/credentials 0600).
+# SupplementaryGroups=muse-bridge
 WorkingDirectory=/opt/telegram-muse-bridge
 ExecStart=/opt/wechat-muse-bridge/venv/bin/python /opt/telegram-muse-bridge/wechat-bridge/service.py --config /etc/wechat-muse-bridge/config.json
 Restart=always

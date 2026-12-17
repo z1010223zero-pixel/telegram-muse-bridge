@@ -1055,12 +1055,16 @@ class TaskStore:
             ).fetchone()
         return dict(row) if row is not None else None
 
-    def list_pending_native_approvals(self, account: str) -> list[dict[str, Any]]:
+    def list_pending_native_approvals(
+        self, account: str, *, now: float | None = None
+    ) -> list[dict[str, Any]]:
+        ts = time.time() if now is None else float(now)
         with self._lock:
             rows = self._db.execute(
                 "SELECT * FROM approval_requests WHERE account=? AND state IN (?, ?)"
+                " AND (expires_at IS NULL OR expires_at > ?)"
                 " ORDER BY created_at ASC",
-                (account, STATE_WAITING_APPROVAL, STATE_APPROVAL_SUBMITTING),
+                (account, STATE_WAITING_APPROVAL, STATE_APPROVAL_SUBMITTING, ts),
             ).fetchall()
         return [dict(r) for r in rows]
 

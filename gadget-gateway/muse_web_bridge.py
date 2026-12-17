@@ -24,7 +24,14 @@ log = logging.getLogger("tg_muse_gateway.web_bridge")
 
 _PROFILE_USER_RE = re.compile(r"^muse-wake-[a-z0-9-]+$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+# Must start with an alphanumeric character (never '-' or '.') to prevent argparse
+# flag injection or path traversal across the worker CLI boundary.
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+
+
+def _is_safe_id(value: str | None) -> bool:
+    s = str(value or "")
+    return bool(_SAFE_ID_RE.fullmatch(s)) and ".." not in s
 DEFAULT_WORKER_PYTHON = "/opt/muse-web-wake/venv/bin/python"
 DEFAULT_MUSEGADGET_VENV_LIB = "/opt/musegadget/venv/lib"
 MAX_WORKER_STDOUT_BYTES = 16 * 1024 * 1024
@@ -187,7 +194,7 @@ async def submit_native_approval(
     timeout_sec: float = 40.0,
     worker_python: str | None = None,
 ) -> dict[str, Any]:
-    if not _SAFE_ID_RE.fullmatch(str(approval_id or "")):
+    if not _is_safe_id(approval_id):
         return {"ok": False, "outcome": "rejected", "code": "invalid_approval_id"}
     if decision not in ALLOWED_NATIVE_DECISIONS:
         return {"ok": False, "outcome": "rejected", "code": "invalid_decision"}
@@ -227,14 +234,14 @@ async def capture_browser_screenshot(
 ) -> tuple[ArtifactRecord | None, dict[str, Any]]:
     args = ["capture-browser", expected_sha256]
     if task_id:
-        if not _SAFE_ID_RE.fullmatch(task_id):
+        if not _is_safe_id(task_id):
             return None, {"ok": False, "code": "invalid_task_id"}
         args.extend(["--task-id", task_id])
     if action_id:
-        if not _SAFE_ID_RE.fullmatch(action_id):
+        if not _is_safe_id(action_id):
             return None, {"ok": False, "code": "invalid_action_id"}
         args.extend(["--action-id", action_id])
-    if session_id and _SAFE_ID_RE.fullmatch(str(session_id)):
+    if session_id and _is_safe_id(str(session_id)):
         args.extend(["--session-id", str(session_id)])
     if if_none_match_sha256:
         digest = str(if_none_match_sha256).strip().lower()

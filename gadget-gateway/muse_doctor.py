@@ -304,7 +304,7 @@ def _inspect_ledger(db_path: Path) -> list[CheckItem]:
     conn: sqlite3.Connection | None = None
     lease_conn: sqlite3.Connection | None = None
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
         integrity = [r[0] for r in conn.execute("PRAGMA integrity_check").fetchall()]
         journal_mode = str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
         tables = {
@@ -367,7 +367,7 @@ def _inspect_ledger(db_path: Path) -> list[CheckItem]:
         lease_db = Path(default_lease_db_path(str(db_path)))
         if lease_db.exists():
             # Strictly read-only inspection: never mutate or chmod the live lease DB.
-            lease_conn = sqlite3.connect(f"file:{lease_db}?mode=ro", uri=True)
+            lease_conn = sqlite3.connect(f"{lease_db.resolve().as_uri()}?mode=ro", uri=True)
             ltables = {
                 r[0]
                 for r in lease_conn.execute(
@@ -507,9 +507,21 @@ async def run_health(
                                 )
                             )
                     alert_file = state_dir / "alerts" / f"{acct.name}.json"
-                    alert_data = _read_json_safe(alert_file)
-                    if alert_data:
-                        if alert_data.get("expired_alerted"):
+                    if not alert_file.exists():
+                        items.append(
+                            CheckItem(f"wechat.alert.{acct.name}", "ok", "no active alerts")
+                        )
+                    else:
+                        alert_data = _read_json_safe(alert_file)
+                        if alert_data is None:
+                            items.append(
+                                CheckItem(
+                                    f"wechat.alert.{acct.name}",
+                                    "warn",
+                                    "alert state file unreadable or corrupted",
+                                )
+                            )
+                        elif alert_data.get("expired_alerted"):
                             items.append(
                                 CheckItem(
                                     f"wechat.alert.{acct.name}",
@@ -533,10 +545,18 @@ async def run_health(
                                     "WeChat token in -14 stale grace window",
                                 )
                             )
-                    else:
-                        items.append(
-                            CheckItem(f"wechat.alert.{acct.name}", "ok", "no active alerts")
-                        )
+                        elif alert_data.get("poll_err_first_seen"):
+                            items.append(
+                                CheckItem(
+                                    f"wechat.alert.{acct.name}",
+                                    "warn",
+                                    "WeChat polling experiencing transient errors",
+                                )
+                            )
+                        else:
+                            items.append(
+                                CheckItem(f"wechat.alert.{acct.name}", "ok", "no active alerts")
+                            )
 
     if not items:
         items.append(
@@ -585,10 +605,14 @@ def collect_stats(
                     for qf in qdir.glob("*.json"):
                         qdata = _read_json_safe(qf)
                         if isinstance(qdata, dict):
-                            count += len(qdata.get("by_id", {}))
+                            by_id = qdata.get("by_id")
+                            if isinstance(by_id, dict):
+                                count += len(by_id)
                 legacy_q = _read_json_safe(state_dir / "quotes" / f"{acct.name}.json")
                 if isinstance(legacy_q, dict):
-                    count += len(legacy_q.get("by_id", {}))
+                    by_id = legacy_q.get("by_id")
+                    if isinstance(by_id, dict):
+                        count += len(by_id)
                 quote_counts[acct.name] = count
             snapshot["wechat"] = {
                 "accounts": [a.name for a in wcfg.accounts],
@@ -602,7 +626,7 @@ def collect_stats(
         if dbp in seen or not dbp.exists():
             continue
         seen.add(dbp)
-        conn = sqlite3.connect(f"file:{dbp}?mode=ro", uri=True)
+        conn = sqlite3.connect(f"{dbp.resolve().as_uri()}?mode=ro", uri=True)
         try:
             tables = {
                 row[0]

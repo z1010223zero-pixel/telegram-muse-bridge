@@ -526,17 +526,22 @@ class WeChatMediaManager:
                 expected_total = total
 
             if status_code == 206 and offset > 0:
-                cr = headers.get("content-range") or ""
-                # Verify Content-Range start byte matches our requested offset before appending.
+                cr = (headers.get("content-range") or "").strip()
+                # Strictly verify Content-Range start byte matches our requested offset
+                # before appending; fail closed on missing or malformed headers.
+                parsed_start: int | None = None
                 if cr.lower().startswith("bytes ") and "-" in cr:
                     try:
-                        start_str = cr.split(None, 1)[1].split("-", 1)[0].strip()
-                        if int(start_str) != offset:
-                            buf = bytearray()
-                            last_error = MediaError("CDN Content-Range offset mismatch", kind="transport")
-                            continue
+                        parsed_start = int(cr.split(None, 1)[1].split("-", 1)[0].strip())
                     except (ValueError, IndexError):
-                        pass
+                        parsed_start = None
+                if parsed_start != offset:
+                    buf = bytearray()
+                    last_error = MediaError(
+                        "CDN Content-Range missing, malformed, or offset mismatch",
+                        kind="transport",
+                    )
+                    continue
                 buf.extend(chunk)
             else:
                 # Status 200 (or server ignored Range): replace buffer with fresh payload.

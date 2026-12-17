@@ -86,12 +86,12 @@ SDK 审计基线为 `d3a8b322a96c455b92a29b43051449f3c6aee52b`，目标仓库基
 
 ## 真实实验记录（2026-12-16）
 
-授权：用户明确允许使用家服已配置、已配对的 Muse 账号“多吉咖啡”开展受控功能实验。
+授权：用户明确允许使用家服已配置、已配对的 Muse 账号“示例账号”开展受控功能实验。
 
 边界与恢复：
 
 - 使用独立 UUIDv5 侧会话；未修改生产配置、未重启 `tg-muse-gateway.service`、未调用 OCI API、未执行购买或审批决定。
-- 实验前 `musegadget@duoji.service=inactive`；实验中使用现有 SDK-first/Web Wake 路径唤醒，结束后恢复 `inactive`。
+- 实验前 `musegadget@demo.service=inactive`；实验中使用现有 SDK-first/Web Wake 路径唤醒，结束后恢复 `inactive`。
 - 实验后 `tg-muse-gateway.service=active`，`/run/musegadget-duoji` 不存在，无 Web Wake Chrome 残留。
 - 原始审批快照含历史支付展示元数据，已替换为仅含字段结构的脱敏证据；未提交原始 payload。
 

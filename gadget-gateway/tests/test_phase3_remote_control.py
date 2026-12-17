@@ -361,8 +361,8 @@ class GatewayPhase3IntegrationTest(unittest.IsolatedAsyncioTestCase):
                     name="duoji",
                     bot_token="123456:FAKE_TOKEN_FOR_TEST_ONLY_ABCDEF",
                     socket_path=str(Path(tmp) / "muse.sock"),
-                    systemd_unit="musegadget@duoji.service",
-                    web_wake_profile="muse-wake-duoji",
+                    systemd_unit="musegadget@demo.service",
+                    web_wake_profile="muse-wake-demo",
                     web_wake_vm_sha256="a" * 64,
                 )
             ],

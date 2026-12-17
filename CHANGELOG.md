@@ -20,7 +20,7 @@
   - Rewrote `AGENTS.md` for v3.3 (Mode 1 + Mode 2/3), added non-root `Dockerfile` & `docker-compose.yml`, archived `README_EN.md` → `docs/MODE1_IN_VM_GUIDE.md`, removed obsolete root artifacts, and documented protocol boundaries transparently.
 - **Unified Ops Diagnostics CLI (PR #22)**:
   - Added `gadget-gateway/muse_doctor.py` (`preflight`, `health [--offline]`, `stats`, `smoke-test [--no-send]`) with standard `0/1/2` exit codes, `--json` output, read-only SQLite inspection, and zero secret printing.
-- **Live Verification**: 330+ offline automated tests pass on CI + CodeQL clean; live production verified on both Telegram (`@djcoffee_bot`, `@z1010223outlook_bot`) and WeChat (`wechat-muse-bridge.service` QR-logged in & active, `muse_doctor.py preflight` and `health` exit `0`).
+- **Live Verification**: 330+ offline automated tests pass on CI + CodeQL clean; live production verified on both Telegram (multi-account bots) and WeChat (`wechat-muse-bridge.service` QR-logged in & active, `muse_doctor.py preflight` and `health` exit `0`).
 
 ### 中文
 

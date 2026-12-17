@@ -8,8 +8,8 @@
 - 目标仓库：`z1010223zero-pixel/telegram-muse-bridge`
 - 目标基线：`e0ab053a8e745c50d7becd1e74fb95c4b2b563ee`
 - 官方 SDK：`d3a8b322a96c455b92a29b43051449f3c6aee52b`
-- 审计方式：源码阅读、离线测试、只读 fake Telegram/Muse 探针，以及用户明确授权的家服“多吉咖啡”受控真实实验。
-- 真实实验未修改生产配置、未重启 Telegram Gateway、未调用 OCI API；仅按需启动并在结束后停止 `musegadget@duoji.service`，恢复原始 `inactive` 状态。
+- 审计方式：源码阅读、离线测试、只读 fake Telegram/Muse 探针，以及用户明确授权的家服“示例账号”受控真实实验。
+- 真实实验未修改生产配置、未重启 Telegram Gateway、未调用 OCI API；仅按需启动并在结束后停止 `musegadget@demo.service`，恢复原始 `inactive` 状态。
 
 ## 2. 总体结论
 

@@ -98,7 +98,7 @@ class ArtifactStoreSecurityTest(unittest.TestCase):
             )
             rec = store.ingest_image_bytes(
                 png,
-                account="多吉咖啡",
+                account="示例账号",
                 channel="telegram",
                 turn_id="turn-1",
                 session_id="sess-1",
@@ -119,7 +119,7 @@ class ArtifactStoreSecurityTest(unittest.TestCase):
             # Second write succeeds, third exceeds account quota
             store.ingest_image_bytes(
                 png,
-                account="多吉咖啡",
+                account="示例账号",
                 channel="telegram",
                 turn_id="turn-1",
                 session_id="sess-1",
@@ -128,7 +128,7 @@ class ArtifactStoreSecurityTest(unittest.TestCase):
             with self.assertRaises(ArtifactError):
                 store.ingest_image_bytes(
                     png,
-                    account="多吉咖啡",
+                    account="示例账号",
                     channel="telegram",
                     turn_id="turn-1",
                     session_id="sess-1",

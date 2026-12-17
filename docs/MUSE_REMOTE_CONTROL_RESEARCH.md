@@ -1,7 +1,7 @@
 # Muse Remote Control 研究报告
 
 更新时间：2026-12-16
-状态：Phase 1 完成；静态证据已交叉核对，并完成家服“多吉咖啡”的受控真实实验。A1 通过，原生决定提交与 VPS-facing 截图传输仍阻塞。
+状态：Phase 1 完成；静态证据已交叉核对，并完成家服“示例账号”的受控真实实验。A1 通过，原生决定提交与 VPS-facing 截图传输仍阻塞。
 
 ## 1. 基线与范围
 
@@ -10,7 +10,7 @@
 - 目标基线：`e0ab053a8e745c50d7becd1e74fb95c4b2b563ee`（已交付微信分支 HEAD）
 - 官方 Gadget SDK 审计基线：`d3a8b322a96c455b92a29b43051449f3c6aee52b`
 - 参考仓库：`facebookincubator/muse-gadget-sdk`、`andrew-babo/muse4ai`、`win4r/MuseAI-Skills`
-- 本研究仅访问用户明确授权的家服账号“多吉咖啡”；受控实验使用独立 UUID 侧会话，未调用 OCI API、未修改生产配置、未重启 Telegram Gateway。实验结束后该账号的 `musegadget@duoji.service` 已恢复为原先的 `inactive` 状态。
+- 本研究仅访问用户明确授权的家服账号“示例账号”；受控实验使用独立 UUID 侧会话，未调用 OCI API、未修改生产配置、未重启 Telegram Gateway。实验结束后该账号的 `musegadget@demo.service` 已恢复为原先的 `inactive` 状态。
 
 ## 2. 方法与证据等级
 
@@ -293,10 +293,10 @@ Agent F 确认四项 P1：
 
 ## 9. 真实实验记录与剩余阻塞
 
-2026-12-16，用户明确授权使用家服已配对的“多吉咖啡”账号。实验使用独立 UUIDv5 侧会话，未修改配置、未重启 Telegram Gateway、未调用 OCI API，结束后 `musegadget@duoji.service` 恢复为 `inactive`，无 Web Wake Chrome 残留。
+2026-12-16，用户明确授权使用家服已配对的“示例账号”账号。实验使用独立 UUIDv5 侧会话，未修改配置、未重启 Telegram Gateway、未调用 OCI API，结束后 `musegadget@demo.service` 恢复为 `inactive`，无 Web Wake Chrome 残留。
 
 - 非 UUID 侧会话 ID 被服务端 `/chat/subscribe` 拒绝为 HTTP 400；UUIDv5 侧会话可先由发送创建，再成功订阅。该行为与现有 Gateway 的 `make_session_id()` 一致。
-- SDK 首次连接持续返回 HTTP 502；调用现有 Web Wake 兜底返回 `done` 后，SDK 在约 24 秒内报告 `muse_name=多吉咖啡`。
+- SDK 首次连接持续返回 HTTP 502；调用现有 Web Wake 兜底返回 `done` 后，SDK 在约 24 秒内报告 `muse_name=示例账号`。
 - 订阅真实捕获 `approvals.snapshot`：`schema_version=1`，包含 `pending_approvals`、`recent_approvals`；本次 `pending_approvals` 为空。A1 因此为 `PASS`，但不证明存在决定提交接口。
 - 真实 `browser.browse` 打开 `https://example.com/`，`look` 返回 1920×959 的 “Example Domain” 观察结果；agent 未获得 PNG 路径/字节，未调用 `file.write`，VPS 没有生成截图工件。B2/B4 因此仍为 `BLOCKED`。
 - `delta.presentation` 真实事件包含 browser task 卡片元数据，但不包含 PNG/base64 帧字段；不能把它当作截图传输。

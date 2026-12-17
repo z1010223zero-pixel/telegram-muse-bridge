@@ -257,13 +257,23 @@ def extract_preview_candidates(context_result: Any) -> list[dict[str, str]]:
     return candidates
 
 
+_MAIN_SESSION_SENTINELS = frozenset({"", "default", "__main__"})
+
+
+def _session_matches(task_session_id: str, caller_session_id: str) -> bool:
+    """Return True when a candidate's task_session_id is permitted for caller_session_id."""
+    if caller_session_id in _MAIN_SESSION_SENTINELS:
+        return task_session_id in _MAIN_SESSION_SENTINELS
+    return bool(task_session_id) and task_session_id == caller_session_id
+
+
 def select_preview_candidates(
     candidates: list[dict[str, str]],
     *,
     task_id: str | None = None,
     session_id: str | None = None,
 ) -> tuple[list[dict[str, str]], str | None, list[str]]:
-    """Strictly select preview candidates without silently falling back to another task."""
+    """Strictly select preview candidates without silently falling back across tasks or sessions."""
     available_tasks = list(
         dict.fromkeys(str(c.get("task_id") or "") for c in candidates if c.get("task_id"))
     )
@@ -271,28 +281,38 @@ def select_preview_candidates(
         matched = [c for c in candidates if c.get("task_id") == task_id]
         if not matched:
             return [], "task_not_found", available_tasks
+        if session_id is not None:
+            scoped = [
+                c
+                for c in matched
+                if not c.get("task_session_id")
+                or _session_matches(str(c.get("task_session_id") or ""), session_id)
+            ]
+            if not scoped:
+                return [], "session_task_not_found", available_tasks
+            return scoped, None, [task_id]
         return matched, None, [task_id]
 
     if not candidates:
         return [], "no_active_browser_task", []
 
     filtered = candidates
-    if session_id:
+    if session_id is not None:
         sess_matched = [
-            c for c in candidates
-            if c.get("task_session_id") and c.get("task_session_id") == session_id
+            c
+            for c in candidates
+            if _session_matches(str(c.get("task_session_id") or ""), session_id)
         ]
         if sess_matched:
             filtered = sess_matched
         else:
-            # Never silently fall back across sessions when tasks belong to a different session
-            # and multiple tasks exist or the caller explicitly bound a side-chat session.
+            # Never silently fall back across sessions (neither side->side nor main->side).
             other_sessions = {
                 str(c.get("task_session_id") or "")
                 for c in candidates
                 if c.get("task_session_id")
             }
-            if other_sessions and session_id != "default":
+            if other_sessions:
                 return [], "session_task_not_found", available_tasks
 
     distinct_tasks = list(
@@ -730,7 +750,10 @@ async def cmd_capture_browser(
             last_status = st
             if st != 200 or not raw:
                 continue
-            meta = inspect_image_bytes(raw)
+            try:
+                meta = inspect_image_bytes(raw)
+            except ArtifactError:
+                continue
             actual_sha = hashlib.sha256(raw).hexdigest()
             expected_sha = str(cand.get("expected_sha256") or "").lower()
             if expected_sha and len(expected_sha) == 64 and actual_sha != expected_sha:

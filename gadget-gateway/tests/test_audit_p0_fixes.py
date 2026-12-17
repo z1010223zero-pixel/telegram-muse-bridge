@@ -93,7 +93,7 @@ class AuditP0Tests(unittest.IsolatedAsyncioTestCase):
                 name="duoji",
                 bot_token="123:tok",
                 socket_path=str(root / "duoji.sock"),
-                systemd_unit="musegadget@duoji.service",
+                systemd_unit="musegadget@demo.service",
                 enable_native_approvals=True,
                 enable_browser_screenshots=True,
                 enable_live_browser_preview=True,
