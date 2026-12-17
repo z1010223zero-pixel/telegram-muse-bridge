@@ -390,6 +390,11 @@ class SendTests(unittest.IsolatedAsyncioTestCase):
         result = await self._send(response({"message_id": "maybe"}))
         self.assertEqual(result.status, SendStatus.UNCERTAIN)
 
+    async def test_empty_proto3_json_ok_is_delivered(self):
+        result = await self._send(response({}))
+        self.assertEqual(result.status, SendStatus.DELIVERED)
+        self.assertEqual(result.ret, 0)
+
     async def test_malformed_response_is_uncertain(self):
         transport = httpx.MockTransport(
             lambda request: httpx.Response(200, content=b"not-json")
