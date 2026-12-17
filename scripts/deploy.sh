@@ -235,12 +235,16 @@ RSYNC_BASE_ARGS=(
 run_doctor() {
   local doctor_root="$1"
   local subcmd="$2"
+  shift 2
   local doctor_args=("$subcmd" --tg-config "$TG_CONFIG")
   if [[ "$SKIP_WECHAT" -eq 0 ]]; then
     doctor_args+=(--wechat-config "$WECHAT_CONFIG")
     if [[ "$subcmd" == "preflight" ]]; then
       doctor_args+=(--wechat-python "$WECHAT_PYTHON")
     fi
+  fi
+  if [[ "$#" -gt 0 ]]; then
+    doctor_args+=("$@")
   fi
   local rc=0
   "$TG_PYTHON" "$doctor_root/gadget-gateway/muse_doctor.py" "${doctor_args[@]}" || rc=$?
@@ -280,12 +284,13 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
     rsync --dry-run -i "${RSYNC_BASE_ARGS[@]}" \
       "$REPO_REAL/$subdir/" "$TARGET_REAL/$subdir/"
   done
-  DOCTOR_ROOT="$REPO_REAL"
-  if [[ -f "$TARGET_REAL/gadget-gateway/muse_doctor.py" ]]; then
-    DOCTOR_ROOT="$TARGET_REAL"
-  fi
   echo "[deploy] Running muse_doctor.py preflight (dry-run)..."
-  run_doctor "$DOCTOR_ROOT" preflight
+  if [[ -f "$TARGET_REAL/gadget-gateway/muse_web_control.py" ]]; then
+    run_doctor "$REPO_REAL" preflight \
+      --web-control-script "$TARGET_REAL/gadget-gateway/muse_web_control.py"
+  else
+    run_doctor "$REPO_REAL" preflight
+  fi
   echo "[deploy] DRY-RUN complete (no files modified, no services restarted)."
   exit 0
 fi

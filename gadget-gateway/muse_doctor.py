@@ -262,8 +262,9 @@ def _check_wechat_web_control_permissions(
     web_control_accounts: Sequence[Any],
     *,
     wechat_service_unit: str | Path | None,
+    web_control_script: str | Path | None = None,
 ) -> CheckItem:
-    script = _WEB_CONTROL_SCRIPT
+    script = Path(web_control_script) if web_control_script is not None else _WEB_CONTROL_SCRIPT
     if script.is_symlink():
         return CheckItem(
             "wechat.web_control_permissions",
@@ -427,12 +428,13 @@ def _check_web_control_worker_access(
     channel_prefix: str,
     worker_python: Path,
     accounts: Sequence[Any],
+    web_control_script: str | Path | None = None,
 ) -> CheckItem:
     label = f"{channel_prefix}.web_control_worker"
     if not accounts:
         return CheckItem(label, "skip", "Web Control disabled on all accounts")
 
-    script = _WEB_CONTROL_SCRIPT
+    script = Path(web_control_script) if web_control_script is not None else _WEB_CONTROL_SCRIPT
     if script.is_symlink():
         return CheckItem(label, "crit", f"refusing symlink for worker script: {script}")
     if not script.exists() or not script.is_file():
@@ -669,6 +671,7 @@ def run_preflight(
     worker_python: str = DEFAULT_WORKER_PYTHON,
     wechat_python: str | None = None,
     wechat_service_unit: str | Path | None = DEFAULT_WECHAT_SERVICE_UNIT,
+    web_control_script: str | Path | None = None,
 ) -> list[CheckItem]:
     items: list[CheckItem] = []
 
@@ -752,6 +755,7 @@ def run_preflight(
                             channel_prefix="tg",
                             worker_python=wp,
                             accounts=tg_web_control_accounts,
+                            web_control_script=web_control_script,
                         )
                     )
                 else:
@@ -861,10 +865,6 @@ def run_preflight(
                         a
                         for a in wcfg.accounts
                         if _eff(a.enable_native_approvals, wcfg.enable_native_approvals)
-                        or _eff(
-                            getattr(a, "notify_native_approvals", None),
-                            getattr(wcfg, "notify_native_approvals", False),
-                        )
                         or _eff(a.enable_browser_screenshots, wcfg.enable_browser_screenshots)
                         or bool(getattr(a, "web_wake_profile", None))
                     ]
@@ -887,6 +887,7 @@ def run_preflight(
                             _check_wechat_web_control_permissions(
                                 web_control_accounts,
                                 wechat_service_unit=wechat_service_unit,
+                                web_control_script=web_control_script,
                             )
                         )
                         items.append(
@@ -894,6 +895,7 @@ def run_preflight(
                                 channel_prefix="wechat",
                                 worker_python=wwp,
                                 accounts=web_control_accounts,
+                                web_control_script=web_control_script,
                             )
                         )
                     else:
@@ -1360,6 +1362,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_pre.add_argument("--worker-python", default=DEFAULT_WORKER_PYTHON)
     p_pre.add_argument("--wechat-python", default=DEFAULT_WECHAT_PYTHON)
     p_pre.add_argument("--wechat-service-unit", default=DEFAULT_WECHAT_SERVICE_UNIT)
+    p_pre.add_argument(
+        "--web-control-script",
+        default=None,
+        help="Optional override path to muse_web_control.py for worker readability/import probes",
+    )
 
     p_health = sub.add_parser("health", help="Inspect ledger, leases, sessions, alerts, and live probes")
     _add_common(p_health)
@@ -1387,6 +1394,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             worker_python=args.worker_python,
             wechat_python=args.wechat_python,
             wechat_service_unit=args.wechat_service_unit,
+            web_control_script=args.web_control_script,
         )
         return _print_report("preflight", items, as_json=args.json)
     if args.command == "health":

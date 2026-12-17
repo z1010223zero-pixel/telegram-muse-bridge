@@ -2018,7 +2018,6 @@ class TaskStore:
                     "DELETE FROM issued_approvals WHERE rowid IN ("
                     " SELECT rowid FROM issued_approvals"
                     " WHERE expires_at < ?"
-                    " AND status != 'pending'"
                     " LIMIT ?"
                     ")",
                     (cutoff, limit),

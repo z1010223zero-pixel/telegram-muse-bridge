@@ -479,6 +479,33 @@ class MuseDoctorTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(by_name2["wechat.web_control_venv"].status, "skip")
             self.assertEqual(by_name2["wechat.web_control_permissions"].status, "skip")
 
+            # Case 3: read-only notify_native_approvals=True on SDK-only non-root WeChat
+            # (no enable_native_approvals / enable_browser_screenshots / web_wake_profile) -> skip!
+            wc_notify_only_path, _ = self._make_wechat_preflight_config(
+                root / "c3",
+                global_native=False,
+                global_screen=False,
+                web_wake_profile=None,
+            )
+            wc_notify_data = json.loads(wc_notify_only_path.read_text(encoding="utf-8"))
+            wc_notify_data["notify_native_approvals"] = True
+            wc_notify_only_path.write_text(json.dumps(wc_notify_data), encoding="utf-8")
+            os.chmod(wc_notify_only_path, 0o600)
+            sdk_only_unit = root / "sdk_only.service"
+            sdk_only_unit.write_text(
+                "[Service]\nUser=wechat-muse\nNoNewPrivileges=true\nProtectHome=true\n",
+                encoding="utf-8",
+            )
+            items3 = run_preflight(
+                wechat_config=wc_notify_only_path,
+                worker_python=str(root / "missing-py"),
+                wechat_service_unit=sdk_only_unit,
+            )
+            by_name3 = {i.name: i for i in items3}
+            self.assertEqual(by_name3["wechat.web_control_venv"].status, "skip")
+            self.assertEqual(by_name3["wechat.web_control_permissions"].status, "skip")
+            self.assertEqual(by_name3["wechat.web_control_worker"].status, "skip")
+
             # Missing turn_db parent dir -> warn
             wc_missing_db, _ = self._make_wechat_preflight_config(
                 root / "c3",

@@ -401,6 +401,12 @@ class TaskStoreRetentionAndMaintenanceTests(unittest.TestCase):
                     " VALUES (?,?,?,?,?,?)",
                     ("ia-old-pending", "bot-a", 10, "pending", old_ts, old_ts),
                 )
+                store._db.execute(
+                    "INSERT INTO issued_approvals"
+                    " (approval_id, account, chat_id, status, created_at, expires_at)"
+                    " VALUES (?,?,?,?,?,?)",
+                    ("ia-live-pending", "bot-a", 10, "pending", now, now + 900),
+                )
 
             counts = store.prune_expired(now=now)
             self.assertEqual(counts["turns"], len(old_finished_ids))
@@ -413,7 +419,7 @@ class TaskStoreRetentionAndMaintenanceTests(unittest.TestCase):
             self.assertEqual(counts["callbacks"], 1)
             self.assertEqual(counts["subscription_gaps"], 1)
             self.assertEqual(counts["processed_updates"], 1)
-            self.assertEqual(counts["issued_approvals"], 1)
+            self.assertEqual(counts["issued_approvals"], 2)
             self.assertEqual(counts["outbound_deliveries"], 4)
             self.assertEqual(counts["approval_requests"], 3)
 
@@ -476,7 +482,7 @@ class TaskStoreRetentionAndMaintenanceTests(unittest.TestCase):
             self.assertEqual(remaining_callbacks, {"cb-old-pending", "cb-old-notice"})
             self.assertEqual(remaining_gaps, {"still-open"})
             self.assertEqual(remaining_updates, {2})
-            self.assertEqual(remaining_issued, {"ia-old-pending"})
+            self.assertEqual(remaining_issued, {"ia-live-pending"})
             store.close()
 
     def test_retention_disabled_env_override_and_never_prunes_in_init(self):
@@ -1207,6 +1213,38 @@ class DeployScriptTests(unittest.TestCase):
             )
             self.assertNotEqual(bad_check.returncode, 0)
             self.assertFalse((target / "gadget-gateway" / "NEW_UNSYNCED_MARKER.py").exists())
+
+            # 6. --dry-run upgrading over a legacy < v3.6.1 target muse_doctor.py MUST NOT invoke
+            #    the legacy target muse_doctor.py (which would fail on new CLI flags like --wechat-python).
+            marker.unlink()
+            legacy_target = root / "legacy_target"
+            (legacy_target / "gadget-gateway").mkdir(parents=True)
+            legacy_doctor = legacy_target / "gadget-gateway" / "muse_doctor.py"
+            legacy_doctor.write_text(
+                "import sys; sys.stderr.write('legacy doctor should not run\\n'); raise SystemExit(2)\n",
+                encoding="utf-8",
+            )
+            legacy_dry = subprocess.run(
+                [
+                    "bash",
+                    str(self.DEPLOY_SCRIPT),
+                    "--repo",
+                    str(fake_repo),
+                    "--target",
+                    str(legacy_target),
+                    "--tg-config",
+                    str(tg_cfg),
+                    "--skip-wechat",
+                    "--dry-run",
+                    "--tg-python",
+                    sys.executable,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(legacy_dry.returncode, 0, msg=legacy_dry.stdout + legacy_dry.stderr)
+            self.assertNotIn("legacy doctor should not run", legacy_dry.stderr)
 
 
 if __name__ == "__main__":
