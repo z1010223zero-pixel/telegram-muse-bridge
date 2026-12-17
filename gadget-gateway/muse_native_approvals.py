@@ -93,7 +93,7 @@ _ALLOWED_KINDS = frozenset(
     }
 )
 
-_SENSITIVE_PAYMENT_KEYWORDS = (
+_SENSITIVE_PAYMENT_SUBSTRINGS = (
     "payment",
     "checkout",
     "wallet",
@@ -106,6 +106,17 @@ _SENSITIVE_PAYMENT_KEYWORDS = (
     "apple_pay",
     "shopify",
     "billing",
+    "invoice",
+    "iban",
+    "refund",
+    "prepay",
+    "wire_transfer",
+    "bank_transfer",
+    "money_transfer",
+    "fund_transfer",
+)
+
+_SENSITIVE_PAYMENT_WORDS = (
     "card",
     "credit",
     "debit",
@@ -113,16 +124,19 @@ _SENSITIVE_PAYMENT_KEYWORDS = (
     "charge",
     "amount",
     "price",
-    "invoice",
     "bank",
-    "iban",
-    "wire_transfer",
-    "bank_transfer",
-    "money_transfer",
-    "fund_transfer",
     "currency",
     "pay",
 )
+
+_CAMEL_BOUNDARY_1 = re.compile(r"([a-z0-9])([A-Z])")
+_CAMEL_BOUNDARY_2 = re.compile(r"([A-Z]+)([A-Z][a-z])")
+
+
+def _split_camel_lower(text: str) -> str:
+    spaced = _CAMEL_BOUNDARY_2.sub(r"\1 \2", text)
+    spaced = _CAMEL_BOUNDARY_1.sub(r"\1 \2", spaced)
+    return spaced.lower()
 
 
 def _strip_controls(value: str) -> str:
@@ -222,14 +236,14 @@ def _iter_payment_tokens(obj: Any, *, depth: int = 0) -> list[str]:
     tokens: list[str] = []
     if isinstance(obj, Mapping):
         for k, v in list(obj.items())[:64]:
-            tokens.append(str(k).lower())
+            tokens.append(_split_camel_lower(str(k)))
             tokens.extend(_iter_payment_tokens(v, depth=depth + 1))
     elif isinstance(obj, (list, tuple)):
         for elem in list(obj)[:32]:
             tokens.extend(_iter_payment_tokens(elem, depth=depth + 1))
     elif isinstance(obj, str):
         if obj:
-            tokens.append(obj[:256].lower())
+            tokens.append(_split_camel_lower(obj[:256]))
     return tokens
 
 
@@ -238,10 +252,13 @@ def _detect_sensitive_payment(
 ) -> bool:
     if kind in ("purchase_preapproval",):
         return True
-    parts = [kind.lower(), raw_kind.lower()]
+    parts = [_split_camel_lower(kind), _split_camel_lower(raw_kind)]
     parts.extend(_iter_payment_tokens(item))
     haystack = " ".join(p for p in parts if p)
-    for kw in _SENSITIVE_PAYMENT_KEYWORDS:
+    for kw in _SENSITIVE_PAYMENT_SUBSTRINGS:
+        if kw in haystack:
+            return True
+    for kw in _SENSITIVE_PAYMENT_WORDS:
         if re.search(rf"(?:^|[^a-z0-9]){re.escape(kw)}(?:$|[^a-z0-9])", haystack):
             return True
     return False

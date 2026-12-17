@@ -540,11 +540,17 @@ class SessionAlertAndServiceIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     status="pending",
                 )
                 # Run one outbox sweep pass; Account B MUST be delivered despite Account A flood
+                # AND Account A MUST be skipped by -14 retry cooldown (still only 1 initial call).
                 runner = asyncio.create_task(outbox.run())
                 await asyncio.sleep(0.15)
                 outbox.close()
                 await runner
                 self.assertEqual(client_b.calls, ["deliver acct-b fairly"])
+                self.assertEqual(len(client_a.calls), 1)
+
+                # Once session recovers, clearing cooldown lets Account A flush immediately
+                outbox.notify_session_recovered("acct-a")
+                self.assertNotIn("acct-a", outbox._session_backoff_until)
             finally:
                 tstore.close()
 

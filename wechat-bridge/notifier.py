@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import logging
 import os
+import time
 from typing import Any, Callable, Iterable, Mapping
 
 from channel_models import DeliveryStatus
@@ -70,6 +71,15 @@ class OutboundDeliveryManager:
         self.on_delivered = on_delivered
         self._locks = tuple(asyncio.Lock() for _ in range(64))
         self._closed = asyncio.Event()
+        self._session_backoff_until: dict[str, float] = {}
+        self._session_backoff_step: dict[str, int] = {}
+
+    _SESSION_BACKOFF_LADDER: tuple[float, ...] = (10.0, 30.0, 60.0, 120.0, 300.0)
+
+    def notify_session_recovered(self, account: str) -> None:
+        """Clear -14 retry cooldown immediately when getUpdates or send succeeds."""
+        self._session_backoff_until.pop(account, None)
+        self._session_backoff_step.pop(account, None)
 
     async def publish(
         self,
@@ -344,6 +354,7 @@ class OutboundDeliveryManager:
         attempts: int,
     ) -> None:
         if result.status == SendStatus.DELIVERED:
+            self.notify_session_recovered(account)
             self.store.update_outbound_delivery(
                 "wechat", account, destination, str(current["idempotency_key"]),
                 int(current["chunk_index"]), status=DeliveryStatus.DELIVERED,
@@ -370,7 +381,14 @@ class OutboundDeliveryManager:
             )
         elif result.status == SendStatus.SESSION_EXPIRED:
             # Preserve the reply across the -14 grace window / QR re-login instead of
-            # permanently discarding it as REJECTED.
+            # permanently discarding it as REJECTED, and apply exponential retry cooldown
+            # so outbox sweeps do not hammer iLink every 2s while expired.
+            step = self._session_backoff_step.get(account, 0)
+            delay = self._SESSION_BACKOFF_LADDER[
+                min(step, len(self._SESSION_BACKOFF_LADDER) - 1)
+            ]
+            self._session_backoff_step[account] = step + 1
+            self._session_backoff_until[account] = time.monotonic() + delay
             self.store.update_outbound_delivery(
                 "wechat", account, destination, str(current["idempotency_key"]),
                 int(current["chunk_index"]), status=DeliveryStatus.PENDING_REFRESH,
@@ -396,8 +414,11 @@ class OutboundDeliveryManager:
                 # Sweep per account so a single offline/expired account cannot
                 # fill a global LIMIT 100 and starve other accounts.
                 accounts = sorted(self.clients)
+                now_mono = time.monotonic()
                 if accounts:
                     for acct in accounts:
+                        if now_mono < self._session_backoff_until.get(acct, 0.0):
+                            continue
                         rows.extend(
                             self.store.pending_outbound_deliveries(
                                 limit=50, channel="wechat", account=acct, statuses=("pending",)

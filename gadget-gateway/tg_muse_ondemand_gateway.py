@@ -668,6 +668,15 @@ def load_config(path: str | Path, *, check_permissions: bool = True) -> GatewayC
     on_record = hooks.get("on_record_script") or raw.get("on_record_script")
     if on_record:
         on_record = os.path.expanduser(str(on_record))
+    for acc in accounts:
+        if (acc.allowed_chats or allowed_chats) and not acc.use_side_chat:
+            log.warning(
+                "[%s] Group chat allowlist is configured with use_side_chat=false: "
+                "non-command @bot messages in whitelisted groups share the owner's main Muse session. "
+                "Set use_side_chat=true for isolated group sessions.",
+                acc.name,
+            )
+
     return GatewayConfig(
         allowed_user_ids=allowed_users,
         allowed_chat_ids=allowed_chats,
@@ -1486,6 +1495,9 @@ class AccountRuntime:
             raise RuntimeError(f"Failed to start {self.cfg.systemd_unit} (rc={rc}): {err}")
 
         started = time.monotonic()
+        # Mark activity as soon as systemd starts the unit so a first-ever wake timeout
+        # is still tracked and reaped by the idle watchdog instead of running forever.
+        self.last_active_at = started
         if deadline is None:
             deadline = started + self.cfg.wake_timeout_sec
         fallback = None
@@ -3949,6 +3961,7 @@ class Gateway:
             except asyncio.TimeoutError:
                 pass
             now = time.monotonic()
+            wall_now = time.time()
             if now - last_maintenance >= 300.0:
                 last_maintenance = now
                 try:
@@ -3974,15 +3987,28 @@ class Gateway:
                 if running:
                     rt.last_active_at = now
                     continue
+                if self.store.list_pending_native_approvals(rt.cfg.name):
+                    rt.last_active_at = now
+                    continue
                 lease_store = rt.lease_store or self.lease_store
                 if lease_store is not None and lease_store.sleep_blockers(
                     rt.cfg.name, open_turns_checker=self.store.count_open
                 ):
                     rt.last_active_at = now
                     continue
-                if rt.last_active_at > 0 and (now - rt.last_active_at) >= rt.cfg.idle_timeout_sec:
+                # Respect shared cross-channel activity (Telegram + WeChat) via turns.updated_at
+                # so Telegram never sleeps a VM that WeChat just conversed with.
+                local_idle = (now - rt.last_active_at) if rt.last_active_at > 0 else float("inf")
+                last_turn_wall = self.store.last_turn_activity(rt.cfg.name)
+                ledger_idle = (
+                    max(0.0, wall_now - last_turn_wall)
+                    if last_turn_wall > 0
+                    else float("inf")
+                )
+                effective_idle = min(local_idle, ledger_idle)
+                if effective_idle != float("inf") and effective_idle >= rt.cfg.idle_timeout_sec:
                     if rt.awake or await rt.is_service_active():
-                        await rt.sleep_now(reason=f"idle {rt.cfg.idle_timeout_sec}s")
+                        await rt.sleep_now(reason=f"idle {int(effective_idle)}s")
 
     async def _resume_open_turns(self) -> None:
         """Reattach to turns that were still running when the gateway stopped.
