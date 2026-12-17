@@ -4314,9 +4314,14 @@ class Gateway:
                     continue
                 sensitive = bool(row.get("is_sensitive_payment"))
                 src_channel = str(row.get("channel") or "other")
-                src_label = "微信" if src_channel == "wechat" else src_channel
+                if src_channel == "wechat":
+                    src_label = "微信（跨通道联动审批卡）"
+                elif src_channel == "muse_snapshot":
+                    src_label = "Muse 实时审批同步"
+                else:
+                    src_label = f"{src_channel}（跨通道联动审批卡）"
                 summary = str(row.get("sanitized_summary") or "").strip()
-                card_text = f"{summary}\n来源渠道：{src_label}（跨通道联动审批卡）"
+                card_text = f"{summary}\n来源渠道：{src_label}"
                 if sensitive:
                     buttons = [[{"text": "❌ 拒绝", "callback_data": f"ma:{raw_token}:d"}]]
                 else:
@@ -4470,6 +4475,8 @@ class Gateway:
                 socket_path=rt.cfg.socket_path,
                 store=self.store,
             )
+            if rt.awake and self._native_approvals_enabled(rt):
+                rt.hub.get(None)
 
         # Recover any native approval rows left in APPROVAL_SUBMITTING by a prior crash
         # immediately on startup so /sleep and card recovery aren't blocked for 5 minutes.
