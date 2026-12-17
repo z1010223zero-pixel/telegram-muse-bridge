@@ -277,6 +277,8 @@ class WeChatMediaManager:
         global_quota_bytes: int | None = None,
         quota_root: str | os.PathLike[str] | None = None,
         inbox_group: str | None = None,
+        download_retries: int = 3,
+        download_backoff_sec: float = 0.5,
     ) -> None:
         if not isinstance(cdn_base_url, str) or not cdn_base_url:
             raise MediaError("invalid CDN base URL")
@@ -318,6 +320,8 @@ class WeChatMediaManager:
         self.global_quota_bytes = global_quota_bytes
         self.quota_root = Path(quota_root) if quota_root is not None else None
         self.inbox_group = inbox_group
+        self.download_retries = max(0, int(download_retries))
+        self.download_backoff_sec = max(0.0, float(download_backoff_sec))
         self._inbox_gid: int | None = None
         if inbox_group is not None and os.name == "posix":
             import grp
@@ -406,15 +410,19 @@ class WeChatMediaManager:
         url: str,
         *,
         content: bytes | None = None,
+        extra_headers: Mapping[str, str] | None = None,
+        allow_partial: bool = False,
         abort_signal: asyncio.Event | None = None,
-    ) -> tuple[bytes, httpx.Headers]:
+    ) -> tuple[bytes, httpx.Headers, int]:
         _check_abort(abort_signal)
         headers = {"Accept": "application/octet-stream"}
         if content is not None:
             headers["Content-Type"] = "application/octet-stream"
+        if extra_headers:
+            headers.update(extra_headers)
         pinned_url, pinned_headers, extensions = self._validated_pinned_target(url, headers)
         try:
-            async def operation() -> tuple[bytes, httpx.Headers]:
+            async def operation() -> tuple[bytes, httpx.Headers, int]:
                 async with self.client._client.stream(
                     method,
                     pinned_url,
@@ -425,7 +433,8 @@ class WeChatMediaManager:
                 ) as response:
                     if 300 <= response.status_code < 400:
                         raise MediaError("CDN redirects are not allowed", kind="redirect")
-                    if response.status_code != 200:
+                    allowed_codes = (200, 206) if allow_partial else (200,)
+                    if response.status_code not in allowed_codes:
                         raise MediaError(f"CDN HTTP {response.status_code}", kind="http")
                     declared = response.headers.get("content-length")
                     if declared is not None:
@@ -442,7 +451,7 @@ class WeChatMediaManager:
                                 "CDN response exceeds size limit", kind="response_too_large"
                             )
                         chunks.append(chunk)
-                    return b"".join(chunks), response.headers
+                    return b"".join(chunks), response.headers, response.status_code
 
             return await self._with_abort(operation(), abort_signal)
         except MediaError:
@@ -453,6 +462,95 @@ class WeChatMediaManager:
             raise MediaError("CDN request timed out", kind="timeout") from None
         except (httpx.HTTPError, OSError, ValueError):
             raise MediaError("CDN transport request failed", kind="transport") from None
+
+    @staticmethod
+    def _parse_expected_total(
+        headers: httpx.Headers, status_code: int, offset: int
+    ) -> int | None:
+        content_range = headers.get("content-range")
+        if content_range and "/" in content_range:
+            total_part = content_range.rsplit("/", 1)[1].strip()
+            if total_part.isdigit():
+                return int(total_part)
+        content_length = headers.get("content-length")
+        if content_length and content_length.isdigit():
+            length = int(content_length)
+            return length + (offset if status_code == 206 else 0)
+        return None
+
+    async def _cdn_download_resumable(
+        self,
+        url: str,
+        *,
+        abort_signal: asyncio.Event | None = None,
+    ) -> bytes:
+        """Download CDN bytes with HTTP Range (206) resume on partial/transient failures."""
+        buf = bytearray()
+        expected_total: int | None = None
+        last_error: MediaError | None = None
+        attempts = self.download_retries + 1
+        for attempt in range(attempts):
+            _check_abort(abort_signal)
+            offset = len(buf)
+            extra = {"Range": f"bytes={offset}-"} if offset > 0 else None
+            try:
+                chunk, headers, status_code = await self._cdn_request(
+                    "GET",
+                    url,
+                    extra_headers=extra,
+                    allow_partial=True,
+                    abort_signal=abort_signal,
+                )
+            except MediaError as exc:
+                # Non-retryable security, redirect, size, or 4xx HTTP errors fail immediately.
+                if exc.kind in ("security", "redirect", "response_too_large"):
+                    raise
+                if exc.kind == "http" and not any(
+                    f"HTTP {code}" in str(exc) for code in (500, 502, 503, 504)
+                ):
+                    raise
+                last_error = exc
+                if attempt + 1 >= attempts:
+                    raise
+                delay = self.download_backoff_sec * (2**attempt)
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                continue
+
+            total = self._parse_expected_total(headers, status_code, offset)
+            if total is not None:
+                if total > self.max_bytes:
+                    raise MediaError(
+                        "CDN response exceeds size limit", kind="response_too_large"
+                    )
+                expected_total = total
+
+            if status_code == 206 and offset > 0:
+                buf.extend(chunk)
+            else:
+                # Status 200 (or server ignored Range): replace buffer with fresh payload.
+                buf = bytearray(chunk)
+
+            if len(buf) > self.max_bytes:
+                raise MediaError(
+                    "CDN response exceeds size limit", kind="response_too_large"
+                )
+
+            if expected_total is not None and len(buf) >= expected_total:
+                return bytes(buf)
+            if expected_total is None and status_code == 200:
+                return bytes(buf)
+
+            # Partial transfer (206 with more bytes remaining, or short 200 read): resume.
+            last_error = MediaError("CDN download incomplete", kind="transport")
+            if attempt + 1 >= attempts:
+                raise last_error
+            if not chunk and self.download_backoff_sec > 0:
+                await asyncio.sleep(self.download_backoff_sec * (2**attempt))
+
+        if last_error is not None:
+            raise last_error
+        return bytes(buf)
 
     async def _read_upload_file(self, path: str | os.PathLike[str]) -> tuple[bytes, str]:
         try:
@@ -541,7 +639,7 @@ class WeChatMediaManager:
             raise MediaError("iLink upload response has no CDN URL")
 
         ciphertext = _encrypt_aes_ecb(plaintext, aeskey)
-        _, response_headers = await self._cdn_request(
+        _, response_headers, _ = await self._cdn_request(
             "POST", upload_url, content=ciphertext, abort_signal=abort_signal
         )
         encrypt_query_param = response_headers.get("x-encrypted-param")
@@ -556,40 +654,17 @@ class WeChatMediaManager:
             encrypted_size=filesize,
         )
 
-    async def send_file(
+    async def _send_media_item(
         self,
         to_user_id: str,
-        path: str | os.PathLike[str],
+        media_item: dict[str, Any],
         text: str = "",
         *,
         context_token: str,
         client_id: str | None = None,
         abort_signal: asyncio.Event | None = None,
     ) -> SendResult:
-        if not isinstance(to_user_id, str) or not to_user_id.strip():
-            raise MediaError("to_user_id is required")
-        if not isinstance(text, str):
-            raise MediaError("text must be a string")
-        if not isinstance(context_token, str) or not context_token:
-            raise MediaError("context_token is required")
         client_id = client_id or f"wechat-{secrets.token_hex(16)}"
-        uploaded = await self.upload_file(
-            to_user_id, path, media_type="file", abort_signal=abort_signal
-        )
-        _check_abort(abort_signal)
-        file_name = _safe_basename(Path(os.fspath(path)).name)
-        media_item = {
-            "type": 4,
-            "file_item": {
-                "media": {
-                    "encrypt_query_param": uploaded.encrypt_query_param,
-                    "aes_key": base64.b64encode(bytes.fromhex(uploaded.aeskey)).decode("ascii"),
-                    "encrypt_type": 1,
-                },
-                "file_name": file_name,
-                "len": str(uploaded.size),
-            },
-        }
         items: list[dict[str, Any]] = []
         if text:
             items.append({"type": 1, "text_item": {"text": text}})
@@ -670,6 +745,128 @@ class WeChatMediaManager:
             message_id=message_id,
             ret=ret,
             errcode=errcode,
+        )
+
+    async def send_file(
+        self,
+        to_user_id: str,
+        path: str | os.PathLike[str],
+        text: str = "",
+        *,
+        context_token: str,
+        client_id: str | None = None,
+        abort_signal: asyncio.Event | None = None,
+    ) -> SendResult:
+        if not isinstance(to_user_id, str) or not to_user_id.strip():
+            raise MediaError("to_user_id is required")
+        if not isinstance(text, str):
+            raise MediaError("text must be a string")
+        if not isinstance(context_token, str) or not context_token:
+            raise MediaError("context_token is required")
+        uploaded = await self.upload_file(
+            to_user_id, path, media_type="file", abort_signal=abort_signal
+        )
+        _check_abort(abort_signal)
+        file_name = _safe_basename(Path(os.fspath(path)).name)
+        media_item = {
+            "type": 4,
+            "file_item": {
+                "media": {
+                    "encrypt_query_param": uploaded.encrypt_query_param,
+                    "aes_key": base64.b64encode(bytes.fromhex(uploaded.aeskey)).decode("ascii"),
+                    "encrypt_type": 1,
+                },
+                "file_name": file_name,
+                "len": str(uploaded.size),
+            },
+        }
+        return await self._send_media_item(
+            to_user_id,
+            media_item,
+            text,
+            context_token=context_token,
+            client_id=client_id,
+            abort_signal=abort_signal,
+        )
+
+    async def send_image(
+        self,
+        to_user_id: str,
+        path: str | os.PathLike[str],
+        text: str = "",
+        *,
+        context_token: str,
+        client_id: str | None = None,
+        abort_signal: asyncio.Event | None = None,
+    ) -> SendResult:
+        if not isinstance(to_user_id, str) or not to_user_id.strip():
+            raise MediaError("to_user_id is required")
+        if not isinstance(text, str):
+            raise MediaError("text must be a string")
+        if not isinstance(context_token, str) or not context_token:
+            raise MediaError("context_token is required")
+        uploaded = await self.upload_file(
+            to_user_id, path, media_type="image", abort_signal=abort_signal
+        )
+        _check_abort(abort_signal)
+        media_item = {
+            "type": 2,
+            "image_item": {
+                "media": {
+                    "encrypt_query_param": uploaded.encrypt_query_param,
+                    "aes_key": base64.b64encode(uploaded.aeskey.encode("ascii")).decode("ascii"),
+                    "encrypt_type": 1,
+                },
+                "mid_size": uploaded.encrypted_size,
+            },
+        }
+        return await self._send_media_item(
+            to_user_id,
+            media_item,
+            text,
+            context_token=context_token,
+            client_id=client_id,
+            abort_signal=abort_signal,
+        )
+
+    async def send_video(
+        self,
+        to_user_id: str,
+        path: str | os.PathLike[str],
+        text: str = "",
+        *,
+        context_token: str,
+        client_id: str | None = None,
+        abort_signal: asyncio.Event | None = None,
+    ) -> SendResult:
+        if not isinstance(to_user_id, str) or not to_user_id.strip():
+            raise MediaError("to_user_id is required")
+        if not isinstance(text, str):
+            raise MediaError("text must be a string")
+        if not isinstance(context_token, str) or not context_token:
+            raise MediaError("context_token is required")
+        uploaded = await self.upload_file(
+            to_user_id, path, media_type="video", abort_signal=abort_signal
+        )
+        _check_abort(abort_signal)
+        media_item = {
+            "type": 5,
+            "video_item": {
+                "media": {
+                    "encrypt_query_param": uploaded.encrypt_query_param,
+                    "aes_key": base64.b64encode(uploaded.aeskey.encode("ascii")).decode("ascii"),
+                    "encrypt_type": 1,
+                },
+                "video_size": uploaded.encrypted_size,
+            },
+        }
+        return await self._send_media_item(
+            to_user_id,
+            media_item,
+            text,
+            context_token=context_token,
+            client_id=client_id,
+            abort_signal=abort_signal,
         )
 
     @staticmethod
@@ -780,7 +977,7 @@ class WeChatMediaManager:
         if key is None and item_type != 2:
             raise MediaError("media encryption key is required")
 
-        encrypted, _ = await self._cdn_request("GET", url, abort_signal=abort_signal)
+        encrypted = await self._cdn_download_resumable(url, abort_signal=abort_signal)
         _check_abort(abort_signal)
         plaintext = encrypted if key is None else _decrypt_aes_ecb(encrypted, key)
         if len(plaintext) > self.max_bytes:

@@ -6,7 +6,7 @@ import asyncio
 import hashlib
 import logging
 import os
-from typing import Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 
 from channel_models import DeliveryStatus
 from muse_delivery import TaskStore
@@ -57,6 +57,7 @@ class OutboundDeliveryManager:
         context_accounts: Mapping[str, str],
         media_managers: Mapping[str, WeChatMediaManager] | None = None,
         allowed_upload_roots: Mapping[str, Iterable[str | os.PathLike[str]]] | None = None,
+        on_delivered: Callable[[str, str, str, str], None] | None = None,
     ) -> None:
         self.store = store
         self.clients = dict(clients)
@@ -66,6 +67,7 @@ class OutboundDeliveryManager:
         self.allowed_upload_roots = {
             key: tuple(roots) for key, roots in (allowed_upload_roots or {}).items()
         }
+        self.on_delivered = on_delivered
         self._locks = tuple(asyncio.Lock() for _ in range(64))
         self._closed = asyncio.Event()
 
@@ -106,9 +108,10 @@ class OutboundDeliveryManager:
             return tuple(getattr(manager, "allowed_upload_roots", ()) or ())
         return ()
 
-    async def publish_file(
+    async def _publish_media(
         self,
         *,
+        kind: str,
         account: str,
         destination: str,
         path: str,
@@ -129,7 +132,7 @@ class OutboundDeliveryManager:
             turn_id=turn_id,
             idempotency_key=idempotency_key,
             payload_text=text,
-            payload_kind="file",
+            payload_kind=kind,
             media_path=media_path,
             media_name=Path(media_path).name,
         )
@@ -139,6 +142,72 @@ class OutboundDeliveryManager:
         if row is not None:
             return await self.attempt(row)
         return False
+
+    async def publish_file(
+        self,
+        *,
+        account: str,
+        destination: str,
+        path: str,
+        text: str = "",
+        turn_id: str | None,
+        muse_msg_id: str | None,
+        idempotency_key: str,
+    ) -> bool:
+        return await self._publish_media(
+            kind="file",
+            account=account,
+            destination=destination,
+            path=path,
+            text=text,
+            turn_id=turn_id,
+            muse_msg_id=muse_msg_id,
+            idempotency_key=idempotency_key,
+        )
+
+    async def publish_image(
+        self,
+        *,
+        account: str,
+        destination: str,
+        path: str,
+        text: str = "",
+        turn_id: str | None,
+        muse_msg_id: str | None,
+        idempotency_key: str,
+    ) -> bool:
+        return await self._publish_media(
+            kind="image",
+            account=account,
+            destination=destination,
+            path=path,
+            text=text,
+            turn_id=turn_id,
+            muse_msg_id=muse_msg_id,
+            idempotency_key=idempotency_key,
+        )
+
+    async def publish_video(
+        self,
+        *,
+        account: str,
+        destination: str,
+        path: str,
+        text: str = "",
+        turn_id: str | None,
+        muse_msg_id: str | None,
+        idempotency_key: str,
+    ) -> bool:
+        return await self._publish_media(
+            kind="video",
+            account=account,
+            destination=destination,
+            path=path,
+            text=text,
+            turn_id=turn_id,
+            muse_msg_id=muse_msg_id,
+            idempotency_key=idempotency_key,
+        )
 
     def _lock_for(self, row: Mapping[str, object]) -> asyncio.Lock:
         key = (
@@ -183,7 +252,7 @@ class OutboundDeliveryManager:
                 f"\0{current['chunk_index']}".encode("utf-8")
             ).hexdigest()[:32]
             try:
-                if current["payload_kind"] == "file":
+                if current["payload_kind"] in ("file", "image", "video"):
                     manager = self.media_managers.get(account)
                     if manager is None:
                         self.store.update_outbound_delivery(
@@ -192,7 +261,14 @@ class OutboundDeliveryManager:
                             attempts=attempts, last_error="media adapter unavailable",
                         )
                         return False
-                    result = await manager.send_file(
+                    sender = (
+                        manager.send_image
+                        if current["payload_kind"] == "image"
+                        else manager.send_video
+                        if current["payload_kind"] == "video"
+                        else manager.send_file
+                    )
+                    result = await sender(
                         destination,
                         str(current["media_path"]),
                         str(current["payload_text"]),
@@ -249,6 +325,16 @@ class OutboundDeliveryManager:
                 attempts=attempts, last_error="",
                 receipt_id=result.message_id or result.client_id,
             )
+            if self.on_delivered is not None and result.message_id:
+                try:
+                    self.on_delivered(
+                        context_account,
+                        str(result.message_id),
+                        str(current.get("payload_text") or ""),
+                        str(current.get("payload_kind") or "text"),
+                    )
+                except Exception:
+                    log.debug("on_delivered callback failed", exc_info=True)
         elif result.status == SendStatus.PENDING_REFRESH:
             self.context_tokens.mark_invalid(context_account, destination)
             self.store.update_outbound_delivery(
@@ -358,6 +444,34 @@ class WeChatNotifier:
     ) -> bool:
         key_id = message_id or ("file-" + _stable_hash(path + "\0" + text))
         return await self.manager.publish_file(
+            account=self.account,
+            destination=self.destination,
+            path=path,
+            text=text,
+            turn_id=self.turn_id,
+            muse_msg_id=message_id,
+            idempotency_key=f"{self.turn_id}:{key_id}",
+        )
+
+    async def publish_image(
+        self, path: str, text: str = "", *, message_id: str | None = None
+    ) -> bool:
+        key_id = message_id or ("image-" + _stable_hash(path + "\0" + text))
+        return await self.manager.publish_image(
+            account=self.account,
+            destination=self.destination,
+            path=path,
+            text=text,
+            turn_id=self.turn_id,
+            muse_msg_id=message_id,
+            idempotency_key=f"{self.turn_id}:{key_id}",
+        )
+
+    async def publish_video(
+        self, path: str, text: str = "", *, message_id: str | None = None
+    ) -> bool:
+        key_id = message_id or ("video-" + _stable_hash(path + "\0" + text))
+        return await self.manager.publish_video(
             account=self.account,
             destination=self.destination,
             path=path,

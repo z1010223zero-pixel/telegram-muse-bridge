@@ -109,6 +109,9 @@ class MessageItem:
     create_time_ms: int | None = None
     update_time_ms: int | None = None
     text: str | None = None
+    voice_text: str | None = None
+    voice_duration_ms: int | None = None
+    ref_msg: dict[str, Any] | None = None
     media_reference: dict[str, Any] | None = field(default=None, repr=False)
     raw: dict[str, Any] = field(default_factory=dict, repr=False)
 
@@ -121,6 +124,39 @@ class MessageItem:
         text = text_item.get("text") if isinstance(text_item, Mapping) else None
         if text is not None and not isinstance(text, str):
             raise ValueError("text item must contain string text")
+        voice_item = value.get("voice_item")
+        voice_text: str | None = None
+        voice_duration_ms: int | None = None
+        if isinstance(voice_item, Mapping):
+            raw_voice_text = voice_item.get("text")
+            if isinstance(raw_voice_text, str) and raw_voice_text.strip():
+                voice_text = raw_voice_text
+            with_playtime = voice_item.get("playtime")
+            if with_playtime is not None and not isinstance(with_playtime, bool):
+                try:
+                    voice_duration_ms = int(with_playtime)
+                except (TypeError, ValueError):
+                    voice_duration_ms = None
+        raw_ref = value.get("ref_msg")
+        ref_msg: dict[str, Any] | None = None
+        if isinstance(raw_ref, Mapping) and raw_ref:
+            parsed_ref: dict[str, Any] = {}
+            ref_item = raw_ref.get("message_item")
+            if isinstance(ref_item, Mapping):
+                ref_msg_id = _text(ref_item.get("msg_id"))
+                if ref_msg_id:
+                    parsed_ref["msg_id"] = ref_msg_id
+            direct_msg_id = _text(raw_ref.get("msg_id"))
+            if direct_msg_id and "msg_id" not in parsed_ref:
+                parsed_ref["msg_id"] = direct_msg_id
+            svr_id = _text(raw_ref.get("svr_id"))
+            if svr_id:
+                parsed_ref["svr_id"] = svr_id
+            title = raw_ref.get("title")
+            if isinstance(title, str) and title.strip():
+                parsed_ref["title"] = title.strip()[:500]
+            if parsed_ref:
+                ref_msg = parsed_ref
         media: dict[str, Any] | None = None
         for name in ("image_item", "voice_item", "file_item", "video_item"):
             candidate = value.get(name)
@@ -134,6 +170,9 @@ class MessageItem:
             create_time_ms=_optional_int(value.get("create_time_ms")),
             update_time_ms=_optional_int(value.get("update_time_ms")),
             text=text,
+            voice_text=voice_text,
+            voice_duration_ms=voice_duration_ms,
+            ref_msg=ref_msg,
             media_reference=media,
             raw=dict(value),
         )
@@ -220,6 +259,19 @@ class ILinkMessage:
             if item.type == 1 and item.text is not None:
                 return item.text
         return None
+
+    @property
+    def voice_text(self) -> str | None:
+        parts = [
+            item.voice_text.strip()
+            for item in self.item_list
+            if item.type == 3 and item.voice_text and item.voice_text.strip()
+        ]
+        return "\n".join(parts) if parts else None
+
+    @property
+    def ref_msgs(self) -> tuple[dict[str, Any], ...]:
+        return tuple(item.ref_msg for item in self.item_list if item.ref_msg)
 
     def fallback_fingerprint(self, *, account: str = "") -> dict[str, Any]:
         """Return a collision-resistant fallback dedup fingerprint when protocol IDs are absent."""

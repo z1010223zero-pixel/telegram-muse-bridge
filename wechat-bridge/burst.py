@@ -9,17 +9,33 @@ from typing import Any, Hashable
 class _Batch:
     items: list[Any]
     future: asyncio.Future[list[Any]]
+    created_at: float
     timer: asyncio.Task[None] | None = None
 
 
 class BurstMerger:
-    def __init__(self, window_sec: float = 3.0, max_items: int = 20) -> None:
+    def __init__(
+        self,
+        window_sec: float = 3.0,
+        max_items: int = 20,
+        *,
+        idle_reset: bool = False,
+        max_wait_sec: float | None = None,
+    ) -> None:
         if window_sec < 0:
             raise ValueError("window_sec must be non-negative")
         if max_items < 1:
             raise ValueError("max_items must be positive")
+        if max_wait_sec is not None and max_wait_sec < window_sec:
+            raise ValueError("max_wait_sec must be >= window_sec")
         self.window_sec = float(window_sec)
         self.max_items = max_items
+        self.idle_reset = bool(idle_reset)
+        self.max_wait_sec = (
+            float(max_wait_sec)
+            if max_wait_sec is not None
+            else min(max(self.window_sec * 4.0, self.window_sec), 30.0)
+        )
         self._batches: dict[Hashable, _Batch] = {}
         self._lock = asyncio.Lock()
 
@@ -28,25 +44,40 @@ class BurstMerger:
             return [item]
         created = False
         async with self._lock:
+            loop = asyncio.get_running_loop()
+            now = loop.time()
             batch = self._batches.get(key)
             if batch is None:
-                loop = asyncio.get_running_loop()
-                batch = _Batch(items=[], future=loop.create_future())
+                batch = _Batch(items=[], future=loop.create_future(), created_at=now)
                 self._batches[key] = batch
-                batch.timer = asyncio.create_task(self._flush_after(key, batch))
+                batch.timer = asyncio.create_task(
+                    self._flush_after(key, batch, self.window_sec)
+                )
                 created = True
             batch.items.append(item)
             if len(batch.items) >= self.max_items:
                 self._finish(key, batch)
                 return []
+            if not created and self.idle_reset:
+                remaining_cap = self.max_wait_sec - (now - batch.created_at)
+                if remaining_cap <= 0:
+                    self._finish(key, batch)
+                    return []
+                if batch.timer is not None:
+                    batch.timer.cancel()
+                batch.timer = asyncio.create_task(
+                    self._flush_after(key, batch, min(self.window_sec, remaining_cap))
+                )
             future = batch.future
         if not created:
             return []
         return await asyncio.shield(future)
 
-    async def _flush_after(self, key: Hashable, batch: _Batch) -> None:
+    async def _flush_after(
+        self, key: Hashable, batch: _Batch, delay_sec: float
+    ) -> None:
         try:
-            await asyncio.sleep(self.window_sec)
+            await asyncio.sleep(delay_sec)
         except asyncio.CancelledError:
             return
         async with self._lock:

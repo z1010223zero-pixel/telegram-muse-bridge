@@ -10,11 +10,15 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
+import binascii
 import getpass
 import json
 import math
+import os
 import re
 import sys
+import tempfile
 from contextlib import suppress
 from pathlib import Path
 from typing import Awaitable, Callable, Sequence
@@ -108,11 +112,100 @@ def _safe_line(value: str, *, limit: int = 512) -> str:
     return cleaned
 
 
-def _display_qr(qr: object, output: Output) -> None:
-    image_url = safe_url_for_log(getattr(qr, "qrcode_img_content", ""))
+def _write_qr_output(raw_content: str, target: str | Path) -> Path:
+    """Atomically write QR image bytes or QR URL to a 0600 private file."""
+    path = Path(target).expanduser()
+    if path.is_symlink():
+        raise LoginError("security", "二维码输出路径不能是符号链接。", EXIT_SECURITY)
+    parent = path.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    if parent.is_symlink():
+        raise LoginError("security", "二维码输出目录不能是符号链接。", EXIT_SECURITY)
+    payload: bytes
+    if raw_content.startswith("data:image/") and "," in raw_content:
+        _, b64_part = raw_content.split(",", 1)
+        try:
+            payload = base64.b64decode(b64_part.encode("ascii"), validate=True)
+        except (ValueError, UnicodeError, binascii.Error) as exc:
+            raise LoginError("protocol", "服务端返回了无效的二维码图片数据。", EXIT_API) from exc
+    else:
+        payload = (raw_content.strip() + "\n").encode("utf-8")
+    fd, tmp = tempfile.mkstemp(prefix=".wechat-qr-", dir=parent)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            fd = -1
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if path.is_symlink():
+            raise LoginError("security", "二维码输出路径不能是符号链接。", EXIT_SECURITY)
+        os.replace(tmp, path)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        with suppress(FileNotFoundError):
+            os.unlink(tmp)
+    return path
+
+
+def _render_terminal_qr(content: str) -> str | None:
+    """Best-effort terminal Unicode QR rendering when `qrcode` is installed."""
+    if not content or content.startswith("data:image/"):
+        return None
+    try:
+        import qrcode  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    qr_obj = qrcode.QRCode(border=2)
+    qr_obj.add_data(content)
+    qr_obj.make(fit=True)
+    matrix = qr_obj.get_matrix()
+    lines: list[str] = []
+    for row_idx in range(0, len(matrix), 2):
+        top = matrix[row_idx]
+        bottom = matrix[row_idx + 1] if row_idx + 1 < len(matrix) else [False] * len(top)
+        chars = []
+        for t_cell, b_cell in zip(top, bottom):
+            if t_cell and b_cell:
+                chars.append("█")
+            elif t_cell:
+                chars.append("▀")
+            elif b_cell:
+                chars.append("▄")
+            else:
+                chars.append(" ")
+        lines.append("".join(chars))
+    return "\n".join(lines)
+
+
+def _display_qr(
+    qr: object,
+    output: Output,
+    *,
+    show_qr_url: bool = False,
+    qr_output_path: str | Path | None = None,
+    render_ascii_qr: bool = False,
+) -> None:
+    raw_content = str(getattr(qr, "qrcode_img_content", "") or "")
+    image_url = safe_url_for_log(raw_content)
     identifier = _safe_line(getattr(qr, "qrcode", ""), limit=256)
     output("请使用微信扫描以下二维码图片链接：")
-    output(_safe_line(image_url))
+    if show_qr_url and raw_content.startswith(("http://", "https://")):
+        # Explicitly opted-in interactive display; keep printable-only escaping.
+        cleaned = "".join(
+            ch if ch.isprintable() else f"\\x{ord(ch):02x}" for ch in raw_content.strip()
+        )
+        output(cleaned)
+    else:
+        output(_safe_line(image_url))
+    if qr_output_path is not None:
+        saved = _write_qr_output(raw_content, qr_output_path)
+        output(f"二维码已写入私密文件（0600）：{_safe_line(str(saved))}")
+    if render_ascii_qr:
+        rendered = _render_terminal_qr(raw_content)
+        if rendered:
+            output(rendered)
     output(f"二维码标识：{identifier}")
     output("等待扫码……")
 
@@ -208,6 +301,10 @@ async def run_login(
     client_factory: Callable[..., ILinkClient] = ILinkClient,
     session_factory: Callable[..., QRLoginSession] = QRLoginSession,
     poll_interval_seconds: float = DEFAULT_POLL_INTERVAL_SECONDS,
+    show_qr_url: bool = False,
+    qr_output_path: str | Path | None = None,
+    render_ascii_qr: bool = False,
+    max_qr_refreshes: int = 0,
 ) -> Credentials:
     """Perform QR/PIN login and return the account's saved credentials.
 
@@ -230,6 +327,9 @@ async def run_login(
         or poll_interval_seconds < 0
     ):
         raise LoginError("poll_interval", "轮询间隔必须为非负数。")
+
+    if isinstance(max_qr_refreshes, bool) or not isinstance(max_qr_refreshes, int) or max_qr_refreshes < 0:
+        raise LoginError("max_qr_refreshes", "二维码最大刷新次数必须为非负整数。")
 
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout_seconds
@@ -258,9 +358,16 @@ async def run_login(
                 deadline=deadline,
                 abort_signal=abort_signal,
             )
-            _display_qr(qr, output)
+            _display_qr(
+                qr,
+                output,
+                show_qr_url=show_qr_url,
+                qr_output_path=qr_output_path,
+                render_ascii_qr=render_ascii_qr,
+            )
             last_status: QRStatusValue | None = None
             pin_attempts = 0
+            qr_refreshes = 0
             verify_code: str | None = None
             while True:
                 if loop.time() >= deadline:
@@ -296,6 +403,23 @@ async def run_login(
                         "服务端显示账号已绑定，但本地没有可用凭据；请使用原登录环境恢复凭据。",
                     )
                 if status == QRStatusValue.EXPIRED:
+                    if qr_refreshes < max_qr_refreshes and loop.time() < deadline:
+                        qr_refreshes += 1
+                        output(f"二维码已过期，正在自动刷新（第 {qr_refreshes}/{max_qr_refreshes} 次）……")
+                        qr = await _run_step(
+                            session.start(local_token_list=local_tokens),
+                            deadline=deadline,
+                            abort_signal=abort_signal,
+                        )
+                        _display_qr(
+                            qr,
+                            output,
+                            show_qr_url=show_qr_url,
+                            qr_output_path=qr_output_path,
+                            render_ascii_qr=render_ascii_qr,
+                        )
+                        last_status = None
+                        continue
                     raise LoginError("expired", "二维码已过期，请重新发起登录。")
                 if status == QRStatusValue.VERIFY_CODE_BLOCKED:
                     raise LoginError(
@@ -369,17 +493,48 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_TIMEOUT_SECONDS,
         help="整个登录流程的超时秒数（默认：%(default)s）",
     )
+    parser.add_argument(
+        "--show-qr-url",
+        action="store_true",
+        help="打印完整可扫码二维码 URL（仅建议在交互式本地终端开启）",
+    )
+    parser.add_argument(
+        "--qr-out",
+        default=None,
+        help="将二维码图片或完整链接写入指定 0600 私密文件",
+    )
+    parser.add_argument(
+        "--qr-ascii",
+        action="store_true",
+        help="在终端直接渲染 Unicode 二维码（需已安装 qrcode 包）",
+    )
+    parser.add_argument(
+        "--max-qr-refreshes",
+        type=int,
+        default=0,
+        help="二维码过期时自动刷新次数（保持原超时截止时间，默认：0）",
+    )
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    extra_kwargs: dict[str, object] = {}
+    if args.show_qr_url:
+        extra_kwargs["show_qr_url"] = True
+    if args.qr_out is not None:
+        extra_kwargs["qr_output_path"] = args.qr_out
+    if args.qr_ascii:
+        extra_kwargs["render_ascii_qr"] = True
+    if args.max_qr_refreshes:
+        extra_kwargs["max_qr_refreshes"] = args.max_qr_refreshes
     try:
         asyncio.run(
             run_login(
                 args.config,
                 args.account,
                 timeout_seconds=args.timeout_seconds,
+                **extra_kwargs,
             )
         )
     except LoginError as exc:

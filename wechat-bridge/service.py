@@ -7,15 +7,17 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
 import signal
 import stat
 import sys
+import tempfile
 import time
 from collections import deque
-from contextlib import AsyncExitStack
-from dataclasses import dataclass
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Awaitable, Callable, Mapping
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -48,7 +50,8 @@ from .ilink_client import DEFAULT_LONG_POLL_TIMEOUT_MS, ILinkClient, ILinkClient
 from .media import DEFAULT_CDN_BASE_URL, MediaError, WeChatMediaManager
 from .models import Credentials, ILinkError, ILinkMessage
 from .notifier import OutboundDeliveryManager, WeChatNotifier
-from .security import CredentialStore, RedactingFilter, ensure_private_directory
+from .quote_cache import QuoteCache
+from .security import CredentialStore, RedactingFilter, _fsync_directory, ensure_private_directory
 from .service_config import WeChatAccountConfig, WeChatGatewayConfig, load_wechat_config
 from .sessions import SessionLimitError, WeChatSessionStore
 from .sync_store import SyncStore
@@ -59,6 +62,118 @@ MAX_BATCH_TASKS = 64
 PENDING_SWEEP_SECONDS = 0.5
 INBOX_CLEANUP_SECONDS = 300.0
 POLL_ERROR_BACKOFF_SECONDS = 5.0
+TYPING_TICKET_TTL_SECONDS = 540.0
+TYPING_REFRESH_SECONDS = 25.0
+
+
+class SessionAlertTracker:
+    """Closed-loop alert state machine for -14 token stale/expiry & poll outages."""
+
+    def __init__(
+        self,
+        state_dir: str | Path,
+        account: str,
+        *,
+        stale_grace_sec: int = 3600,
+        expiry_repeat_sec: int = 3600,
+        poll_fail_alert_sec: int = 600,
+    ) -> None:
+        self.base_dir = Path(state_dir) / "alerts"
+        self.account = account
+        self.stale_grace_sec = max(0, int(stale_grace_sec))
+        self.expiry_repeat_sec = max(60, int(expiry_repeat_sec))
+        self.poll_fail_alert_sec = max(30, int(poll_fail_alert_sec))
+        self._state: dict[str, Any] = self._load()
+
+    def _path(self) -> Path:
+        return self.base_dir / f"{self.account}.json"
+
+    def _load(self) -> dict[str, Any]:
+        path = self._path()
+        if not path.exists() or path.is_symlink():
+            return {}
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return dict(data) if isinstance(data, dict) else {}
+        except (OSError, ValueError, json.JSONDecodeError):
+            return {}
+
+    def _save(self) -> None:
+        try:
+            directory = ensure_private_directory(self.base_dir)
+            target = self._path()
+            if target.is_symlink():
+                return
+            fd, tmp = tempfile.mkstemp(prefix=".alert-", dir=directory)
+            try:
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    fd = -1
+                    json.dump(self._state, handle, sort_keys=True)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(tmp, target)
+                _fsync_directory(directory)
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+                with suppress(FileNotFoundError):
+                    os.unlink(tmp)
+        except OSError:
+            pass
+
+    def note_poll_ok(self, *, now: float | None = None) -> str | None:
+        had_alert = bool(
+            self._state.get("expired_alerted") or self._state.get("poll_fail_alerted")
+        )
+        if not self._state:
+            return None
+        self._state.clear()
+        self._save()
+        return "recovered" if had_alert else None
+
+    def note_session_expired(self, *, now: float | None = None) -> str:
+        ts = float(now if now is not None else time.time())
+        first_seen = self._state.get("stale_first_seen")
+        if not isinstance(first_seen, (int, float)):
+            first_seen = ts
+            self._state["stale_first_seen"] = ts
+            self._save()
+        elapsed = ts - float(first_seen)
+        if elapsed < self.stale_grace_sec:
+            return "stale"
+        last_alert = self._state.get("expired_last_alert")
+        if not self._state.get("expired_alerted"):
+            self._state["expired_alerted"] = True
+            self._state["expired_last_alert"] = ts
+            self._save()
+            return "expired"
+        if isinstance(last_alert, (int, float)) and (ts - float(last_alert)) >= self.expiry_repeat_sec:
+            self._state["expired_last_alert"] = ts
+            self._save()
+            return "expired_repeat"
+        return "expired_suppressed"
+
+    def note_poll_error(self, *, now: float | None = None) -> str | None:
+        ts = float(now if now is not None else time.time())
+        first_err = self._state.get("poll_err_first_seen")
+        if not isinstance(first_err, (int, float)):
+            self._state["poll_err_first_seen"] = ts
+            self._save()
+            return None
+        if (ts - float(first_err)) < self.poll_fail_alert_sec:
+            return None
+        last_alert = self._state.get("poll_fail_last_alert")
+        if not self._state.get("poll_fail_alerted"):
+            self._state["poll_fail_alerted"] = True
+            self._state["poll_fail_last_alert"] = ts
+            self._save()
+            return "poll_failing"
+        if isinstance(last_alert, (int, float)) and (ts - float(last_alert)) >= self.expiry_repeat_sec:
+            self._state["poll_fail_last_alert"] = ts
+            self._save()
+            return "poll_failing_repeat"
+        return None
 
 
 @dataclass
@@ -72,7 +187,9 @@ class WeChatRuntime:
     rt: AccountRuntime
     hub: SubscriptionHub
     merger: BurstMerger
+    alert_tracker: SessionAlertTracker
     poll_task: asyncio.Task | None = None
+    typing_tickets: dict[str, tuple[str, float]] = field(default_factory=dict)
 
 
 class WeChatService:
@@ -81,14 +198,17 @@ class WeChatService:
         cfg: WeChatGatewayConfig,
         *,
         transports: Mapping[str, httpx.AsyncBaseTransport] | None = None,
+        on_alert: Callable[[str, str, str], Awaitable[None] | None] | None = None,
     ) -> None:
         self.cfg = cfg
         self.transports = dict(transports or {})
+        self.on_alert = on_alert
         self.stop_event = asyncio.Event()
         self.store: TaskStore | None = None
         self.lease_store: RuntimeLeaseStore | None = None
         self.sessions: WeChatSessionStore | None = None
         self.context_tokens: ContextTokenStore | None = None
+        self.quote_cache: QuoteCache | None = None
         self.outbox: OutboundDeliveryManager | None = None
         self.runtimes: dict[str, WeChatRuntime] = {}
         self._session_locks: dict[str, asyncio.Lock] = {}
@@ -111,6 +231,7 @@ class WeChatService:
         self.sessions = WeChatSessionStore(self.cfg.state_file)
         state_dir = Path(self.cfg.state_file).parent
         self.context_tokens = ContextTokenStore(state_dir)
+        self.quote_cache = QuoteCache(state_dir)
         seen_tokens: set[str] = set()
         seen_bot_ids: set[str] = set()
         for account in self.cfg.accounts:
@@ -191,14 +312,34 @@ class WeChatService:
                 sync_store=SyncStore(state_dir / "sync" / account.name),
                 rt=runtime,
                 hub=hub,
-                merger=BurstMerger(self.cfg.burst_window_sec),
+                merger=BurstMerger(
+                    self.cfg.burst_window_sec,
+                    idle_reset=self.cfg.burst_idle_reset,
+                ),
+                alert_tracker=SessionAlertTracker(
+                    state_dir,
+                    account.name,
+                    stale_grace_sec=self.cfg.token_stale_grace_sec,
+                    expiry_repeat_sec=self.cfg.expiry_alert_repeat_sec,
+                    poll_fail_alert_sec=self.cfg.poll_fail_alert_sec,
+                ),
             )
+
+        def _record_outbound_quote(
+            context_account: str, message_id: str, text: str, kind: str
+        ) -> None:
+            if self.quote_cache is not None and message_id and text:
+                self.quote_cache.record(
+                    context_account, message_id, text=text, kind=kind, sender="bot"
+                )
+
         self.outbox = OutboundDeliveryManager(
             store=self.store,
             clients={name: runtime.client for name, runtime in self.runtimes.items()},
             context_tokens=self.context_tokens,
             context_accounts={name: runtime.cfg.name for name, runtime in self.runtimes.items()},
             media_managers={name: runtime.media for name, runtime in self.runtimes.items()},
+            on_delivered=_record_outbound_quote,
         )
         self._initialized = True
 
@@ -307,6 +448,81 @@ class WeChatService:
         encoded = json.dumps(fingerprint, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
         return "hash:" + hashlib.sha256(encoded).hexdigest()
 
+    async def _emit_alert(self, account_name: str, event: str, detail: str) -> None:
+        if event in ("expired", "expired_repeat", "poll_failing", "poll_failing_repeat"):
+            log.error("[ALERT][%s] %s: %s", account_name, event, detail)
+        elif event == "recovered":
+            log.info("[ALERT][%s] %s: %s", account_name, event, detail)
+        if self.on_alert is not None:
+            try:
+                res = self.on_alert(account_name, event, detail)
+                if asyncio.iscoroutine(res):
+                    await res
+            except Exception:
+                log.warning("[%s] alert callback failed", account_name, exc_info=True)
+
+    @asynccontextmanager
+    async def _typing_scope(self, runtime: WeChatRuntime, user_id: str):
+        if not self.cfg.enable_typing_indicator or self.context_tokens is None:
+            yield
+            return
+        record = self.context_tokens.get(runtime.cfg.name, user_id)
+        if record is None or record.invalid or not record.token:
+            yield
+            return
+        ticket: str | None = None
+        now = time.monotonic()
+        cached = runtime.typing_tickets.get(user_id)
+        if cached is not None and (now - cached[1]) < TYPING_TICKET_TTL_SECONDS:
+            ticket = cached[0]
+        else:
+            try:
+                ticket = await runtime.client.get_typing_ticket(
+                    user_id, record.token, abort_signal=self.stop_event
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                ticket = None
+            if ticket:
+                runtime.typing_tickets[user_id] = (ticket, now)
+        if not ticket:
+            yield
+            return
+        try:
+            await runtime.client.start_typing(
+                user_id, ticket, abort_signal=self.stop_event
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            yield
+            return
+
+        async def _refresher() -> None:
+            while not self.stop_event.is_set():
+                try:
+                    await asyncio.wait_for(
+                        self.stop_event.wait(), TYPING_REFRESH_SECONDS
+                    )
+                    return
+                except TimeoutError:
+                    pass
+                with suppress(Exception):
+                    await runtime.client.start_typing(
+                        user_id, ticket, abort_signal=self.stop_event
+                    )
+
+        refresh_task = asyncio.create_task(_refresher())
+        try:
+            yield
+        finally:
+            refresh_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await refresh_task
+            with suppress(Exception):
+                await runtime.client.stop_typing(user_id, ticket)
+
     def _journal_message(
         self,
         runtime: WeChatRuntime,
@@ -320,6 +536,32 @@ class WeChatService:
             return None
         user_id = message.from_user_id
         text = message.text or ""
+        voice_text = message.voice_text or ""
+        has_voice = any(item.type == 3 for item in message.item_list)
+        has_non_voice_media = any(item.type not in (1, 3) for item in message.item_list)
+        authorized = self._authorized(runtime, user_id)
+
+        quoted_contexts: list[dict[str, Any]] = []
+        if authorized and self.quote_cache is not None:
+            for ref in message.ref_msgs:
+                resolved = self.quote_cache.resolve(runtime.cfg.name, ref)
+                if resolved:
+                    quoted_contexts.append(resolved)
+            cache_text = "\n".join(part for part in (text.strip(), voice_text.strip()) if part)
+            if message.message_id and (cache_text or media_paths):
+                kind = "voice" if (has_voice and not text.strip()) else "text"
+                if media_paths and not cache_text:
+                    kind = "media"
+                self.quote_cache.record(
+                    runtime.cfg.name,
+                    message.message_id,
+                    text=cache_text or "[媒体消息]",
+                    kind=kind,
+                    sender="user",
+                    media_path=media_paths[0] if media_paths else None,
+                )
+
+        combined_len = len(text) + len(voice_text)
         payload: dict[str, Any] = {
             "event_id": self._event_id(
                 message,
@@ -331,13 +573,15 @@ class WeChatService:
             "client_id": message.client_id,
             "run_id": message.run_id,
             "text": text,
-            "has_media": any(item.type != 1 for item in message.item_list),
+            "voice_text": voice_text,
+            "has_voice": has_voice,
+            "has_media": has_non_voice_media or (has_voice and not voice_text),
             "media_paths": list(media_paths),
-            "too_long": len(text) > MAX_INBOUND_TEXT_CHARS,
+            "quoted_contexts": quoted_contexts,
+            "too_long": combined_len > MAX_INBOUND_TEXT_CHARS,
             "command": text.startswith("/"),
         }
         assert self.store is not None
-        authorized = self._authorized(runtime, user_id)
         if authorized and message.context_token:
             assert self.context_tokens is not None
             self.context_tokens.set(runtime.cfg.name, user_id, message.context_token)
@@ -361,7 +605,26 @@ class WeChatService:
                 result = await runtime.client.get_updates(
                     cursor, abort_signal=self.stop_event, retries=2, backoff_seconds=1.0
                 )
+                recovered = runtime.alert_tracker.note_poll_ok()
+                if recovered == "recovered":
+                    await self._emit_alert(
+                        runtime.cfg.name,
+                        "recovered",
+                        "iLink polling recovered and session is healthy again",
+                    )
                 for message in result.msgs:
+                    if message.message_type == 2:
+                        if self.quote_cache is not None and message.message_id:
+                            echo_text = (message.text or "").strip()
+                            if echo_text:
+                                self.quote_cache.record(
+                                    runtime.cfg.name,
+                                    message.message_id,
+                                    text=echo_text,
+                                    kind="text",
+                                    sender="bot",
+                                )
+                        continue
                     media_paths: list[str] = []
                     if message.from_user_id and self._authorized(runtime, message.from_user_id):
                         event_id = self._event_id(
@@ -374,7 +637,7 @@ class WeChatService:
                         )
                         if existing is None:
                             for item in message.item_list:
-                                if item.type == 1:
+                                if item.type in (1, 3):
                                     continue
                                 try:
                                     path = await runtime.media.download_item(
@@ -403,11 +666,36 @@ class WeChatService:
                 raise
             except ILinkError as exc:
                 if exc.kind == "session_expired":
-                    log.error("[%s] iLink session expired; QR login is required", runtime.cfg.name)
+                    state = runtime.alert_tracker.note_session_expired()
+                    if state == "stale":
+                        log.warning(
+                            "[%s] iLink returned -14 (TOKEN_STALE within grace window; retrying)",
+                            runtime.cfg.name,
+                        )
+                    elif state in ("expired", "expired_repeat"):
+                        await self._emit_alert(
+                            runtime.cfg.name,
+                            state,
+                            "iLink session expired; QR re-login is required",
+                        )
                 else:
                     log.warning("[%s] iLink poll failed (%s)", runtime.cfg.name, exc.kind)
+                    alert_ev = runtime.alert_tracker.note_poll_error()
+                    if alert_ev is not None:
+                        await self._emit_alert(
+                            runtime.cfg.name,
+                            alert_ev,
+                            f"iLink poll failing continuously ({exc.kind})",
+                        )
             except Exception:
                 log.exception("[%s] iLink poll iteration failed", runtime.cfg.name)
+                alert_ev = runtime.alert_tracker.note_poll_error()
+                if alert_ev is not None:
+                    await self._emit_alert(
+                        runtime.cfg.name,
+                        alert_ev,
+                        "iLink poll failing continuously (unexpected error)",
+                    )
             else:
                 continue
             try:
@@ -569,7 +857,25 @@ class WeChatService:
                 key=f"too-long:{first['event_id']}",
             )
             return
-        texts = [str(item.get("text") or "").strip() for item in items]
+        parts: list[str] = []
+        for item in items:
+            for quoted in item.get("quoted_contexts") or ():
+                if not isinstance(quoted, Mapping):
+                    continue
+                q_text = str(quoted.get("text") or "").strip()
+                q_media = str(quoted.get("media_path") or "").strip()
+                if q_text and q_media:
+                    parts.append(f"[引用消息: {q_text} (附件: {q_media})]")
+                elif q_text:
+                    parts.append(f"[引用消息: {q_text}]")
+                elif q_media:
+                    parts.append(f"[引用附件: {q_media}]")
+            item_text = str(item.get("text") or "").strip()
+            if item_text:
+                parts.append(item_text)
+            item_voice = str(item.get("voice_text") or "").strip()
+            if item_voice:
+                parts.append(f"[语音转写] {item_voice}")
         media_paths = [
             str(path)
             for item in items
@@ -577,14 +883,23 @@ class WeChatService:
             if isinstance(path, str) and path
         ]
         if media_paths:
-            texts.extend(f"[用户上传的附件: {path}]" for path in media_paths)
-        text = "\n".join(part for part in texts if part)
+            parts.extend(f"[用户上传的附件: {path}]" for path in media_paths)
+        text = "\n".join(part for part in parts if part)
         if not text:
-            if first.get("has_media"):
+            if any(item.get("has_voice") for item in items) and not any(
+                item.get("media_paths") for item in items
+            ):
                 await self._send_notice(
                     runtime,
                     user_id,
-                    "附件下载失败或类型不支持；请重新发送。图片、视频和文件支持下载，语音暂不支持。",
+                    "收到语音消息，但微信未附带语音转写文本；请改发文字或稍后重试。",
+                    key=f"voice-empty:{first['event_id']}",
+                )
+            elif first.get("has_media"):
+                await self._send_notice(
+                    runtime,
+                    user_id,
+                    "附件下载失败或类型不支持；请重新发送。图片、视频和文件支持下载，无转写的语音暂不支持。",
                     key=f"media:{first['event_id']}",
                 )
             return
@@ -600,6 +915,7 @@ class WeChatService:
         session_key = session_resource_key(account, session_id)
         async with AsyncExitStack() as session_stack:
             await session_stack.enter_async_context(self._session_lock(account, session_id))
+            await session_stack.enter_async_context(self._typing_scope(runtime, user_id))
             if lease_store is not None:
                 await session_stack.enter_async_context(
                     lease_store.hold_lease(
