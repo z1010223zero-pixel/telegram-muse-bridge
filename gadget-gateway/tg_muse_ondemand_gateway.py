@@ -1172,18 +1172,24 @@ class TelegramClient:
         except Exception:
             pass
 
-    async def edit_message(self, chat_id: int, message_id: int, text: str) -> None:
+    async def edit_message(
+        self,
+        chat_id: int,
+        message_id: int,
+        text: str,
+        *,
+        reply_markup: dict[str, Any] | None = None,
+    ) -> None:
+        payload: dict[str, Any] = {
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "text": text,
+            "disable_web_page_preview": True,
+        }
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
         try:
-            await self.call(
-                "editMessageText",
-                {
-                    "chat_id": chat_id,
-                    "message_id": message_id,
-                    "text": text,
-                    "disable_web_page_preview": True,
-                },
-                timeout=10.0,
-            )
+            await self.call("editMessageText", payload, timeout=10.0)
         except Exception:
             pass
 
@@ -4281,6 +4287,24 @@ class Gateway:
         notices = self.store.pending_callback_notices(accounts=by_name)
         await asyncio.gather(*(notify(row) for row in notices))
 
+    @staticmethod
+    def _clean_approval_card_body(summary: str, *, header: str, footer: str) -> str:
+        """Rewrite a stored read-only approval summary into an interactive or closed card body."""
+        lines: list[str] = []
+        for idx, raw_line in enumerate(str(summary or "").strip().splitlines()):
+            line = raw_line.strip()
+            if not line:
+                continue
+            if idx == 0 and ("正在等待原生审批" in line or "原生审批请求" in line):
+                continue
+            if "网关当前为只读提醒" in line:
+                continue
+            lines.append(line)
+        out = [header, *lines]
+        if footer:
+            out.append(footer)
+        return "\n".join(out)
+
     async def _dispatch_cross_channel_native_approvals(self) -> int:
         """Auto-push interactive Telegram approval cards for approvals originated on WeChat."""
         dispatched = 0
@@ -4321,16 +4345,28 @@ class Gateway:
                 else:
                     src_label = f"{src_channel}（跨通道联动审批卡）"
                 summary = str(row.get("sanitized_summary") or "").strip()
-                card_text = f"{summary}\n来源渠道：{src_label}"
                 if sensitive:
+                    footer = (
+                        "出于安全策略，支付类审批不在 Telegram 提供一键允许，请在 Muse App/Web 核对后处理，或点击下方拒绝。\n"
+                        f"来源渠道：{src_label}"
+                    )
                     buttons = [[{"text": "❌ 拒绝", "callback_data": f"ma:{raw_token}:d"}]]
                 else:
+                    footer = (
+                        "请选择处理方式（单次消费，仅对本次请求有效）：\n"
+                        f"来源渠道：{src_label}"
+                    )
                     buttons = [
                         [
                             {"text": "✅ 仅此次允许", "callback_data": f"ma:{raw_token}:a"},
                             {"text": "❌ 拒绝", "callback_data": f"ma:{raw_token}:d"},
                         ]
                     ]
+                card_text = self._clean_approval_card_body(
+                    summary,
+                    header=f"🔐 Muse「{rt.cfg.name}」原生审批请求",
+                    footer=footer,
+                )
                 try:
                     sent = await rt.tg.send_message(
                         admin_chat_id,
@@ -4355,8 +4391,56 @@ class Gateway:
                     dispatched += 1
         return dispatched
 
+    async def _sync_resolved_native_approval_cards(self) -> int:
+        """Update Telegram approval cards in-place once resolved via WeChat, Telegram, or Muse App/Web."""
+        synced = 0
+        for rt in self.runtimes:
+            if not self._native_approvals_enabled(rt):
+                continue
+            rows = self.store.list_stale_native_approval_cards(rt.cfg.name)
+            for row in rows:
+                aid = str(row.get("native_approval_id") or "").strip()
+                raw_chat = row.get("card_chat_id")
+                msg_id = row.get("card_message_id")
+                if not aid or raw_chat is None or not isinstance(msg_id, int):
+                    continue
+                try:
+                    chat_id = int(str(raw_chat))
+                except (TypeError, ValueError):
+                    self.store.mark_native_approval_card_closed(rt.cfg.name, aid)
+                    continue
+                state = str(row.get("state") or "")
+                decided_by = str(row.get("decided_by") or "").strip()
+                if decided_by.startswith("wechat:"):
+                    actor_src = "微信"
+                elif decided_by:
+                    actor_src = "Telegram"
+                else:
+                    actor_src = "Muse 官方端"
+                if state == STATE_APPROVAL_CONFIRMED:
+                    status_line = f"✅ 状态：已允许（处理渠道：{actor_src}）"
+                elif state == STATE_APPROVAL_DENIED:
+                    status_line = f"❌ 状态：已拒绝（处理渠道：{actor_src}）"
+                else:
+                    status_line = "⌛ 状态：已在其他端处理或过期"
+                updated_text = self._clean_approval_card_body(
+                    str(row.get("sanitized_summary") or ""),
+                    header=f"🔐 Muse「{rt.cfg.name}」原生审批（已结束）",
+                    footer=status_line,
+                )
+                await rt.tg.edit_message(
+                    chat_id,
+                    msg_id,
+                    updated_text,
+                    reply_markup={"inline_keyboard": []},
+                )
+                await rt.tg.clear_inline_keyboard(chat_id, msg_id)
+                self.store.mark_native_approval_card_closed(rt.cfg.name, aid)
+                synced += 1
+        return synced
+
     async def _native_approval_card_loop(self) -> None:
-        """Poll shared SQLite ledger for cross-channel native approvals and push TG cards."""
+        """Poll shared SQLite ledger for cross-channel native approvals and keep TG cards synced."""
         while not self.stop_event.is_set():
             try:
                 await asyncio.wait_for(self.stop_event.wait(), timeout=5.0)
@@ -4365,8 +4449,9 @@ class Gateway:
                 pass
             try:
                 await self._dispatch_cross_channel_native_approvals()
+                await self._sync_resolved_native_approval_cards()
             except Exception:
-                log.exception("Cross-channel native approval card dispatch failed")
+                log.exception("Cross-channel native approval card sync failed")
 
     async def _callback_claim_renewal_loop(self) -> None:
         """Renew live callback leases even while redelivery blocks for minutes."""
