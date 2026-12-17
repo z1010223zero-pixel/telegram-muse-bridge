@@ -22,8 +22,11 @@ import asyncio
 import importlib.util
 import json
 import os
+import re
+import shutil
 import sqlite3
 import stat
+import subprocess
 import sys
 import time
 from dataclasses import dataclass
@@ -36,13 +39,36 @@ if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
 from muse_delivery import TaskStore
-from muse_web_bridge import DEFAULT_WORKER_PYTHON
+from muse_web_bridge import DEFAULT_WORKER_PYTHON, _discover_extra_pythonpath
 from runtime_lease import ACTIVE_TURN_STATUSES, default_lease_db_path
 from tg_muse_ondemand_gateway import GatewayConfig, TelegramClient, load_config
 
 DEFAULT_WECHAT_PYTHON = "/opt/wechat-muse-bridge/venv/bin/python"
 DEFAULT_WECHAT_SERVICE_UNIT = "/etc/systemd/system/wechat-muse-bridge.service"
 _WEB_CONTROL_SCRIPT = _HERE / "muse_web_control.py"
+_PROFILE_USER_RE = re.compile(r"^muse-wake-[a-z0-9-]+$")
+_WEB_CONTROL_PROBE_CODE = (
+    "import importlib.util, json, sys\n"
+    "def _has_spec(name):\n"
+    "    try:\n"
+    "        return importlib.util.find_spec(name) is not None\n"
+    "    except (ModuleNotFoundError, ImportError, ValueError):\n"
+    "        return False\n"
+    "p = sys.argv[1]\n"
+    "with open(p, 'rb') as fh:\n"
+    "    fh.read(1)\n"
+    "spec = importlib.util.spec_from_file_location('muse_web_control_probe', p)\n"
+    "if spec is None or spec.loader is None:\n"
+    "    raise ImportError('unable to build module spec')\n"
+    "mod = importlib.util.module_from_spec(spec)\n"
+    "sys.modules['muse_web_control_probe'] = mod\n"
+    "spec.loader.exec_module(mod)\n"
+    "print(json.dumps({\n"
+    "    'ok': True,\n"
+    "    'playwright': _has_spec('playwright'),\n"
+    "    'musegadget': _has_spec('musegadget.link_client'),\n"
+    "}))\n"
+)
 
 EXIT_OK = 0
 EXIT_WARN = 1
@@ -260,6 +286,288 @@ def _check_wechat_web_control_permissions(
     )
 
 
+def _run_web_control_probe(
+    *,
+    worker_python: Path,
+    script_path: Path,
+    pythonpath: str,
+    profile_user: str | None = None,
+    pw_dir: str | None = None,
+    runuser_bin: str | None = None,
+) -> tuple[bool, dict[str, Any], str]:
+    """Run a strictly read-only import & dependency probe for ``muse_web_control.py``.
+
+    Always passes ``-B -s`` and ``PYTHONDONTWRITEBYTECODE=1`` so zero ``__pycache__``
+    writes occur, never launches Chromium, never reads cookies/configs, and never prints secrets.
+    """
+    env: dict[str, str] = {
+        "PATH": "/usr/bin:/bin",
+        "LANG": "C.UTF-8",
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    if pw_dir:
+        env["HOME"] = pw_dir
+    elif os.environ.get("HOME"):
+        env["HOME"] = os.environ["HOME"]
+    if pythonpath:
+        env["PYTHONPATH"] = pythonpath
+
+    if profile_user is not None:
+        ru = runuser_bin or shutil.which("runuser")
+        if not ru:
+            return False, {}, "runuser command not found"
+        cmd = [
+            ru,
+            "-u",
+            profile_user,
+            "--",
+            str(worker_python),
+            "-B",
+            "-s",
+            "-c",
+            _WEB_CONTROL_PROBE_CODE,
+            str(script_path),
+        ]
+    else:
+        cmd = [
+            str(worker_python),
+            "-B",
+            "-s",
+            "-c",
+            _WEB_CONTROL_PROBE_CODE,
+            str(script_path),
+        ]
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env=env,
+        )
+    except subprocess.TimeoutExpired:
+        return False, {}, "worker probe timed out after 15s"
+    except OSError as exc:
+        return False, {}, f"worker probe execution error ({type(exc).__name__}: {exc})"
+
+    if proc.returncode != 0:
+        err_lines = [ln.strip() for ln in (proc.stderr or proc.stdout or "").splitlines() if ln.strip()]
+        summary = err_lines[-1][:240] if err_lines else f"exit={proc.returncode}"
+        return False, {}, f"exit={proc.returncode} ({summary})"
+
+    out_lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+    if not out_lines:
+        return False, {}, "empty probe output"
+    try:
+        data = json.loads(out_lines[-1])
+    except ValueError:
+        return False, {}, "malformed probe JSON output"
+    if not isinstance(data, dict) or not data.get("ok"):
+        return False, {}, "probe did not report ok"
+    return True, data, ""
+
+
+def _check_web_control_worker_access(
+    *,
+    channel_prefix: str,
+    worker_python: Path,
+    accounts: Sequence[Any],
+) -> CheckItem:
+    label = f"{channel_prefix}.web_control_worker"
+    if not accounts:
+        return CheckItem(label, "skip", "Web Control disabled on all accounts")
+
+    script = _WEB_CONTROL_SCRIPT
+    if script.is_symlink():
+        return CheckItem(label, "crit", f"refusing symlink for worker script: {script}")
+    if not script.exists() or not script.is_file():
+        return CheckItem(label, "crit", f"worker script missing: {script}")
+    if os.name == "posix":
+        mode = stat.S_IMODE(script.stat().st_mode)
+        if not (mode & stat.S_IROTH):
+            return CheckItem(
+                label,
+                "crit",
+                f"worker script {script} has mode {oct(mode)} "
+                "(not world-readable for muse-wake-* workers; run deploy.sh or chmod 0644)",
+            )
+
+    if not worker_python.is_file() or not os.access(worker_python, os.X_OK):
+        return CheckItem(
+            label,
+            "crit",
+            f"worker Python missing or not executable: {worker_python}",
+        )
+
+    profiles: list[str] = []
+    invalid_profiles: list[str] = []
+    for acct in accounts:
+        raw_profile = getattr(acct, "web_wake_profile", None)
+        if not raw_profile:
+            continue
+        prof = str(raw_profile)
+        if not _PROFILE_USER_RE.fullmatch(prof):
+            if prof not in invalid_profiles:
+                invalid_profiles.append(prof)
+        elif prof not in profiles:
+            profiles.append(prof)
+    if invalid_profiles:
+        return CheckItem(
+            label,
+            "crit",
+            f"invalid web_wake_profile syntax: {', '.join(invalid_profiles)}",
+        )
+
+    pythonpath = _discover_extra_pythonpath()
+    is_root = os.name == "posix" and os.geteuid() == 0
+
+    if is_root:
+        runuser_bin = shutil.which("runuser")
+        if profiles and runuser_bin:
+            import pwd
+
+            missing_users: list[str] = []
+            existing_users: list[tuple[str, str]] = []
+            for prof in profiles:
+                try:
+                    pw = pwd.getpwnam(prof)
+                except KeyError:
+                    missing_users.append(prof)
+                else:
+                    existing_users.append((prof, pw.pw_dir))
+
+            if missing_users:
+                local_ok, local_data, local_err = _run_web_control_probe(
+                    worker_python=worker_python,
+                    script_path=script,
+                    pythonpath=pythonpath,
+                )
+                if not local_ok:
+                    return CheckItem(
+                        label,
+                        "crit",
+                        f"worker script failed read/import probe via {worker_python}: {local_err}",
+                    )
+                return CheckItem(
+                    label,
+                    "warn",
+                    f"profile user(s) {', '.join(missing_users)} not found on host; "
+                    "cross-user runuser probe skipped",
+                    meta={
+                        "missing_profiles": missing_users,
+                        "playwright": bool(local_data.get("playwright")),
+                        "musegadget": bool(local_data.get("musegadget")),
+                    },
+                )
+
+            for prof, pw_dir in existing_users:
+                ok, data, err = _run_web_control_probe(
+                    worker_python=worker_python,
+                    script_path=script,
+                    pythonpath=pythonpath,
+                    profile_user=prof,
+                    pw_dir=pw_dir,
+                    runuser_bin=runuser_bin,
+                )
+                if not ok:
+                    return CheckItem(
+                        label,
+                        "crit",
+                        f"worker probe failed as {prof} via {worker_python}: {err}",
+                    )
+                missing_runtime = [
+                    dep
+                    for dep, key in (
+                        ("playwright", "playwright"),
+                        ("musegadget.link_client", "musegadget"),
+                    )
+                    if not data.get(key)
+                ]
+                if missing_runtime:
+                    return CheckItem(
+                        label,
+                        "crit",
+                        f"missing required worker dependency as {prof} via {worker_python}: "
+                        f"{', '.join(missing_runtime)}",
+                        meta={
+                            "profile": prof,
+                            "playwright": bool(data.get("playwright")),
+                            "musegadget": bool(data.get("musegadget")),
+                        },
+                    )
+            return CheckItem(
+                label,
+                "ok",
+                f"muse_web_control.py readable and importable as {', '.join(profiles)} via {worker_python}",
+                meta={
+                    "profiles": profiles,
+                    "playwright": True,
+                    "musegadget": True,
+                },
+            )
+
+        ok, data, err = _run_web_control_probe(
+            worker_python=worker_python,
+            script_path=script,
+            pythonpath=pythonpath,
+        )
+        if not ok:
+            return CheckItem(
+                label,
+                "crit",
+                f"worker script failed read/import probe via {worker_python}: {err}",
+            )
+        missing_runtime = [
+            dep
+            for dep, key in (
+                ("playwright", "playwright"),
+                ("musegadget.link_client", "musegadget"),
+            )
+            if not data.get(key)
+        ]
+        if missing_runtime:
+            return CheckItem(
+                label,
+                "warn",
+                f"script readable and importable via {worker_python}, but missing runtime dependency: "
+                f"{', '.join(missing_runtime)}",
+                meta={
+                    "playwright": bool(data.get("playwright")),
+                    "musegadget": bool(data.get("musegadget")),
+                },
+            )
+        return CheckItem(
+            label,
+            "ok",
+            f"muse_web_control.py readable and importable via {worker_python}",
+            meta={"playwright": True, "musegadget": True},
+        )
+
+    ok, data, err = _run_web_control_probe(
+        worker_python=worker_python,
+        script_path=script,
+        pythonpath=pythonpath,
+    )
+    if not ok:
+        return CheckItem(
+            label,
+            "crit",
+            f"worker script failed local read/import probe via {worker_python}: {err}",
+        )
+    return CheckItem(
+        label,
+        "ok",
+        f"script readable (o+r) and locally importable via {worker_python}; "
+        "cross-user runuser probe requires root",
+        meta={
+            "profiles": profiles,
+            "playwright": bool(data.get("playwright")),
+            "musegadget": bool(data.get("musegadget")),
+        },
+    )
+
+
 def _load_wechat_config_module():
     wechat_dir = _REPO_ROOT / "wechat-bridge"
     if not wechat_dir.is_dir():
@@ -360,17 +668,17 @@ def run_preflight(
                     items.append(
                         CheckItem("tg.turn_db_dir", "warn", f"not writable or missing: {db_parent}")
                     )
-                needs_web_worker = bool(
-                    cfg.enable_native_approvals
-                    or cfg.enable_browser_screenshots
-                    or cfg.enable_live_browser_preview
-                    or any(
-                        a.enable_native_approvals
-                        or a.enable_browser_screenshots
-                        or a.enable_live_browser_preview
-                        for a in cfg.accounts
-                    )
-                )
+                def _tg_eff(acct_val: bool | None, global_val: bool) -> bool:
+                    return bool(acct_val) if acct_val is not None else bool(global_val)
+
+                tg_web_control_accounts = [
+                    a
+                    for a in cfg.accounts
+                    if _tg_eff(a.enable_native_approvals, cfg.enable_native_approvals)
+                    or _tg_eff(a.enable_browser_screenshots, cfg.enable_browser_screenshots)
+                    or _tg_eff(a.enable_live_browser_preview, cfg.enable_live_browser_preview)
+                ]
+                needs_web_worker = bool(tg_web_control_accounts)
                 if needs_web_worker:
                     wp = _effective_worker_python(cfg.web_control_python, worker_python)
                     if wp.is_file() and os.access(wp, os.X_OK):
@@ -385,10 +693,24 @@ def run_preflight(
                                 f"native approvals or /screen enabled, but worker Python missing or not executable file: {wp}",
                             )
                         )
+                    items.append(
+                        _check_web_control_worker_access(
+                            channel_prefix="tg",
+                            worker_python=wp,
+                            accounts=tg_web_control_accounts,
+                        )
+                    )
                 else:
                     items.append(
                         CheckItem(
                             "tg.web_control_venv",
+                            "skip",
+                            "native approvals and /screen disabled on all accounts",
+                        )
+                    )
+                    items.append(
+                        CheckItem(
+                            "tg.web_control_worker",
                             "skip",
                             "native approvals and /screen disabled on all accounts",
                         )
@@ -405,8 +727,6 @@ def run_preflight(
         if missing_deps:
             alt_py = Path(wechat_python or DEFAULT_WECHAT_PYTHON)
             if alt_py.is_file() and os.access(alt_py, os.X_OK):
-                import subprocess
-
                 probe = subprocess.run(
                     [str(alt_py), "-c", "import httpx, cryptography"],
                     capture_output=True,
@@ -510,6 +830,13 @@ def run_preflight(
                                 wechat_service_unit=wechat_service_unit,
                             )
                         )
+                        items.append(
+                            _check_web_control_worker_access(
+                                channel_prefix="wechat",
+                                worker_python=wwp,
+                                accounts=web_control_accounts,
+                            )
+                        )
                     else:
                         items.append(
                             CheckItem(
@@ -521,6 +848,13 @@ def run_preflight(
                         items.append(
                             CheckItem(
                                 "wechat.web_control_permissions",
+                                "skip",
+                                "WeChat native approvals and /screen disabled on all accounts",
+                            )
+                        )
+                        items.append(
+                            CheckItem(
+                                "wechat.web_control_worker",
                                 "skip",
                                 "WeChat native approvals and /screen disabled on all accounts",
                             )

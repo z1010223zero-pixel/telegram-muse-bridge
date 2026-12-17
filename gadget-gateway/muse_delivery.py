@@ -781,6 +781,10 @@ INBOUND_STATUSES = frozenset(status.value for status in InboundEventStatus)
 OPEN_STATUSES = ("submitting", "submitted", "resumed", "unknown", "running")
 ACTIVE_STATUSES = ("submitting", "submitted", "resumed", "running")
 
+DEFAULT_RETENTION_DAYS = 30
+DEFAULT_MAINTENANCE_INTERVAL_SEC = 3600.0
+DEFAULT_PRUNE_BATCH_LIMIT = 5000
+
 CALLBACK_MAX_ATTEMPTS = 4  # initial dispatch plus at most three retries
 CALLBACK_RETRY_BASE = 300
 CALLBACK_CLAIM_LEASE = 1800  # spans a normal cold wake; stale writers are fenced
@@ -859,8 +863,32 @@ def submit_outcome(state: str | None, status: str | None) -> str:
 class TaskStore:
     """SQLite ledger for turns, the events seen for them, and subscription gaps."""
 
-    def __init__(self, path: str | Path) -> None:
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        retention_days: int | None = None,
+        maintenance_interval_sec: float = DEFAULT_MAINTENANCE_INTERVAL_SEC,
+    ) -> None:
         self.path = str(path)
+        if retention_days is not None:
+            self.retention_days = int(retention_days)
+        else:
+            raw_env = os.environ.get("MUSE_LEDGER_RETENTION_DAYS")
+            if raw_env is not None and raw_env.strip() != "":
+                try:
+                    self.retention_days = int(raw_env.strip())
+                except ValueError:
+                    log.warning(
+                        "Invalid MUSE_LEDGER_RETENTION_DAYS=%r; falling back to %d",
+                        raw_env,
+                        DEFAULT_RETENTION_DAYS,
+                    )
+                    self.retention_days = DEFAULT_RETENTION_DAYS
+            else:
+                self.retention_days = DEFAULT_RETENTION_DAYS
+        self._maintenance_interval_sec = max(0.0, float(maintenance_interval_sec))
+        self._last_maintenance_mono = time.monotonic()
         if self.path != ":memory:":
             _harden_db_directory(Path(self.path).parent)
         self._lock = threading.Lock()
@@ -1686,6 +1714,7 @@ class TaskStore:
                 (turn_id, account, session_id, session_key, chat_id, thread_id,
                  user_tg_msg_id, now, now),
             )
+        self._maybe_run_maintenance()
         return turn_id
 
     def create_channel_turn(
@@ -1761,6 +1790,7 @@ class TaskStore:
                  session_id, session_key, chat_projection, thread_projection,
                  message_projection, now, now),
             )
+        self._maybe_run_maintenance()
         return turn_id
 
     def update(self, turn_id: str, **fields: Any) -> None:
@@ -1852,6 +1882,187 @@ class TaskStore:
             self._db.execute(
                 "UPDATE subscription_gaps SET ended_at = ? WHERE id = ?", (time.time(), gap_id)
             )
+
+    # -- retention & WAL maintenance ----------------------------------------
+    def prune_expired(
+        self,
+        *,
+        retention_days: int | None = None,
+        now: float | None = None,
+        batch_limit: int = DEFAULT_PRUNE_BATCH_LIMIT,
+    ) -> dict[str, int]:
+        """Delete expired terminal rows across ledger tables without touching live state."""
+        days = self.retention_days if retention_days is None else int(retention_days)
+        limit = int(batch_limit)
+        if days <= 0 or limit <= 0:
+            return {
+                "turn_events": 0,
+                "turns": 0,
+                "outbound_deliveries": 0,
+                "approval_requests": 0,
+            }
+        cutoff = (time.time() if now is None else float(now)) - (days * 86400.0)
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                c_events = self._db.execute(
+                    "DELETE FROM turn_events WHERE rowid IN ("
+                    " SELECT rowid FROM turn_events"
+                    " WHERE ts < ?"
+                    " AND NOT EXISTS ("
+                    "  SELECT 1 FROM turns t"
+                    "  WHERE t.turn_id = turn_events.turn_id"
+                    "  AND t.status IN ('submitting', 'submitted', 'resumed', 'unknown', 'running')"
+                    " )"
+                    " LIMIT ?"
+                    ")",
+                    (cutoff, limit),
+                ).rowcount
+                c_outbound = self._db.execute(
+                    "DELETE FROM outbound_deliveries WHERE rowid IN ("
+                    " SELECT rowid FROM outbound_deliveries"
+                    " WHERE updated_at < ?"
+                    " AND status NOT IN ('pending', 'pending_refresh')"
+                    " LIMIT ?"
+                    ")",
+                    (cutoff, limit),
+                ).rowcount
+                c_approvals = self._db.execute(
+                    "DELETE FROM approval_requests WHERE rowid IN ("
+                    " SELECT rowid FROM approval_requests"
+                    " WHERE updated_at < ?"
+                    " AND state NOT IN ('WAITING_APPROVAL', 'APPROVAL_SUBMITTING')"
+                    " AND ("
+                    "  card_chat_id IS NULL"
+                    "  OR card_message_id IS NULL"
+                    "  OR COALESCE(dispatch_state, '') = 'card_closed'"
+                    " )"
+                    " LIMIT ?"
+                    ")",
+                    (cutoff, limit),
+                ).rowcount
+                c_turns = self._db.execute(
+                    "DELETE FROM turns WHERE rowid IN ("
+                    " SELECT rowid FROM turns"
+                    " WHERE updated_at < ?"
+                    " AND status NOT IN ('submitting', 'submitted', 'resumed', 'unknown', 'running')"
+                    " AND NOT EXISTS ("
+                    "  SELECT 1 FROM outbound_deliveries od"
+                    "  WHERE od.turn_id = turns.turn_id"
+                    "  AND od.status IN ('pending', 'pending_refresh')"
+                    " )"
+                    " AND NOT EXISTS ("
+                    "  SELECT 1 FROM approval_requests ar"
+                    "  WHERE ar.turn_id = turns.turn_id"
+                    "  AND ("
+                    "   ar.state IN ('WAITING_APPROVAL', 'APPROVAL_SUBMITTING')"
+                    "   OR ("
+                    "    ar.card_chat_id IS NOT NULL"
+                    "    AND ar.card_message_id IS NOT NULL"
+                    "    AND COALESCE(ar.dispatch_state, '') != 'card_closed'"
+                    "   )"
+                    "  )"
+                    " )"
+                    " LIMIT ?"
+                    ")",
+                    (cutoff, limit),
+                ).rowcount
+                self._db.commit()
+            except Exception:
+                self._db.rollback()
+                raise
+        return {
+            "turn_events": max(0, int(c_events or 0)),
+            "turns": max(0, int(c_turns or 0)),
+            "outbound_deliveries": max(0, int(c_outbound or 0)),
+            "approval_requests": max(0, int(c_approvals or 0)),
+        }
+
+    def checkpoint_wal(self, mode: str = "TRUNCATE") -> dict[str, Any]:
+        """Run an allowlisted SQLite WAL checkpoint safely without raising on lock contention."""
+        norm = str(mode or "").upper()
+        if norm not in ("TRUNCATE", "PASSIVE", "FULL", "RESTART"):
+            raise ValueError(f"unsupported WAL checkpoint mode: {mode!r}")
+        if self.path == ":memory:":
+            return {
+                "ok": True,
+                "skipped": True,
+                "reason": "memory_db",
+                "busy": 0,
+                "log": 0,
+                "checkpointed": 0,
+            }
+        try:
+            with self._lock:
+                if norm == "TRUNCATE":
+                    row = self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                elif norm == "PASSIVE":
+                    row = self._db.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+                elif norm == "FULL":
+                    row = self._db.execute("PRAGMA wal_checkpoint(FULL)").fetchone()
+                else:
+                    row = self._db.execute("PRAGMA wal_checkpoint(RESTART)").fetchone()
+            busy = int(row[0]) if row is not None else 0
+            log_frames = int(row[1]) if row is not None else 0
+            checkpointed = int(row[2]) if row is not None else 0
+            return {
+                "ok": True,
+                "skipped": False,
+                "busy": busy,
+                "log": log_frames,
+                "checkpointed": checkpointed,
+            }
+        except sqlite3.OperationalError as exc:
+            log.debug("WAL checkpoint (%s) skipped due to SQLite busy/error: %s", norm, exc)
+            return {
+                "ok": False,
+                "skipped": False,
+                "busy": 1,
+                "log": 0,
+                "checkpointed": 0,
+                "error": str(exc),
+            }
+
+    def run_maintenance(
+        self,
+        *,
+        force: bool = False,
+        now: float | None = None,
+        retention_days: int | None = None,
+        batch_limit: int = DEFAULT_PRUNE_BATCH_LIMIT,
+    ) -> dict[str, Any] | None:
+        """Run throttled TTL pruning and WAL checkpointing safely."""
+        with self._lock:
+            mono_now = time.monotonic()
+            if (
+                not force
+                and (mono_now - self._last_maintenance_mono) < self._maintenance_interval_sec
+            ):
+                return None
+            self._last_maintenance_mono = mono_now
+        try:
+            pruned = self.prune_expired(
+                retention_days=retention_days,
+                now=now,
+                batch_limit=batch_limit,
+            )
+        except sqlite3.OperationalError as exc:
+            log.warning("Ledger retention prune skipped due to SQLite error: %s", exc)
+            pruned = {
+                "turn_events": 0,
+                "turns": 0,
+                "outbound_deliveries": 0,
+                "approval_requests": 0,
+                "error": str(exc),
+            }
+        checkpoint = self.checkpoint_wal("TRUNCATE")
+        return {"pruned": pruned, "checkpoint": checkpoint}
+
+    def _maybe_run_maintenance(self) -> None:
+        try:
+            self.run_maintenance(force=False)
+        except Exception as exc:
+            log.warning("Periodic ledger maintenance failed: %s", exc)
 
     def close(self) -> None:
         with self._lock:
@@ -2122,7 +2333,9 @@ class TaskStore:
                  chunk_index, status_value, attempts, last_error, payload_text, payload_kind,
                  media_path, media_name, now, now),
             )
-            return cur.rowcount == 1
+            inserted = cur.rowcount == 1
+        self._maybe_run_maintenance()
+        return inserted
 
     def get_outbound_delivery(
         self, channel: str, account: str, destination: str,
