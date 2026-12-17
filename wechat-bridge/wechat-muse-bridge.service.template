@@ -37,8 +37,15 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 CapabilityBoundingSet=
 AmbientCapabilities=
 SystemCallArchitectures=native
-MemoryMax=512M
-TasksMax=128
+# Steady-state SDK-only footprint is ~40 MB RAM and <10 tasks (fits easily on a 512 MB / 1 GB VPS).
+# If optional Web Wake (web_wake_profile) is enabled on WeChat, headless Chromium briefly peaks at
+# ~300-450 MB RAM and ~150-250 threads — TasksMax=128 causes exit 14 (session_error).
+# Using MemoryHigh=512M + MemoryMax=1G + TasksMax=512 keeps 1 GB VPSes (with swap) stable while
+# allowing Web Wake to complete; note Web Wake also spawns `runuser -u muse-wake-<account>`, so
+# remove User=/NoNewPrivileges=/ProtectHome= only when WeChat itself invokes Web Wake.
+MemoryHigh=512M
+MemoryMax=1G
+TasksMax=512
 LimitNOFILE=4096
 
 [Install]

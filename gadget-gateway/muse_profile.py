@@ -147,7 +147,13 @@ async def browser_session(playwright, home, mode, expected):
     ctx = await playwright.chromium.launch_persistent_context(
         home / "profile", channel="chrome", chromium_sandbox=True,
         headless=mode != "login", service_workers="block", timeout=25000,
-        args=["--restore-last-session", "--window-position=0,0", "--window-size=1280,800"],
+        args=[
+            "--restore-last-session",
+            "--window-position=0,0",
+            "--window-size=1280,800",
+            "--disable-dev-shm-usage",
+            "--disable-gpu",
+        ],
         no_viewport=True,
     )
     try:
