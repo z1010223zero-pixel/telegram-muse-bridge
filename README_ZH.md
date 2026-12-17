@@ -1,87 +1,202 @@
-# Telegram Muse Bridge Plus (v3.3.0 未发布)
+<div align="center">
 
-> [English](README.md) | **简体中文** | [Mode 2 按需唤醒部署手册](gadget-gateway/DEPLOY.md) | [Mode 1 架构与运维手册](docs/ARCHITECTURE_AND_OPS.md)
+# Telegram & 微信 Muse 远程控制桥 (`v3.3.0`)
 
-**双模式 Meta Muse ↔ Telegram 远程控制系统**——同一仓库同时支持 **Mode 1（Muse VM 内免服务器版）** 与 **Mode 2（VPS + 官方 Gadget SDK 多账号按需唤醒版）**，共享 Markdown→HTML 富文本渲染、代码块防劈断、群聊 0 唤醒上下文缓冲与 Hindsight 记忆同步插件。
+**Meta Muse AI 助手的 7×24 自托管远程控制网关 —— 同时支持 Telegram 与微信（iLink）、云端 VM 按需唤醒/自动休眠、原生审批交互卡片与云端浏览器真实截图（`/screen`）**
 
 [![CI](https://github.com/z1010223zero-pixel/telegram-muse-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/z1010223zero-pixel/telegram-muse-bridge/actions/workflows/ci.yml)
-![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)
-![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-green.svg)
+[![Release](https://img.shields.io/github/v/release/z1010223zero-pixel/telegram-muse-bridge?color=blueviolet)](https://github.com/z1010223zero-pixel/telegram-muse-bridge/releases)
+[![Stars](https://img.shields.io/github/stars/z1010223zero-pixel/telegram-muse-bridge?style=flat&color=gold)](https://github.com/z1010223zero-pixel/telegram-muse-bridge/stargazers)
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-## 微信 iLink 渠道（v3.3.0 开发中）
+[English](README.md) · **简体中文** · [Mode 2 部署手册](gadget-gateway/DEPLOY.md) · [微信渠道部署](docs/wechat-integration/DEPLOYMENT.md) · [架构与运维](docs/ARCHITECTURE_AND_OPS.md)
 
-Mode 2 新增无头微信 iLink 适配器，与 Telegram 共用 Muse Gadget SDK、TurnDriver 和 SQLite 账本。支持 QR/PIN/redirect 登录、默认仅 owner 私聊、渠道隔离侧会话、持久回复、context token 失效补发，以及带大小和保留期限制的图片/视频/文件传输。
+</div>
 
-Telegram 与微信使用独立进程。微信默认独立 side session，不读取 Telegram 凭据；不支持群聊、语音、共享主会话或跨进程唤醒聚合。真实账号和生产验收尚未完成。详见[部署指南](docs/wechat-integration/DEPLOYMENT.md)、[能力矩阵](docs/wechat-integration/CAPABILITY_MATRIX.md)和[测试报告](docs/wechat-integration/TEST_REPORT.md)。
+---
 
-主聊天生成文件后自动转发到当前 Telegram 会话尚未实现：官方 SDK 目前只确认文本事件，没有可验证的结构化附件 schema。桥接层不会猜测文件路径或读取任意宿主机文件。
+> **不开公网端口、无需 Webhook、平时零挂机开销 —— 直接用自己的 Telegram Bot 和微信 7×24 掌控 Meta Muse。**
+> 基于官方 [Meta Muse Gadget SDK](https://github.com/facebookincubator/muse-gadget-sdk) 构建，内置 SQLite WAL 持久账本、跨进程唤醒/休眠租约、Muse 原生审批卡片与实机验证的云端浏览器截图（`/screen`）。
 
-## [v3.2.0 · SDK 优先，Web Wake 按需唤醒](https://github.com/z1010223zero-pixel/telegram-muse-bridge/releases/tag/v3.2.0)
+## 为什么做这个项目？
 
-[Linux 压缩包](https://github.com/z1010223zero-pixel/telegram-muse-bridge/releases/download/v3.2.0/telegram-muse-bridge-v3.2.0-clean.tar.gz) · [ZIP](https://github.com/z1010223zero-pixel/telegram-muse-bridge/releases/download/v3.2.0/telegram-muse-bridge-v3.2.0-clean.zip) · [SHA-256 校验](https://github.com/z1010223zero-pixel/telegram-muse-bridge/releases/download/v3.2.0/SHA256SUMS) · [更新记录](CHANGELOG.md)
+Meta Muse 云端 VM 空闲时会自动休眠，官方客户端也无法直接把你自己的 Telegram Bot、微信和私有自动化流程打通。本仓库在一个代码库内提供 **两种部署模式**，丰俭由人：
 
-Mode 2 收到消息后先尝试官方 Gadget SDK。默认等待 15 秒仍未连接时，已启用持久化会话的账号才会启动 Chrome，核对 VM 身份并按需唤醒。浏览器完成任务后退出，网关等 SDK 注册成功再转发消息。空闲时没有定时保活。
+- **Mode 1 —— VM 内免服务器版**：直接跑在 Meta Muse 云端 VM 内，发一句话按 `AGENTS.md` 自动部署，**零额外服务器成本**。
+- **Mode 2 —— 7×24 VPS 多账号按需唤醒网关（推荐）**：在你的 Linux VPS / 家服上运行轻量纯标准库网关，平时保持 **Telegram 与微信常驻监听、Muse 连接零挂机**；仅在授权消息到达时按需拉起 `musegadget@<account>.service`（云端休眠时可自动 SDK 优先 + 网页唤醒），长任务跨小时流式回传不截断，空闲后自动休眠断开。
 
-旧配置默认继续只用 SDK。持久化会话需要 Google Chrome、独立 Linux 用户和单独安装 Playwright 的 Python 环境。首次登录后等程序自动关闭并显示 `PERSISTENCE_VERIFIED`。会话失效时需重新登录。详见[配置与回滚](gadget-gateway/DEPLOY.md#可选-web-wake)。
+---
 
+## 系统架构
+
+```mermaid
+flowchart LR
+    TG["Telegram Bot（多账号）\n长轮询 · 无需公网端口"] --> GW["tg_muse_ondemand_gateway.py\n纯 Python 标准库 · 多账号托管"]
+    WX["微信 iLink 渠道\n无头扫码 · AES 加密媒体"] --> WXS["wechat-bridge/service.py\n独立进程运行"]
+
+    GW <--> DB[("SQLite WAL 共享账本\nturns.sqlite3 + turns.leases.sqlite3")]
+    WXS <--> DB
+
+    GW -->|按需 Unix Socket| SDK["musegadget@account.service\n官方 Meta Muse Gadget SDK"]
+    WXS -->|按需 Unix Socket| SDK
+
+    GW -.->|无特权隔离用户\nmuse-wake-account| WEB["muse_web_control.py\n零 Cookie / Token 外泄"]
+
+    SDK <-->|Noise XX 加密通道| VM["Meta Muse 云端 VM\n对话 · 侧会话 · 设备文件读写"]
+    WEB <-->|短期 Web Noise 会话| VM
+    WEB -->|sentinel /approvals| APPR["原生审批闭环\n仅此次允许 / 拒绝"]
+    WEB -->|daemon /computer/context| SCR["云端浏览器截图\n/screen 真机实测"]
+```
+
+---
+
+## 核心特性
+
+| 模块 | 能力说明 |
+| :--- | :--- |
+| **Telegram + 微信双渠道** | **Telegram** 支持多账号、超群/话题（Forum Topics）、Markdown→HTML 富文本渲染、代码块防劈断、群聊 0 唤醒上下文缓冲；**微信（iLink）** 支持无头扫码/PIN 登录、默认仅 owner 私聊、隔离侧会话、AES 加密 CDN 图片/视频/文件传输与 context token 失效补发。 |
+| **按需唤醒 + 空闲自动休眠** | 平时零 Muse 连接占用（空闲达到 `idle_timeout_sec` 自动停止 `musegadget@<account>`）；支持可选 **SDK 优先 Web Wake**，休眠云端 VM 实测 ~25 秒恢复就绪，每账号独立隔离 Linux 用户与 Chrome Profile，严格校验 `sha256(vm_id)` 绑定。 |
+| **Muse 原生审批卡片（可选开启）** | 实时解析 `approvals.snapshot` 与 `needs_approval`，严格白名单脱敏（屏蔽支付/结账敏感元数据），等待期间自动持有 `LEASE_APPROVAL_PENDING` 阻止误休眠；Telegram 支持不透明回调令牌卡片（`ma:<token>:a\|d`）与 SQLite `BEGIN IMMEDIATE` 原子单次消费 CAS（支付类禁止 Telegram 一键允许，仅允许拒绝）。 |
+| **云端浏览器真实截图（`/screen`）** | 通过无特权隔离 Web Worker 拉取 Muse 云端 VM 真实浏览器截图（真机实测 **1920×959 JPEG / SHA-256 逐字节吻合**），经纯标准库 magic bytes / 尺寸 / 像素炸弹校验后 `0600` 私有落盘，再通过 RFC 7578 multipart `sendPhoto` 投递至 Telegram。默认绝不唤醒休眠 VM，绝不用本地浏览器冒充。 |
+| **崩溃恢复与防重发账本** | 基于长连接 `subscribe_chat` 流式接收（彻底摆脱 300s/600s 截断），SQLite WAL 持久账本 + 跨进程租约（`wake`/`sleep`/`session`/`turn_submit`/`approval_pending`），支持 `kill -9` 重启续传与 `UNCERTAIN` 不确定态防盲目重发。 |
+| **默认安全加固** | 不开任何公网监听端口、per-account Fail-Closed ACL、强制 HTTPS + 禁用 3xx 重定向 + 日志 Token 自动脱敏、`0600` 配置与凭据、`O_NOFOLLOW` 防符号链接穿越、单账号与全局附件磁盘配额。 |
+
+---
 
 ## 两种部署模式对比
 
-| 特性 | **Mode 1：VM 内免服务器版（v2.1.0）** | **Mode 2：Gadget SDK 按需唤醒版（v3.2.0）** |
+| 维度 | **Mode 1：VM 内免服务器版（`v2.1.0`）** | **Mode 2：VPS 多账号按需唤醒网关（`v3.3.0`）** |
 | :--- | :--- | :--- |
-| **硬件/VPS 要求** | **零服务器**（直接跑在 Muse VM 内） | Linux VPS（单机或 A1+GCP 多机）+ 一次性蓝牙配对 [muse-gadget-sdk](https://github.com/facebookincubator/muse-gadget-sdk/tree/main/linux) |
-| **24 小时随叫随到** | 受限于 Muse 云端 VM 空闲自动休眠 | 网关常驻监听 Telegram，按需连接 SDK，可选 Web Wake |
-| **Muse 平时是否挂机** | VM 空闲时休眠 | **零常驻连接**（`musegadget@<account>.service` 空闲默认 10 分钟自动停止断开） |
-| **多账号托管** | 一账号一 VM | **每台 VPS 仅跑 1 个网关进程**统一托管本机所有 Bot |
-| **共享核心能力** | 状态机队列、三路零 Token 路由、审批防篡改、多媒体加固、`/conclude`、备份迁移 | 自动复用 `telegram_bot.py` 的 HTML 渲染与代码块分段、群聊 0 唤醒 Ambient Buffer、`/status` `/sleep` `/new` `/main` 与 `hindsight_sync.py` |
+| **硬件 / VPS 需求** | **零服务器**（直接运行在 Muse VM 内） | 任意 Linux VPS / 家服 + 一次性配对 [muse-gadget-sdk](https://github.com/facebookincubator/muse-gadget-sdk/tree/main/linux) |
+| **支持渠道** | Telegram | **Telegram + 微信（iLink）** |
+| **7×24 随时唤醒** | 受限于云端 VM 空闲休眠 | **网关常驻监听** + 按需拉起 SDK 与可选 Web Wake |
+| **多账号托管** | 一账号一 VM | **单台主机 1 个网关进程**统一托管本机所有账号 |
+| **跨小时长任务** | Hook 轮询 | **事件驱动 `subscribe_chat` + SQLite 断电/崩溃续传** |
+| **原生审批 & `/screen`** | 旧桥接审批 | **原生 `sentinel` 审批按钮闭环 + 云端浏览器真实截图** |
+
+---
 
 ## 快速开始
 
-### Mode 1：一句话让 Muse 自动部署（零服务器）
+### 方案 A — Mode 2：VPS 7×24 Telegram 按需唤醒网关（推荐）
 
-把下面这句话直接发给你的 Meta Muse：
+1. **安装仓库并配对官方 SDK**：将仓库部署至 `/opt/telegram-muse-bridge`，按 [facebookincubator/muse-gadget-sdk](https://github.com/facebookincubator/muse-gadget-sdk/tree/main/linux) 完成配对，并关闭 24 小时自启把启停权交给网关：
+   ```bash
+   sudo systemctl disable --now musegadget@<account>.service
+   ```
+2. **准备配置文件**（纯 Python 3.10+ 标准库，零第三方 `pip` 依赖）：
+   ```bash
+   sudo mkdir -p /etc/tg-muse-gateway && sudo chmod 0700 /etc/tg-muse-gateway
+   sudo cp /opt/telegram-muse-bridge/gadget-gateway/config.template.json /etc/tg-muse-gateway/config.json
+   sudo chmod 0600 /etc/tg-muse-gateway/config.json
+   # 填写 allowed_user_ids、bot_token、socket_path、systemd_unit
+   ```
+3. **安装并启动 systemd 服务**：
+   ```bash
+   sudo cp /opt/telegram-muse-bridge/gadget-gateway/tg-muse-gateway.service.template /etc/systemd/system/tg-muse-gateway.service
+   sudo systemctl daemon-reload && sudo systemctl enable --now tg-muse-gateway.service
+   ```
+   完整部署、Web Wake、原生审批与 `/screen` 配置指南见：**[`gadget-gateway/DEPLOY.md`](gadget-gateway/DEPLOY.md)**。
+
+### 方案 B — 叠加启用微信（iLink）渠道
+
+与 Telegram 共享同一 SQLite 账本（`/var/lib/tg-muse-gateway/turns.sqlite3`）与跨进程唤醒/休眠租约：
+
+```bash
+python3 -m venv /opt/wechat-muse-bridge/venv
+/opt/wechat-muse-bridge/venv/bin/pip install -r /opt/telegram-muse-bridge/wechat-bridge/requirements.txt
+# 参照 wechat-bridge/config.template.json 配置 /etc/wechat-muse-bridge/config.json
+/opt/wechat-muse-bridge/venv/bin/python /opt/telegram-muse-bridge/wechat-bridge/login.py \
+  --config /etc/wechat-muse-bridge/config.json --account <账号名>
+```
+完整指南见：**[`docs/wechat-integration/DEPLOYMENT.md`](docs/wechat-integration/DEPLOYMENT.md)**。
+
+### 方案 C — Mode 1：一句话让 Muse 自动部署（零服务器）
+
+直接把下面这句话发给你的 Meta Muse：
 
 ```text
 帮我用 https://github.com/z1010223zero-pixel/telegram-muse-bridge 把 Telegram 接入你，按仓库根目录的 AGENTS.md 自动完成部署。
 ```
 
-### Mode 2：VPS 多账号按需唤醒网关（v3.2.0）
+---
 
-详细单机/多机（如 A1 + GCP）部署步骤、真实 socket 路径检查与 4 步验收清单见 [`gadget-gateway/DEPLOY.md`](gadget-gateway/DEPLOY.md)。
+## 常用指令速查
 
-云端 VM 完全关闭时，可按账号启用 [Web Wake](gadget-gateway/DEPLOY.md#可选-web-wake)。支持独立 Chrome 持久化登录或静态 Cookie，默认关闭，仅在 SDK 连接延迟时运行。
+| 指令 | 是否唤醒 VM | 作用 |
+| :--- | :---: | :--- |
+| `/status` | 否 | 查看唤醒/休眠状态、当前会话与空闲休眠倒计时 |
+| `/sleep` | 否 | 立即休眠断开连接（有运行中任务或待处理原生审批时自动拦截） |
+| `/new` | 否 | 新建一个隔离侧会话（`UUIDv5`） |
+| `/main` | 否 | 切回 Muse 主对话 |
+| `/sessions` | 否 | 列出侧会话（`/use <序号>` 切换，`/rename <序号> <名称>` 命名） |
+| `/approvals` | 否 | 查询当前待处理原生审批并下发交互卡片*（需开启配置开关）* |
+| `/screen` | 否 | 抓取并发送当前 Muse 云端浏览器真实截图*（需开启配置开关）* |
 
-[实测记录](gadget-gateway/DEPLOY.md#休眠恢复验收记录2026-12-14) · 云端 VM 从 `SUSPENDED` 到 SDK 就绪用时 25.1 秒，约 30 秒收到完整回复。完全关机 `OFF` 尚未验证。
+---
 
-- 网关脚本：`gadget-gateway/tg_muse_ondemand_gateway.py`（纯 Python 标准库，零 `pip` 依赖）
-- 配置模板：`gadget-gateway/config.template.json`（默认适配 `musegadget@<account>.service` 与 `/run/musegadget-<account>/musegadget.sock`）
-- 服务模板：`gadget-gateway/tg-muse-gateway.service.template`
+## 自动化测试与验证
 
-## v3.0.5 侧会话闭环
-
-| 命令 | 作用 |
-| :--- | :--- |
-| `/sessions`（`/chats` `/list`） | 列出本机账本中的侧会话，标出当前所在 |
-| `/use <序号>`（`/switch`） | 切回指定侧会话，`0` = 主对话 |
-| `/rename <序号> <名称>` | 给侧会话命名 |
-
-会话记录持久化在 `state.json` 的 `sessions` 段，网关重启后自动恢复。受 Muse SDK 限制（无枚举会话接口），该列表只包含本网关接管后的会话，Muse App 里的老旁聊无法列出。
-
-## v3.0.5 文件投递
-
-Telegram 发来的 `document` / `audio` / `voice` / `video` 等会下载到网关所在机器（每账号一个子目录，单文件上限 20 MiB），网关再把绝对路径作为文字发给 Muse，由它用官方设备命令 `file.read`（64 KiB 分片续读）或 `system.run`（本机 bash）自行读取。不开公网端口、不用第三方图床，文件 24 小时后自动清理。
-
-## 自动化测试
+每次提交与 PR 均通过 GitHub Actions 全量 **312+ 项离线自动化测试**（涵盖状态机、并发 CAS、权限安全、故障注入与 Unix Socket 流式传输）：
 
 ```bash
 python3 -m pip install -r wechat-bridge/requirements.txt
-python3 -m unittest discover -s gadget-gateway/tests -v
-PYTHONPATH=gadget-gateway python3 -m unittest discover -s wechat-bridge/tests -v
-PYTHONPATH=gadget-gateway python3 -m unittest discover -s tests -v
+python3 -m compileall -q telegram-bridge gadget-gateway custom-connectors tests wechat-bridge
+PYTHONPATH=gadget-gateway python3 -m unittest discover -s gadget-gateway/tests -v   # 163 项网关/安全/审批/工件测试
+PYTHONPATH=gadget-gateway python3 -m unittest discover -s wechat-bridge/tests -v    # 110 项微信渠道测试
+PYTHONPATH=gadget-gateway python3 -m unittest discover -s tests -v                  # 39 项旧桥接测试
+PYTHONPATH=gadget-gateway python3 gadget-gateway/tests/test_turn_driver.py          # 生命周期与恢复校验
+PYTHONPATH=gadget-gateway python3 gadget-gateway/tests/test_socket_io.py            # NDJSON 流式与断连校验
 ```
 
-在 Linux 上使用 Python 3.11、Bash 和 `jq`。当前离线结果为 97 项网关、96 项微信和 39 项旧桥接测试通过（1 项依赖平台符号链接权限的测试跳过）。Mock 通过不代表真实账号验收。
+<details>
+<summary><strong>目录结构总览</strong></summary>
+
+```text
+.
+├── README.md                                  # 英文主页
+├── README_ZH.md                               # 简体中文主页（本文件）
+├── README_EN.md                               # Mode 1 详细参考文档
+├── AGENTS.md                                  # Mode 1 一句话自动部署指令
+├── CHANGELOG.md                               # 中英双语更新日志
+├── SECURITY.md                                # 安全模型与漏洞反馈策略
+├── CONTRIBUTING.md                            # 贡献指南
+├── gadget-gateway/                            # Mode 2：7×24 VPS 多账号按需唤醒网关
+│   ├── tg_muse_ondemand_gateway.py            # Telegram 多账号网关 + /approvals + /screen
+│   ├── muse_delivery.py                       # subscribe_chat 订阅、TurnView、SQLite WAL 账本
+│   ├── muse_turn_driver.py                    # 单回合编排：submit → stream → deliver → tail
+│   ├── runtime_lease.py                       # 跨进程 SQLite WAL 租约（wake/sleep/session/approval）
+│   ├── muse_native_approvals.py               # 原生审批白名单脱敏与状态机
+│   ├── muse_artifacts.py                      # 纯标准库图像校验、私有存储与幂等投递
+│   ├── muse_web_control.py                    # 无特权隔离 Web Noise Worker（零 Cookie 外泄）
+│   ├── muse_web_bridge.py                     # 网关到隔离 Worker 的纯标准库异步网桥
+│   ├── muse_profile.py / muse_web_wake.py     # 可选 SDK 优先 Web Wake
+│   └── tests/                                 # 163 项测试与 A–E 故障注入
+├── wechat-bridge/                             # Mode 2：无头微信 iLink 渠道
+│   ├── service.py / login.py / ilink_client.py / media.py / notifier.py / security.py
+│   └── tests/                                 # 110 项测试
+├── custom-connectors/custom.telegram-bot/     # 共享 Markdown→HTML 渲染与代码块防劈断
+├── telegram-bridge/ & hooks/                  # Mode 1：VM 内队列、三路零 Token 路由、Hindsight 同步
+└── docs/                                      # 研究报告、安全评审、微信集成与 Phase 2/3 设计文档
+```
+
+</details>
+
+---
+
+## 路线图
+
+- [x] **v3.0 – v3.2**：多账号按需唤醒 Gadget SDK 网关、事件驱动 `subscribe_chat`、SQLite 崩溃恢复、文件收件箱、SDK 优先 Web Wake
+- [x] **v3.3**：无头微信 iLink 渠道、跨进程 SQLite WAL 租约、Muse 原生审批观察与交互卡片、`/screen` 云端浏览器真实截图
+- [ ] **Phase 4（门禁推进）**：有界低帧率云端浏览器实时预览与独占式人工接管（需先完成暂停写锁实证）
+
+## 支持项目
+
+如果 **Telegram & WeChat Muse Bridge** 帮你把 Meta Muse 变成了 7×24 随叫随到的私人助理，欢迎在右上角点一颗 **Star ⭐**，让更多 Meta Muse 和自托管 AI 开发者看到这个项目！
+
+欢迎提 [Issue](https://github.com/z1010223zero-pixel/telegram-muse-bridge/issues) 反馈需求或提交 [Pull Request](CONTRIBUTING.md)。
 
 ## License
 
-MIT — 见 [LICENSE](LICENSE)。
+MIT — 详见 [LICENSE](LICENSE)。

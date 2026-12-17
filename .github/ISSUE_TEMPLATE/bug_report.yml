@@ -1,0 +1,47 @@
+name: Bug Report
+description: Report a bug in Mode 1 (In-VM), Mode 2 (Telegram Gateway), or WeChat iLink Bridge
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - Mode 2 — Telegram On-Demand Gateway (gadget-gateway)
+        - Mode 2 — WeChat iLink Channel (wechat-bridge)
+        - Mode 2 — Native Approvals / Cloud Browser (/approvals, /screen)
+        - Mode 1 — In-VM Bridge (telegram-bridge / hooks)
+        - Documentation / Deployment
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the issue clearly. Never paste real bot tokens, cookies, or credentials!
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Configure ...
+        2. Send message / command ...
+        3. Observe error ...
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      placeholder: "e.g. Ubuntu 24.04, Python 3.12, commit/tag v3.3.0"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Redacted logs
+      description: Paste sanitized journalctl / service logs (redact tokens, user IDs, and URLs).
+      render: shell
