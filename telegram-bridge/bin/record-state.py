@@ -25,6 +25,13 @@ from datetime import datetime, timedelta, timezone
 CST = timezone(timedelta(hours=8))
 
 
+def _normalize_chat_id(chat_id):
+    s = str(chat_id).strip()
+    if not s or not (s.isdigit() or (s.startswith("-") and s[1:].isdigit())):
+        raise ValueError(f"invalid integer chat_id: {chat_id!r}")
+    return int(s)
+
+
 def _normalize_thread_id(thread_id):
     if thread_id is None:
         return None
@@ -35,18 +42,20 @@ def _normalize_thread_id(thread_id):
 
 
 def state_path(state_dir, chat_id, thread_id=None):
+    cid = _normalize_chat_id(chat_id)
     tid = _normalize_thread_id(thread_id)
     if tid is not None:
-        return os.path.join(state_dir, f"{chat_id}-t{tid}.json")
-    return os.path.join(state_dir, f"{chat_id}.json")
+        return os.path.join(state_dir, f"{cid}-t{tid}.json")
+    return os.path.join(state_dir, f"{cid}.json")
 
 
 def transcript_path(state_dir, chat_id, thread_id=None):
+    cid = _normalize_chat_id(chat_id)
     tdir = os.path.join(os.path.dirname(state_dir), "transcripts")
     tid = _normalize_thread_id(thread_id)
     if tid is not None:
-        return os.path.join(tdir, f"{chat_id}-t{tid}.md")
-    return os.path.join(tdir, f"{chat_id}.md")
+        return os.path.join(tdir, f"{cid}-t{tid}.md")
+    return os.path.join(tdir, f"{cid}.md")
 
 
 TRANSCRIPT_MAX_BYTES = 512 * 1024
@@ -201,9 +210,14 @@ def main():
     state_dir = args.state_dir or os.path.join(base_dir, "state")
     config_path = args.config or os.path.join(base_dir, "config.json")
 
+    try:
+        cid = _normalize_chat_id(args.chat_id)
+    except ValueError as exc:
+        ap.error(str(exc))
+    args.chat_id = str(cid)
     tid = _normalize_thread_id(args.thread_id)
-    path = state_path(state_dir, args.chat_id, tid)
-    tpath = transcript_path(state_dir, args.chat_id, tid)
+    path = state_path(state_dir, cid, tid)
+    tpath = transcript_path(state_dir, cid, tid)
 
     if args.tail_transcript > 0:
         if not os.path.isfile(tpath):

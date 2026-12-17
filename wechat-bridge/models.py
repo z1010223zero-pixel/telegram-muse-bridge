@@ -295,6 +295,7 @@ class GetUpdatesResult:
     msgs: tuple[ILinkMessage, ...] = ()
     get_updates_buf: str = ""
     longpolling_timeout_ms: int = 35_000
+    timed_out: bool = False
 
 
 class SendStatus(StrEnum):

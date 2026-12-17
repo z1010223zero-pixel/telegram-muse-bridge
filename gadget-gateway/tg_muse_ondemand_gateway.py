@@ -3365,6 +3365,8 @@ class Gateway:
                                     )
 
                             await rt.ensure_awake()
+                            if rt.hub is not None:
+                                rt.hub.notify_awake()
                             rt.last_active_at = time.monotonic()
 
                             wake_progress_stop.set()
@@ -3957,6 +3959,12 @@ class Gateway:
                     self.store.recover_stuck_native_approvals()
                 except Exception:
                     log.debug("approval recovery error (ignored)", exc_info=True)
+                for rt in self.runtimes:
+                    if rt.hub is not None:
+                        try:
+                            await rt.hub.prune_idle(idle_sec=float(rt.cfg.idle_timeout_sec))
+                        except Exception:
+                            log.debug("idle subscription prune error (ignored)", exc_info=True)
             for rt in self.runtimes:
                 if rt.in_flight > 0:
                     continue
@@ -3972,8 +3980,9 @@ class Gateway:
                 ):
                     rt.last_active_at = now
                     continue
-                if rt.awake and rt.last_active_at > 0 and (now - rt.last_active_at) >= rt.cfg.idle_timeout_sec:
-                    await rt.sleep_now(reason=f"idle {rt.cfg.idle_timeout_sec}s")
+                if rt.last_active_at > 0 and (now - rt.last_active_at) >= rt.cfg.idle_timeout_sec:
+                    if rt.awake or await rt.is_service_active():
+                        await rt.sleep_now(reason=f"idle {rt.cfg.idle_timeout_sec}s")
 
     async def _resume_open_turns(self) -> None:
         """Reattach to turns that were still running when the gateway stopped.

@@ -180,7 +180,7 @@ touch_heartbeat() {
   fi
   local last_ok="$prev_ok"
   if [[ "$ok_flag" == "1" ]]; then last_ok="$now_hb"; fi
-  printf '{"ts": %s, "beat_at": %s, "last_ok_at": %s}' "$now_hb" "$now_hb" "$last_ok" > "$HEARTBEAT.tmp.$$" && mv "$HEARTBEAT.tmp.$$" "$HEARTBEAT"
+  printf '{"ts": %s, "beat_at": %s, "last_ok_at": %s}' "$last_ok" "$now_hb" "$last_ok" > "$HEARTBEAT.tmp.$$" && mv "$HEARTBEAT.tmp.$$" "$HEARTBEAT"
   chmod 600 "$HEARTBEAT" 2>/dev/null || true
 }
 

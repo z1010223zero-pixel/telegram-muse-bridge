@@ -22,7 +22,16 @@ from wechat_bridge.context_store import ContextTokenStore
 from wechat_bridge.ilink_client import ILinkClient, ILinkClientConfig
 from wechat_bridge.login import LoginError, run_login
 from wechat_bridge.media import MediaError, WeChatMediaManager, _encrypt_aes_ecb
-from wechat_bridge.models import Credentials, ILinkMessage, MessageItem, QRCode, QRStatus, QRStatusValue
+from wechat_bridge.models import (
+    Credentials,
+    ILinkMessage,
+    MessageItem,
+    QRCode,
+    QRStatus,
+    QRStatusValue,
+    SendResult,
+    SendStatus,
+)
 from wechat_bridge.notifier import OutboundDeliveryManager, WeChatNotifier
 from wechat_bridge.quote_cache import QuoteCache
 from wechat_bridge.security import CredentialStore
@@ -445,6 +454,99 @@ class SessionAlertAndServiceIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(tracker.note_poll_error(now=6500))
             self.assertEqual(tracker.note_poll_error(now=6600), "poll_failing")
             self.assertEqual(tracker.note_poll_ok(now=6700), "recovered")
+
+    async def test_get_updates_timeout_sets_timed_out_and_send_429_is_not_rejected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            store = CredentialStore(temp)
+            store.save(Credentials("bot-secret", "bot-1", "user-1", BASE))
+
+            def handler(request: httpx.Request) -> httpx.Response:
+                if request.url.path.endswith("/getupdates"):
+                    raise httpx.ReadTimeout("simulated silent timeout")
+                if request.url.path.endswith("/sendmessage"):
+                    return httpx.Response(429, json={"ret": -1, "errmsg": "rate limited"})
+                return httpx.Response(200, json={"ret": 0})
+
+            transport = httpx.MockTransport(handler)
+            cfg = ILinkClientConfig(resolver=_public_resolver)
+            async with ILinkClient(cfg, transport=transport, credential_store=store) as client:
+                poll_res = await client.get_updates("cur1", retries=0)
+                self.assertTrue(poll_res.timed_out)
+                self.assertEqual(poll_res.get_updates_buf, "cur1")
+
+                send_res = await client.send_text("u1", "hi", context_token="ctx-1")
+                self.assertEqual(send_res.status, SendStatus.UNCERTAIN)
+
+    async def test_outbox_minus_14_marks_pending_refresh_and_fair_per_account_sweep(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            tstore = TaskStore(root / "turns.sqlite3")
+            ctx = ContextTokenStore(root / "ctx.json")
+            ctx.set("acct-a", "u-a", "tok-a")
+            ctx.set("acct-b", "u-b", "tok-b")
+
+            class _FakeClient:
+                def __init__(self, status: SendStatus) -> None:
+                    self.status = status
+                    self.calls: list[str] = []
+
+                async def send_text(self, to_user_id: str, text: str, **kw) -> SendResult:
+                    self.calls.append(text)
+                    return SendResult(self.status, "cid-1", message_id="mid-1")
+
+            client_a = _FakeClient(SendStatus.SESSION_EXPIRED)
+            client_b = _FakeClient(SendStatus.DELIVERED)
+            outbox = OutboundDeliveryManager(
+                store=tstore,
+                clients={"acct-a": client_a, "acct-b": client_b},
+                context_tokens=ctx,
+                context_accounts={"acct-a": "acct-a", "acct-b": "acct-b"},
+            )
+            try:
+                # Account A hits -14: MUST stay pending_refresh (NOT terminal rejected!)
+                ok_a = await outbox.publish(
+                    account="acct-a",
+                    destination="u-a",
+                    text="preserve me across -14",
+                    turn_id=None,
+                    muse_msg_id=None,
+                    idempotency_key="k-a-0",
+                )
+                self.assertFalse(ok_a)
+                rows_a = tstore.pending_outbound_deliveries(
+                    limit=10, channel="wechat", account="acct-a", statuses=("pending_refresh",)
+                )
+                self.assertEqual(len(rows_a), 1)
+                self.assertIn("-14", rows_a[0]["last_error"])
+
+                # Flood Account A with 110 pending_refresh rows, add 1 pending row on Account B
+                for i in range(1, 111):
+                    tstore.record_outbound_delivery(
+                        channel="wechat",
+                        account="acct-a",
+                        destination="u-a",
+                        idempotency_key=f"k-a-{i}:0:h{i}",
+                        chunk_index=0,
+                        payload_text=f"flood {i}",
+                        status="pending_refresh",
+                    )
+                tstore.record_outbound_delivery(
+                    channel="wechat",
+                    account="acct-b",
+                    destination="u-b",
+                    idempotency_key="k-b-1:0:hb1",
+                    chunk_index=0,
+                    payload_text="deliver acct-b fairly",
+                    status="pending",
+                )
+                # Run one outbox sweep pass; Account B MUST be delivered despite Account A flood
+                runner = asyncio.create_task(outbox.run())
+                await asyncio.sleep(0.15)
+                outbox.close()
+                await runner
+                self.assertEqual(client_b.calls, ["deliver acct-b fairly"])
+            finally:
+                tstore.close()
 
     async def test_service_voice_transcription_quote_context_and_typing_lifecycle(self):
         with tempfile.TemporaryDirectory() as temp:

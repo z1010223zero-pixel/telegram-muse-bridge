@@ -450,7 +450,7 @@ class ILinkClient:
                 if exc.kind == "session_expired":
                     raise
                 if exc.kind == "timeout":
-                    return GetUpdatesResult((), get_updates_buf, timeout_ms)
+                    return GetUpdatesResult((), get_updates_buf, timeout_ms, timed_out=True)
                 if not exc.retryable or attempt >= retries:
                     raise
                 LOG.warning("getUpdates transient error; retrying")
@@ -629,7 +629,9 @@ class ILinkClient:
                 elif code == -2:
                     status = SendStatus.PENDING_REFRESH
                 elif exc.kind == "api_error" or (
-                    exc.status_code is not None and 400 <= exc.status_code < 500
+                    exc.status_code is not None
+                    and 400 <= exc.status_code < 500
+                    and exc.status_code not in (408, 429)
                 ):
                     status = SendStatus.REJECTED
                 else:
