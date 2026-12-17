@@ -29,6 +29,7 @@ if __package__ in (None, ""):
 import httpx
 
 from channel_models import InboundEventStatus
+from muse_artifacts import ArtifactStore
 from muse_delivery import (
     STATE_APPROVAL_CONFIRMED,
     STATE_APPROVAL_DENIED,
@@ -40,13 +41,19 @@ from muse_delivery import (
 )
 from muse_native_approvals import format_approval_notice
 from muse_turn_driver import TurnDriver
-from muse_web_bridge import list_native_approvals, submit_native_approval
+from muse_web_bridge import (
+    capture_browser_screenshot,
+    list_native_approvals,
+    submit_native_approval,
+)
 from runtime_lease import (
     DEFAULT_SESSION_LEASE_TTL_SEC,
     DEFAULT_TURN_SUBMIT_LEASE_TTL_SEC,
     LEASE_APPROVAL_PENDING,
+    LEASE_BROWSER_SESSION,
     LEASE_SESSION,
     LEASE_TURN_SUBMIT,
+    LeaseTimeoutError,
     RuntimeLeaseStore,
     SESSION_CONFLICTING_KINDS,
     TURN_SUBMIT_CONFLICTING_KINDS,
@@ -307,6 +314,8 @@ class WeChatService:
         state_dir = Path(self.cfg.state_file).parent
         self.context_tokens = ContextTokenStore(state_dir)
         self.quote_cache = QuoteCache(state_dir)
+        self.artifact_store = ArtifactStore(Path(self.cfg.inbox_dir) / "_artifacts")
+        ensure_private_directory(self.artifact_store.root)
         seen_tokens: set[str] = set()
         seen_bot_ids: set[str] = set()
         for account in self.cfg.accounts:
@@ -377,7 +386,10 @@ class WeChatService:
                     client,
                     DEFAULT_CDN_BASE_URL,
                     max_bytes=self.cfg.inbox_max_bytes,
-                    allowed_upload_roots=(Path(self.cfg.inbox_dir) / account.name,),
+                    allowed_upload_roots=(
+                        Path(self.cfg.inbox_dir) / account.name,
+                        self.artifact_store.root,
+                    ),
                     account_quota_bytes=self.cfg.inbox_account_quota_bytes,
                     global_quota_bytes=self.cfg.inbox_global_quota_bytes,
                     quota_root=Path(self.cfg.inbox_dir),
@@ -500,6 +512,11 @@ class WeChatService:
                             path.unlink()
                 except OSError:
                     log.warning("[%s] inbox cleanup failed", runtime.cfg.name)
+            try:
+                if getattr(self, "artifact_store", None) is not None:
+                    self.artifact_store.cleanup_expired()
+            except Exception:
+                log.warning("artifact cleanup failed", exc_info=True)
             try:
                 await asyncio.wait_for(self.stop_event.wait(), INBOX_CLEANUP_SECONDS)
             except TimeoutError:
@@ -938,10 +955,23 @@ class WeChatService:
             return await self._cmd_decide_approval(
                 runtime, user_id=user_id, decision=decision, query=args.strip()
             )
+        if command == "/screen":
+            task_arg = args.strip().split()[0] if args.strip() else None
+            return await self._cmd_screen(
+                runtime,
+                user_id=user_id,
+                event_id=str(payload["event_id"]),
+                task_arg=task_arg,
+            )
         return (
             "可用命令：/status、/new、/sessions、/use <n>、/rename <n> <名称>、"
-            "/approvals、/approve [短码]、/deny [短码]、/sleep、/main"
+            "/screen [task_id]、/approvals、/approve [短码]、/deny [短码]、/sleep、/main"
         )
+
+    def _browser_screenshots_enabled(self, runtime: WeChatRuntime) -> bool:
+        if runtime.cfg.enable_browser_screenshots is not None:
+            return bool(runtime.cfg.enable_browser_screenshots)
+        return bool(self.cfg.enable_browser_screenshots)
 
     def _notify_approvals_enabled(self, runtime: WeChatRuntime) -> bool:
         if runtime.cfg.notify_native_approvals is not None:
@@ -1173,6 +1203,95 @@ class WeChatService:
         if outcome == "rejected":
             return f"⚠️ Muse 端拒绝了该审批提交（{code or 'rejected'}），请先发 /approvals 刷新。"
         return f"⚠️ 提交审批结果未知（{code or outcome}），请到 Muse App/Web 核对。"
+
+    async def _cmd_screen(
+        self,
+        runtime: WeChatRuntime,
+        *,
+        user_id: str,
+        event_id: str,
+        task_arg: str | None = None,
+    ) -> str:
+        assert self.store is not None
+        assert self.sessions is not None
+        assert self.outbox is not None
+        if not self._browser_screenshots_enabled(runtime):
+            return "当前未启用云端浏览器截图（enable_browser_screenshots=false）。"
+        if not runtime.cfg.web_wake_profile or not runtime.cfg.web_wake_vm_sha256:
+            return "⚠️ 当前账号未配置隔离 Web Profile，无法获取云端浏览器截图。"
+        account = runtime.cfg.muse_account
+        session_id = self.sessions.resolve(runtime.cfg.name, user_id)
+        turn_tag = f"screen-{int(time.time())}-{event_id[:12]}"
+        extra_kw = (
+            {"worker_python": self.cfg.web_control_python}
+            if self.cfg.web_control_python
+            else {}
+        )
+        lease_store = runtime.rt.lease_store or self.lease_store
+        try:
+            async with AsyncExitStack() as stack:
+                if lease_store is not None:
+                    await stack.enter_async_context(
+                        lease_store.hold_lease(
+                            f"{account}:browser",
+                            LEASE_BROWSER_SESSION,
+                            account=account,
+                            channel="wechat",
+                            ttl_sec=60.0,
+                            wait_timeout_sec=15.0,
+                            conflict_kinds=SESSION_CONFLICTING_KINDS,
+                            metadata={"op": "screen", "task_id": task_arg or ""},
+                        )
+                    )
+                artifact, meta = await capture_browser_screenshot(
+                    account,
+                    runtime.cfg.web_wake_profile,
+                    runtime.cfg.web_wake_vm_sha256,
+                    artifact_store=self.artifact_store,
+                    channel="wechat",
+                    turn_id=turn_tag,
+                    session_id=session_id,
+                    task_id=task_arg,
+                    **extra_kw,
+                )
+        except LeaseTimeoutError:
+            return "⏳ 当前账号已有其他实时预览或截图正在占用浏览器会话，请稍后再试。"
+        if artifact is None:
+            code = str(meta.get("code") or "unavailable")
+            avail = meta.get("available_tasks") or []
+            if code == "vm_sleeping":
+                return "💤 Muse VM 当前处于休眠状态（/screen 默认不唤醒休眠 VM）。"
+            if code == "no_active_browser_task":
+                return "🌐 当前没有活跃的 Muse 云端浏览器任务画面。"
+            if code == "session_task_not_found":
+                return "⚠️ 当前微信会话下未找到对应的云端浏览器任务，已拒绝跨会话回退。"
+            if code == "task_not_found":
+                avail_text = f"\n当前可用任务：{', '.join(avail[:5])}" if avail else ""
+                return f"⚠️ 未找到指定的浏览器任务 `{task_arg}`，已拒绝回退到其他任务。{avail_text}"
+            if code == "ambiguous_browser_tasks":
+                avail_text = "\n".join(f"• /screen {tid}" for tid in avail[:5])
+                return f"🔀 当前存在多个云端浏览器任务，请显式指定任务 ID：\n{avail_text}"
+            return f"⚠️ 暂未获取到云端浏览器截图（{code}）。"
+
+        sent = await self.outbox.publish_image(
+            account=account,
+            destination=user_id,
+            path=str(artifact.private_path),
+            text="",
+            turn_id=None,
+            muse_msg_id=None,
+            idempotency_key=f"screen:{event_id}",
+        )
+        if not sent:
+            return "⚠️ 云端浏览器截图已抓取，但上传微信失败，请稍后重试。"
+        lines = [f"🖥 Muse「{account}」云端浏览器截图（{artifact.width}×{artifact.height}）"]
+        title = str(meta.get("page_title") or "").strip()
+        domain = str(meta.get("domain") or "").strip()
+        if title:
+            lines.append(f"页面：{title[:120]}")
+        if domain:
+            lines.append(f"域名：{domain[:120]}")
+        return "\n".join(lines)
 
     async def _process_batch(
         self, runtime: WeChatRuntime, items: list[dict[str, Any]]

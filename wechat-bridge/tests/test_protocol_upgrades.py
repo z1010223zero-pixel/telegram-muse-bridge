@@ -765,6 +765,112 @@ class SessionAlertAndServiceIntegrationTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await service.shutdown()
 
+    async def test_wechat_screen_command_fail_closed_and_image_delivery(self):
+        from muse_artifacts import ArtifactRecord
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cred_dir = root / "creds"
+            CredentialStore(cred_dir / "alice").save(
+                Credentials("bot-secret", "bot-1", "owner-1", BASE)
+            )
+            # 1) Default fail-closed when enable_browser_screenshots=False
+            cfg_off = WeChatGatewayConfig(
+                turn_db=str(root / "turns_off.sqlite3"),
+                state_file=str(root / "state_off.json"),
+                credential_dir=str(cred_dir),
+                inbox_dir=str(root / "inbox_off"),
+                accounts=(
+                    WeChatAccountConfig(
+                        name="alice",
+                        muse_account="muse-alice",
+                        socket_path=str(root / "muse.sock"),
+                        systemd_unit="muse.service",
+                        web_wake_profile="muse-wake-demo",
+                        web_wake_vm_sha256="a" * 64,
+                    ),
+                ),
+            )
+            svc_off = WeChatService(
+                cfg_off,
+                transports={"alice": httpx.MockTransport(lambda req: httpx.Response(200, json={"ret": 0}))},
+            )
+            svc_off.initialize()
+            try:
+                rt_off = svc_off.runtimes["muse-alice"]
+                msg_off = await svc_off._handle_command(
+                    rt_off, {"from_user_id": "owner-1", "text": "/screen", "event_id": "s0"}
+                )
+                self.assertIn("enable_browser_screenshots=false", msg_off)
+            finally:
+                await svc_off.shutdown()
+
+            # 2) Enabled: captures session-scoped screenshot and publishes image via outbox
+            cfg_on = WeChatGatewayConfig(
+                turn_db=str(root / "turns_on.sqlite3"),
+                state_file=str(root / "state_on.json"),
+                credential_dir=str(cred_dir),
+                inbox_dir=str(root / "inbox_on"),
+                enable_browser_screenshots=True,
+                accounts=(
+                    WeChatAccountConfig(
+                        name="alice",
+                        muse_account="muse-alice",
+                        socket_path=str(root / "muse.sock"),
+                        systemd_unit="muse.service",
+                        web_wake_profile="muse-wake-demo",
+                        web_wake_vm_sha256="a" * 64,
+                    ),
+                ),
+            )
+            svc_on = WeChatService(
+                cfg_on,
+                transports={"alice": httpx.MockTransport(lambda req: httpx.Response(200, json={"ret": 0}))},
+            )
+            svc_on.initialize()
+            try:
+                rt_on = svc_on.runtimes["muse-alice"]
+                fake_img = svc_on.artifact_store.root / "shot.png"
+                fake_img.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+                fake_rec = ArtifactRecord(
+                    account="muse-alice",
+                    channel="wechat",
+                    turn_id="screen-1",
+                    session_id=svc_on.sessions.resolve("alice", "owner-1"),
+                    native_artifact_id="act-1",
+                    kind="browser_screenshot",
+                    private_path=fake_img,
+                    sha256="b" * 64,
+                    mime="image/png",
+                    byte_size=40,
+                    width=1280,
+                    height=800,
+                    created_at=1.0,
+                    expires_at=9999999999.0,
+                )
+                capture_calls: list[dict] = []
+
+                async def _fake_capture(account, profile, sha, **kwargs):
+                    capture_calls.append({"account": account, "session_id": kwargs.get("session_id"), "task_id": kwargs.get("task_id")})
+                    return fake_rec, {"page_title": "Deals - Clocks", "domain": "elpisz.com"}
+
+                svc_on.outbox.publish_image = AsyncMock(return_value=True)
+                with patch("wechat_bridge.service.capture_browser_screenshot", new=_fake_capture):
+                    resp = await svc_on._handle_command(
+                        rt_on, {"from_user_id": "owner-1", "text": "/screen task-9", "event_id": "s1"}
+                    )
+                self.assertIn("1280×800", resp)
+                self.assertIn("Deals - Clocks", resp)
+                self.assertIn("elpisz.com", resp)
+                self.assertEqual(capture_calls[0]["task_id"], "task-9")
+                self.assertEqual(
+                    capture_calls[0]["session_id"],
+                    svc_on.sessions.resolve("alice", "owner-1"),
+                )
+                svc_on.outbox.publish_image.assert_awaited_once()
+            finally:
+                await svc_on.shutdown()
+
     async def test_service_voice_transcription_quote_context_and_typing_lifecycle(self):
         with tempfile.TemporaryDirectory() as temp:
             cred_dir = Path(temp) / "creds"
