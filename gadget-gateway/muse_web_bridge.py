@@ -229,6 +229,7 @@ async def capture_browser_screenshot(
     action_id: str | None = None,
     if_none_match_sha256: str | None = None,
     include_task_lease: bool = False,
+    allow_default_fallback: bool = False,
     timeout_sec: float = 45.0,
     worker_python: str | None = None,
 ) -> tuple[ArtifactRecord | None, dict[str, Any]]:
@@ -249,6 +250,8 @@ async def capture_browser_screenshot(
             args.extend(["--if-none-match-sha256", digest])
     if include_task_lease:
         args.append("--include-task-lease")
+    if allow_default_fallback:
+        args.append("--allow-default-session-fallback")
 
     res = await _run_worker(
         account=account,

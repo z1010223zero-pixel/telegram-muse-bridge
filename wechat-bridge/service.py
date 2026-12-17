@@ -1252,13 +1252,27 @@ class WeChatService:
                     turn_id=turn_tag,
                     session_id=session_id,
                     task_id=task_arg,
+                    allow_default_fallback=True,
                     **extra_kw,
                 )
         except LeaseTimeoutError:
             return "⏳ 当前账号已有其他实时预览或截图正在占用浏览器会话，请稍后再试。"
         if artifact is None:
             code = str(meta.get("code") or "unavailable")
-            avail = meta.get("available_tasks") or []
+            details = meta.get("available_task_details")
+            task_lines: list[str] = []
+            if isinstance(details, list) and details:
+                for item in details[:5]:
+                    if not isinstance(item, dict) or not item.get("task_id"):
+                        continue
+                    tid = str(item["task_id"])
+                    tags = [t for t in (str(item.get("domain") or "").strip(), str(item.get("task_status") or "").strip()) if t]
+                    suffix = f"（{' · '.join(tags)}）" if tags else ""
+                    task_lines.append(f"• /screen {tid}{suffix}")
+            if not task_lines:
+                avail = meta.get("available_tasks") or []
+                task_lines = [f"• /screen {tid}" for tid in avail[:5]]
+            avail_block = "\n".join(task_lines)
             if code == "vm_sleeping":
                 return "💤 Muse VM 当前处于休眠状态（/screen 默认不唤醒休眠 VM）。"
             if code == "no_active_browser_task":
@@ -1266,11 +1280,9 @@ class WeChatService:
             if code == "session_task_not_found":
                 return "⚠️ 当前微信会话下未找到对应的云端浏览器任务，已拒绝跨会话回退。"
             if code == "task_not_found":
-                avail_text = f"\n当前可用任务：{', '.join(avail[:5])}" if avail else ""
-                return f"⚠️ 未找到指定的浏览器任务 `{task_arg}`，已拒绝回退到其他任务。{avail_text}"
+                return f"⚠️ 未找到指定的浏览器任务 `{task_arg}`，已拒绝回退到其他任务。" + (f"\n当前可用任务：\n{avail_block}" if avail_block else "")
             if code == "ambiguous_browser_tasks":
-                avail_text = "\n".join(f"• /screen {tid}" for tid in avail[:5])
-                return f"🔀 当前存在多个云端浏览器任务，请显式指定任务 ID：\n{avail_text}"
+                return f"🔀 当前存在多个云端浏览器任务，请显式指定任务 ID：\n{avail_block}"
             return f"⚠️ 暂未获取到云端浏览器截图（{code}）。"
 
         sent = await self.outbox.publish_image(
