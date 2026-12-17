@@ -1179,7 +1179,7 @@ class TelegramClient:
         text: str,
         *,
         reply_markup: dict[str, Any] | None = None,
-    ) -> None:
+    ) -> bool:
         payload: dict[str, Any] = {
             "chat_id": chat_id,
             "message_id": message_id,
@@ -1190,8 +1190,20 @@ class TelegramClient:
             payload["reply_markup"] = reply_markup
         try:
             await self.call("editMessageText", payload, timeout=10.0)
-        except Exception:
-            pass
+            return True
+        except Exception as exc:
+            err = str(exc).lower()
+            if any(
+                marker in err
+                for marker in (
+                    "message is not modified",
+                    "message to edit not found",
+                    "message can't be edited",
+                )
+            ):
+                return True
+            log.debug("editMessageText failed: %s", str(exc)[:160])
+            return False
 
     async def answer_callback_query(
         self, callback_query_id: str, text: str | None = None, show_alert: bool = False
@@ -2367,7 +2379,7 @@ class Gateway:
                 exp_ms = rec.get("expires_at_ms")
                 exp_sec = (float(exp_ms) / 1000.0) if isinstance(exp_ms, (int, float)) and exp_ms > 0 else None
                 summary = format_approval_notice(rec, account=rt.cfg.name)
-                _row, created, raw_token = self.store.upsert_native_approval(
+                row, created, raw_token = self.store.upsert_native_approval(
                     account=rt.cfg.name,
                     native_approval_id=aid,
                     request_hash=rhash,
@@ -2377,6 +2389,7 @@ class Gateway:
                     session_id=session_id,
                     expires_at=exp_sec,
                     is_sensitive_payment=bool(rec.get("is_sensitive_payment")),
+                    rotate_token=True,
                 )
                 if created and raw_token:
                     card_text, markup = format_native_approval_card(
@@ -2397,13 +2410,24 @@ class Gateway:
                         raise
                     msg_id = sent.get("message_id") if isinstance(sent, dict) else None
                     if isinstance(msg_id, int):
-                        self.store.bind_native_approval_card(
+                        bound = self.store.bind_native_approval_card(
                             rt.cfg.name,
                             aid,
                             chat_id=chat_id,
                             thread_id=thread_id,
                             message_id=msg_id,
+                            expected_callback_token_hash=str(row["callback_token_hash"]),
                         )
+                        if not bound:
+                            log.warning(
+                                "[%s] approval card bind rejected (token rotated or already bound) for %s; clearing orphaned keyboard",
+                                rt.cfg.name,
+                                aid[:16],
+                            )
+                            try:
+                                await rt.tg.clear_inline_keyboard(chat_id, msg_id)
+                            except Exception:
+                                pass
                     else:
                         self.store.record_native_approval_card_failure(
                             rt.cfg.name, aid, "telegram_missing_message_id"
@@ -2847,20 +2871,42 @@ class Gateway:
                     thread_id=thread_id,
                 )
                 return True
-            async with self.lease_store.hold_lease(
-                f"{rt.cfg.name}:approvals:list",
-                LEASE_APPROVAL_PENDING,
-                account=rt.cfg.name,
-                channel="telegram",
-                ttl_sec=60.0,
-                wait_timeout_sec=15.0,
-                conflict_kinds=SESSION_CONFLICTING_KINDS,
-                metadata={"op": "list_approvals"},
-            ):
-                extra_kw = {"worker_python": self.cfg.web_control_python} if self.cfg.web_control_python else {}
-                res = await self._list_native_approvals(
-                    rt.cfg.name, rt.cfg.web_wake_profile, rt.cfg.web_wake_vm_sha256, **extra_kw
+            try:
+                async with self.lease_store.hold_lease(
+                    f"{rt.cfg.name}:approvals:list",
+                    LEASE_APPROVAL_PENDING,
+                    account=rt.cfg.name,
+                    channel="telegram",
+                    ttl_sec=60.0,
+                    wait_timeout_sec=15.0,
+                    conflict_kinds=SESSION_CONFLICTING_KINDS,
+                    metadata={"op": "list_approvals"},
+                ):
+                    extra_kw = {"worker_python": self.cfg.web_control_python} if self.cfg.web_control_python else {}
+                    res = await self._list_native_approvals(
+                        rt.cfg.name, rt.cfg.web_wake_profile, rt.cfg.web_wake_vm_sha256, **extra_kw
+                    )
+            except LeaseTimeoutError:
+                await rt.tg.send_message(
+                    chat_id,
+                    "⏳ 当前账号正在处理其他审批或休眠切换，请稍后再试。",
+                    reply_to_message_id=reply_to,
+                    thread_id=thread_id,
                 )
+                return True
+            except (PermissionError, FileNotFoundError) as exc:
+                log.warning(
+                    "[%s] /approvals local Web Control error: %s",
+                    rt.cfg.name,
+                    type(exc).__name__,
+                )
+                await rt.tg.send_message(
+                    chat_id,
+                    f"⚠️ 本地 Web Control 执行失败（{type(exc).__name__}），请检查服务权限或 web_control_python 配置。",
+                    reply_to_message_id=reply_to,
+                    thread_id=thread_id,
+                )
+                return True
             if not res.get("ok"):
                 code = str(res.get("code") or "unavailable")
                 msg_text = (
@@ -3620,78 +3666,107 @@ class Gateway:
             self._confirm_update(rt.cfg.name, upd_id)
             return
 
-        rec, status_code = self.store.claim_native_approval_decision(
-            account=rt.cfg.name,
-            callback_token=callback_token,
-            chat_id=chat_id,
-            thread_id=thread_id,
-            message_id=msg_id,
-            decision=decision,
-            actor_id=actor if actor is not None else "unknown",
-        )
-        self._confirm_update(rt.cfg.name, upd_id)
-
-        if status_code != "claimed" or rec is None:
-            reason_map = {
-                "not_found": "未找到对应的审批记录或已失效",
-                "chat_mismatch": "审批卡片与当前会话不匹配",
-                "thread_mismatch": "审批卡片与当前话题不匹配",
-                "message_mismatch": "审批卡片消息不匹配",
-                "payment_allow_blocked": "支付类审批不允许在 Telegram 一键允许，请在 Muse 官方端处理",
-                "expired": "该审批请求已过期",
-            }
-            notice = reason_map.get(status_code, f"该审批已处理或正在处理（{status_code}）")
-            await rt.tg.answer_callback_query(cq_id, notice, show_alert=True)
-            if status_code in ("expired",) or status_code.startswith("already_"):
-                if msg_id is not None:
-                    await rt.tg.clear_inline_keyboard(chat_id, msg_id)
-            return
-
-        await rt.tg.answer_callback_query(
-            cq_id,
-            "⏳ 正在向 Muse 提交允许…" if decision == "allow_once" else "⏳ 正在向 Muse 提交拒绝…",
-        )
-        if msg_id is not None:
-            await rt.tg.clear_inline_keyboard(chat_id, msg_id)
-
-        native_id = str(rec["native_approval_id"])
-        expected_hash = str(rec.get("request_hash") or "")
-        extra_kw = {"worker_python": self.cfg.web_control_python} if self.cfg.web_control_python else {}
         try:
             async with self.lease_store.hold_lease(
-                f"{rt.cfg.name}:approval:{native_id}",
+                f"{rt.cfg.name}:approvals",
                 LEASE_APPROVAL_PENDING,
                 account=rt.cfg.name,
                 channel="telegram",
                 ttl_sec=60.0,
                 wait_timeout_sec=15.0,
                 conflict_kinds=SESSION_CONFLICTING_KINDS,
-                metadata={"op": "decide_approval", "approval_id": native_id},
+                metadata={"op": "decide_approval"},
             ):
-                result = await self._submit_native_approval(
-                    rt.cfg.name,
-                    rt.cfg.web_wake_profile,
-                    rt.cfg.web_wake_vm_sha256,
-                    native_id,
-                    decision,
-                    expected_request_hash=expected_hash,
-                    **extra_kw,
+                rec, status_code = self.store.claim_native_approval_decision(
+                    account=rt.cfg.name,
+                    callback_token=callback_token,
+                    chat_id=chat_id,
+                    thread_id=thread_id,
+                    message_id=msg_id,
+                    decision=decision,
+                    actor_id=actor if actor is not None else "unknown",
                 )
-            outcome = str(result.get("outcome") or "unknown")
-            remote_status = str(result.get("remote_status") or "")
-            err = str(result.get("code") or "")
-        except Exception as exc:
-            outcome = "unknown"
-            remote_status = ""
-            err = type(exc).__name__
+                self._confirm_update(rt.cfg.name, upd_id)
 
-        final_row = self.store.finalize_native_approval_decision(
-            rt.cfg.name,
-            native_id,
-            outcome=outcome,
-            remote_status=remote_status,
-            error=err,
-        )
+                if status_code != "claimed" or rec is None:
+                    reason_map = {
+                        "not_found": "未找到对应的审批记录或已失效",
+                        "chat_mismatch": "审批卡片与当前会话不匹配",
+                        "thread_mismatch": "审批卡片与当前话题不匹配",
+                        "message_mismatch": "审批卡片消息不匹配",
+                        "payment_allow_blocked": "支付类审批不允许在 Telegram 一键允许，请在 Muse 官方端处理",
+                        "expired": "该审批请求已过期",
+                    }
+                    notice = reason_map.get(status_code, f"该审批已处理或正在处理（{status_code}）")
+                    await rt.tg.answer_callback_query(cq_id, notice, show_alert=True)
+                    if status_code in ("expired",) or status_code.startswith("already_"):
+                        if msg_id is not None:
+                            await rt.tg.clear_inline_keyboard(chat_id, msg_id)
+                    return
+
+                await rt.tg.answer_callback_query(
+                    cq_id,
+                    "⏳ 正在向 Muse 提交允许…" if decision == "allow_once" else "⏳ 正在向 Muse 提交拒绝…",
+                )
+
+                native_id = str(rec["native_approval_id"])
+                expected_hash = str(rec.get("request_hash") or "")
+                extra_kw = {"worker_python": self.cfg.web_control_python} if self.cfg.web_control_python else {}
+                try:
+                    result = await self._submit_native_approval(
+                        rt.cfg.name,
+                        rt.cfg.web_wake_profile,
+                        rt.cfg.web_wake_vm_sha256,
+                        native_id,
+                        decision,
+                        expected_request_hash=expected_hash,
+                        **extra_kw,
+                    )
+                    outcome = str(result.get("outcome") or "unknown")
+                    remote_status = str(result.get("remote_status") or "")
+                    err = str(result.get("code") or "")
+                except (LeaseTimeoutError, PermissionError, FileNotFoundError) as exc:
+                    self.store.rollback_native_approval_submission(
+                        rt.cfg.name,
+                        native_id,
+                        error=f"{type(exc).__name__}: {exc}",
+                    )
+                    log.warning(
+                        "[%s] local pre-submit error for approval %s: %s",
+                        rt.cfg.name,
+                        native_id[:16],
+                        type(exc).__name__,
+                    )
+                    await rt.tg.send_message(
+                        chat_id,
+                        f"⚠️ Muse「{rt.cfg.name}」本地 Web Control 执行失败（{type(exc).__name__}），审批未被提交，请检查权限或配置后重试。",
+                        reply_to_message_id=msg_id,
+                        thread_id=thread_id,
+                    )
+                    return
+                except Exception as exc:
+                    outcome = "unknown"
+                    remote_status = ""
+                    err = type(exc).__name__
+
+                final_row = self.store.finalize_native_approval_decision(
+                    rt.cfg.name,
+                    native_id,
+                    outcome=outcome,
+                    remote_status=remote_status,
+                    error=err,
+                )
+        except LeaseTimeoutError:
+            await rt.tg.answer_callback_query(
+                cq_id,
+                "⏳ 当前账号正在处理其他审批或休眠切换，请稍后再点击重试。",
+                show_alert=True,
+            )
+            self._confirm_update(rt.cfg.name, upd_id)
+            return
+
+        if msg_id is not None:
+            await rt.tg.clear_inline_keyboard(chat_id, msg_id)
         final_state = (final_row or {}).get("state", "APPROVAL_UNKNOWN")
         if final_state == STATE_APPROVAL_CONFIRMED:
             reply_text = f"✅ Muse「{rt.cfg.name}」已确认允许该审批请求。"
@@ -4342,7 +4417,7 @@ class Gateway:
                 rhash = str(row.get("request_hash") or "").strip()
                 if not aid or not rhash:
                     continue
-                _refreshed, created, raw_token = self.store.upsert_native_approval(
+                refreshed, created, raw_token = self.store.upsert_native_approval(
                     account=rt.cfg.name,
                     native_approval_id=aid,
                     request_hash=rhash,
@@ -4352,6 +4427,7 @@ class Gateway:
                     session_id=row.get("session_id"),
                     expires_at=row.get("expires_at"),
                     is_sensitive_payment=bool(row.get("is_sensitive_payment")),
+                    rotate_token=True,
                 )
                 if not created or not raw_token:
                     continue
@@ -4400,14 +4476,26 @@ class Gateway:
                     continue
                 msg_id = sent.get("message_id") if isinstance(sent, dict) else None
                 if isinstance(msg_id, int):
-                    self.store.bind_native_approval_card(
+                    bound = self.store.bind_native_approval_card(
                         rt.cfg.name,
                         aid,
                         chat_id=admin_chat_id,
                         thread_id=None,
                         message_id=msg_id,
+                        expected_callback_token_hash=str(refreshed["callback_token_hash"]),
                     )
-                    dispatched += 1
+                    if bound:
+                        dispatched += 1
+                    else:
+                        log.warning(
+                            "[%s] cross-channel approval card bind rejected for %s; clearing orphaned keyboard",
+                            rt.cfg.name,
+                            aid[:16],
+                        )
+                        try:
+                            await rt.tg.clear_inline_keyboard(admin_chat_id, msg_id)
+                        except Exception:
+                            pass
         return dispatched
 
     async def _sync_resolved_native_approval_cards(self) -> int:
@@ -4447,13 +4535,20 @@ class Gateway:
                     header=f"🔐 Muse「{rt.cfg.name}」原生审批（已结束）",
                     footer=status_line,
                 )
-                await rt.tg.edit_message(
+                edited = await rt.tg.edit_message(
                     chat_id,
                     msg_id,
                     updated_text,
                     reply_markup={"inline_keyboard": []},
                 )
-                await rt.tg.clear_inline_keyboard(chat_id, msg_id)
+                if not edited:
+                    log.warning(
+                        "[%s] failed to edit resolved approval card %s (msg=%s); will retry",
+                        rt.cfg.name,
+                        aid[:16],
+                        msg_id,
+                    )
+                    continue
                 self.store.mark_native_approval_card_closed(rt.cfg.name, aid)
                 synced += 1
         return synced
@@ -4578,6 +4673,10 @@ class Gateway:
                 account=rt.cfg.name,
                 socket_path=rt.cfg.socket_path,
                 store=self.store,
+                persist_idle_approvals=(
+                    self._native_approvals_enabled(rt)
+                    or self._native_approval_notices_enabled(rt)
+                ),
             )
             if rt.awake and self._native_approvals_enabled(rt):
                 rt.hub.get(None)

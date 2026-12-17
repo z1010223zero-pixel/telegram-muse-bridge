@@ -383,6 +383,413 @@ class MuseDoctorTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
             self.assertIn("OK bot-a", proc.stdout)
 
+    def _make_wechat_preflight_config(
+        self,
+        root: Path,
+        *,
+        global_native: bool = False,
+        global_screen: bool = False,
+        acct_native: bool | None = None,
+        acct_screen: bool | None = None,
+        web_control_python: str | None = None,
+        web_wake_profile: str | None = "muse-wake-demo",
+        web_wake_vm_sha256: str = "a" * 64,
+        cred_parent_mode: int = 0o700,
+        cred_acct_mode: int = 0o700,
+        cred_file_mode: int = 0o600,
+        create_creds: bool = True,
+        turn_db: Path | None = None,
+    ) -> tuple[Path, Path]:
+        cred_dir = root / "creds"
+        if create_creds:
+            cred_file = _write_private_json(
+                cred_dir / "wx-a" / "credentials.json",
+                {
+                    "token": "WECHAT_SECRET_TOKEN_NEVER_LEAK",
+                    "bot_id": "wx-bot-1",
+                    "user_id": "owner-wx-1",
+                    "baseurl": "https://ilinkai.weixin.qq.com",
+                },
+                mode=cred_file_mode,
+            )
+            if os.name == "posix":
+                os.chmod(cred_dir, cred_parent_mode)
+                os.chmod(cred_file.parent, cred_acct_mode)
+        acct_obj: dict = {
+            "name": "wx-a",
+            "muse_account": "bot-a",
+            "socket_path": str(root / "bot-a.sock"),
+            "systemd_unit": "musegadget-bot-a.service",
+        }
+        if acct_native is not None:
+            acct_obj["enable_native_approvals"] = acct_native
+        if acct_screen is not None:
+            acct_obj["enable_browser_screenshots"] = acct_screen
+        if web_wake_profile is not None:
+            acct_obj["web_wake_profile"] = web_wake_profile
+            acct_obj["web_wake_vm_sha256"] = web_wake_vm_sha256
+        payload: dict = {
+            "turn_db": str(turn_db or (root / "turns.sqlite3")),
+            "state_file": str(root / "wechat_state.json"),
+            "credential_dir": str(cred_dir),
+            "inbox_dir": str(root / "inbox"),
+            "enable_native_approvals": global_native,
+            "enable_browser_screenshots": global_screen,
+            "accounts": [acct_obj],
+        }
+        if web_control_python is not None:
+            payload["web_control_python"] = web_control_python
+        cfg_path = _write_private_json(root / "wechat.json", payload, mode=0o600)
+        return cfg_path, cred_dir
+
+    def test_preflight_wechat_disabled_and_per_account_override_skips_web_control(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            # Case 1: both disabled globally and unset on account -> skip
+            wc_off, _ = self._make_wechat_preflight_config(
+                root / "c1",
+                global_native=False,
+                global_screen=False,
+            )
+            items = run_preflight(wechat_config=wc_off, wechat_service_unit=None)
+            by_name = {i.name: i for i in items}
+            self.assertEqual(by_name["wechat.turn_db_dir"].status, "ok")
+            self.assertEqual(by_name["wechat.credential_dir"].status, "ok")
+            self.assertEqual(by_name["wechat.credential_dir.wx-a"].status, "ok")
+            self.assertEqual(by_name["wechat.credentials.wx-a"].status, "ok")
+            self.assertEqual(by_name["wechat.web_control_venv"].status, "skip")
+            self.assertEqual(by_name["wechat.web_control_permissions"].status, "skip")
+
+            # Case 2: global True overridden by explicit per-account False -> skip
+            wc_override, _ = self._make_wechat_preflight_config(
+                root / "c2",
+                global_native=True,
+                global_screen=True,
+                acct_native=False,
+                acct_screen=False,
+            )
+            items2 = run_preflight(
+                wechat_config=wc_override,
+                worker_python=str(root / "missing-py"),
+                wechat_service_unit=None,
+            )
+            by_name2 = {i.name: i for i in items2}
+            self.assertEqual(by_name2["wechat.web_control_venv"].status, "skip")
+            self.assertEqual(by_name2["wechat.web_control_permissions"].status, "skip")
+
+            # Missing turn_db parent dir -> warn
+            wc_missing_db, _ = self._make_wechat_preflight_config(
+                root / "c3",
+                turn_db=root / "no-such-dir" / "turns.sqlite3",
+            )
+            items3 = run_preflight(wechat_config=wc_missing_db, wechat_service_unit=None)
+            by_name3 = {i.name: i for i in items3}
+            self.assertEqual(by_name3["wechat.turn_db_dir"].status, "warn")
+
+    def test_preflight_wechat_and_tg_honor_configured_web_control_python(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            fake_script = root / "muse_web_control.py"
+            fake_script.write_text("# worker\n", encoding="utf-8")
+            if os.name == "posix":
+                os.chmod(fake_script, 0o644)
+
+            # Missing configured web_control_python when WeChat native approvals enabled -> crit
+            wc_missing, _ = self._make_wechat_preflight_config(
+                root / "m1",
+                global_native=True,
+                web_control_python=str(root / "nonexistent-venv-python"),
+            )
+            with mock.patch("muse_doctor._WEB_CONTROL_SCRIPT", fake_script):
+                items = run_preflight(wechat_config=wc_missing, wechat_service_unit=None)
+            by_name = {i.name: i for i in items}
+            self.assertEqual(by_name["wechat.web_control_venv"].status, "crit")
+            self.assertIn("nonexistent-venv-python", by_name["wechat.web_control_venv"].detail)
+
+            # Valid configured web_control_python (sys.executable) honored when --worker-python is default -> ok
+            wc_ok, _ = self._make_wechat_preflight_config(
+                root / "m2",
+                acct_screen=True,
+                web_control_python=sys.executable,
+            )
+            with mock.patch("muse_doctor._WEB_CONTROL_SCRIPT", fake_script):
+                items_ok = run_preflight(wechat_config=wc_ok, wechat_service_unit=None)
+            by_name_ok = {i.name: i for i in items_ok}
+            self.assertEqual(by_name_ok["wechat.web_control_venv"].status, "ok")
+            self.assertIn(sys.executable, by_name_ok["wechat.web_control_venv"].detail)
+
+            # TG config also honors web_control_python when --worker-python is default
+            tg_cfg = _write_private_json(
+                root / "tg-wp.json",
+                {
+                    "turn_db": str(root / "turns.sqlite3"),
+                    "state_file": str(root / "state.json"),
+                    "allowed_user_ids": [12345],
+                    "enable_browser_screenshots": True,
+                    "web_control_python": sys.executable,
+                    "accounts": [
+                        {
+                            "name": "bot-a",
+                            "bot_token": "999999:SUPER_SECRET_BOT_TOKEN_NEVER_LEAK",
+                            "socket_path": str(root / "bot-a.sock"),
+                            "systemd_unit": "musegadget-bot-a.service",
+                        }
+                    ],
+                },
+            )
+            tg_items = run_preflight(tg_config=tg_cfg)
+            tg_by_name = {i.name: i for i in tg_items}
+            self.assertEqual(tg_by_name["tg.web_control_venv"].status, "ok")
+            self.assertIn(sys.executable, tg_by_name["tg.web_control_venv"].detail)
+
+            # Directory path configured as web_control_python MUST be rejected (crit), not ok
+            dir_as_py = root / "not-a-python-dir"
+            dir_as_py.mkdir()
+            wc_dir_py, _ = self._make_wechat_preflight_config(
+                root / "m3",
+                global_native=True,
+                web_control_python=str(dir_as_py),
+            )
+            with mock.patch("muse_doctor._WEB_CONTROL_SCRIPT", fake_script):
+                wc_dir_items = run_preflight(wechat_config=wc_dir_py, wechat_service_unit=None)
+            self.assertEqual(
+                {i.name: i for i in wc_dir_items}["wechat.web_control_venv"].status,
+                "crit",
+            )
+
+            tg_dir_cfg = _write_private_json(
+                root / "tg-wp-dir.json",
+                {
+                    "turn_db": str(root / "turns.sqlite3"),
+                    "state_file": str(root / "state.json"),
+                    "allowed_user_ids": [12345],
+                    "enable_browser_screenshots": True,
+                    "web_control_python": str(dir_as_py),
+                    "accounts": [
+                        {
+                            "name": "bot-a",
+                            "bot_token": "999999:SUPER_SECRET_BOT_TOKEN_NEVER_LEAK",
+                            "socket_path": str(root / "bot-a.sock"),
+                            "systemd_unit": "musegadget-bot-a.service",
+                        }
+                    ],
+                },
+            )
+            tg_dir_items = run_preflight(tg_config=tg_dir_cfg)
+            self.assertEqual(
+                {i.name: i for i in tg_dir_items}["tg.web_control_venv"].status,
+                "crit",
+            )
+
+    @unittest.skipIf(os.name != "posix", "POSIX permission mode checks")
+    def test_preflight_wechat_credential_dir_and_subdir_permissions(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+
+            # Parent 0755 (world-accessible) -> crit
+            wc_world, _ = self._make_wechat_preflight_config(
+                root / "p_world", cred_parent_mode=0o755, cred_acct_mode=0o700
+            )
+            by_world = {i.name: i for i in run_preflight(wechat_config=wc_world, wechat_service_unit=None)}
+            self.assertEqual(by_world["wechat.credential_dir"].status, "crit")
+            self.assertEqual(by_world["wechat.credential_dir.wx-a"].status, "ok")
+
+            # Parent 0750 (group-accessible) -> warn
+            wc_group, _ = self._make_wechat_preflight_config(
+                root / "p_group", cred_parent_mode=0o750, cred_acct_mode=0o700
+            )
+            by_group = {i.name: i for i in run_preflight(wechat_config=wc_group, wechat_service_unit=None)}
+            self.assertEqual(by_group["wechat.credential_dir"].status, "warn")
+            self.assertEqual(by_group["wechat.credential_dir.wx-a"].status, "ok")
+
+            # Parent 0700 -> ok
+            wc_ok, _ = self._make_wechat_preflight_config(
+                root / "p_ok", cred_parent_mode=0o700, cred_acct_mode=0o700
+            )
+            by_ok = {i.name: i for i in run_preflight(wechat_config=wc_ok, wechat_service_unit=None)}
+            self.assertEqual(by_ok["wechat.credential_dir"].status, "ok")
+            self.assertEqual(by_ok["wechat.credential_dir.wx-a"].status, "ok")
+
+            # Per-account subdir 0750 -> crit; 0755 -> crit
+            for bad_mode in (0o750, 0o755):
+                wc_sub, _ = self._make_wechat_preflight_config(
+                    root / f"sub_{oct(bad_mode)}", cred_parent_mode=0o700, cred_acct_mode=bad_mode
+                )
+                by_sub = {i.name: i for i in run_preflight(wechat_config=wc_sub, wechat_service_unit=None)}
+                self.assertEqual(by_sub["wechat.credential_dir"].status, "ok")
+                self.assertEqual(by_sub["wechat.credential_dir.wx-a"].status, "crit")
+
+            # Missing credential_dir -> warn
+            wc_miss, _ = self._make_wechat_preflight_config(root / "p_miss", create_creds=False)
+            by_miss = {i.name: i for i in run_preflight(wechat_config=wc_miss, wechat_service_unit=None)}
+            self.assertEqual(by_miss["wechat.credential_dir"].status, "warn")
+            self.assertEqual(by_miss["wechat.credentials.wx-a"].status, "warn")
+
+            # Symlink credential_dir -> crit
+            sym_root = root / "p_sym"
+            sym_root.mkdir()
+            real_dir = sym_root / "real_creds"
+            real_dir.mkdir(mode=0o700)
+            os.chmod(real_dir, 0o700)
+            wc_sym, cred_sym = self._make_wechat_preflight_config(sym_root, create_creds=False)
+            cred_sym.symlink_to(real_dir)
+            by_sym = {i.name: i for i in run_preflight(wechat_config=wc_sym, wechat_service_unit=None)}
+            self.assertEqual(by_sym["wechat.credential_dir"].status, "crit")
+
+    @unittest.skipIf(os.name != "posix", "POSIX permission mode checks")
+    def test_preflight_wechat_web_control_permissions_and_systemd_unit(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            wc_cfg, _ = self._make_wechat_preflight_config(
+                root / "wc",
+                global_native=True,
+                web_control_python=sys.executable,
+            )
+
+            # 1. Non-world-readable muse_web_control.py (0600) -> crit
+            script_0600 = root / "muse_web_control_0600.py"
+            script_0600.write_text("# worker\n", encoding="utf-8")
+            os.chmod(script_0600, 0o600)
+            with mock.patch("muse_doctor._WEB_CONTROL_SCRIPT", script_0600):
+                items_0600 = run_preflight(wechat_config=wc_cfg, wechat_service_unit=None)
+            by_0600 = {i.name: i for i in items_0600}
+            self.assertEqual(by_0600["wechat.web_control_permissions"].status, "crit")
+
+            # 2. World-readable 0644 script + systemd unit with incompatible directives -> warn
+            script_0644 = root / "muse_web_control_0644.py"
+            script_0644.write_text("# worker\n", encoding="utf-8")
+            os.chmod(script_0644, 0o644)
+
+            for label, unit_body, expected_token in (
+                (
+                    "non_root_user",
+                    "[Service]\nUser=wechat-muse\nExecStart=/usr/bin/python3\n",
+                    "User=wechat-muse",
+                ),
+                (
+                    "no_new_privs",
+                    "[Service]\nNoNewPrivileges=true\n",
+                    "NoNewPrivileges=true",
+                ),
+                (
+                    "restrict_suid",
+                    "[Service]\nRestrictSUIDSGID=yes\n",
+                    "RestrictSUIDSGID=yes",
+                ),
+                (
+                    "empty_cap_bounding",
+                    "[Service]\nCapabilityBoundingSet=\n",
+                    "CapabilityBoundingSet=",
+                ),
+            ):
+                with self.subTest(case=label):
+                    unit = root / f"{label}.service"
+                    unit.write_text(unit_body, encoding="utf-8")
+                    with mock.patch("muse_doctor._WEB_CONTROL_SCRIPT", script_0644):
+                        items_u = run_preflight(wechat_config=wc_cfg, wechat_service_unit=unit)
+                    perm = next(i for i in items_u if i.name == "wechat.web_control_permissions")
+                    self.assertEqual(perm.status, "warn")
+                    self.assertIn(expected_token, perm.detail)
+
+            # 3. Compatible systemd unit (comments ignored, User=root) + 0644 script + valid profile -> ok
+            good_unit = root / "good.service"
+            good_unit.write_text(
+                "[Unit]\nDescription=WeChat Bridge\n"
+                "[Service]\n"
+                "# User=wechat-muse\n"
+                "; NoNewPrivileges=true\n"
+                "User=root\n"
+                "UMask=0007\n",
+                encoding="utf-8",
+            )
+            with (
+                mock.patch("muse_doctor._WEB_CONTROL_SCRIPT", script_0644),
+                mock.patch("muse_doctor.os.geteuid", return_value=1000),
+            ):
+                items_good = run_preflight(wechat_config=wc_cfg, wechat_service_unit=good_unit)
+            perm_good = next(i for i in items_good if i.name == "wechat.web_control_permissions")
+            self.assertEqual(perm_good.status, "ok")
+
+            # 4. Missing web_wake_profile -> warn even with compatible unit
+            wc_noprof, _ = self._make_wechat_preflight_config(
+                root / "noprof",
+                global_native=True,
+                web_control_python=sys.executable,
+                web_wake_profile=None,
+            )
+            with mock.patch("muse_doctor._WEB_CONTROL_SCRIPT", script_0644):
+                items_np = run_preflight(wechat_config=wc_noprof, wechat_service_unit=good_unit)
+            perm_np = next(i for i in items_np if i.name == "wechat.web_control_permissions")
+            self.assertEqual(perm_np.status, "warn")
+            self.assertIn("web_wake_profile", perm_np.detail)
+
+            # 5. Fallback when unit file is absent: euid != 0 -> advisory warn; euid == 0 -> ok
+            missing_unit = root / "does-not-exist.service"
+            with (
+                mock.patch("muse_doctor._WEB_CONTROL_SCRIPT", script_0644),
+                mock.patch("muse_doctor.os.geteuid", return_value=1000),
+            ):
+                items_nonroot = run_preflight(wechat_config=wc_cfg, wechat_service_unit=missing_unit)
+            perm_nr = next(i for i in items_nonroot if i.name == "wechat.web_control_permissions")
+            self.assertEqual(perm_nr.status, "warn")
+            self.assertIn("NoNewPrivileges", perm_nr.detail)
+
+            with (
+                mock.patch("muse_doctor._WEB_CONTROL_SCRIPT", script_0644),
+                mock.patch("muse_doctor.os.geteuid", return_value=0),
+            ):
+                items_root = run_preflight(wechat_config=wc_cfg, wechat_service_unit=missing_unit)
+            perm_r = next(i for i in items_root if i.name == "wechat.web_control_permissions")
+            self.assertEqual(perm_r.status, "ok")
+
+            # 5b. Symlinked systemd unit MUST emit warn even when running as root (euid == 0)
+            symlink_unit = root / "symlink.service"
+            symlink_unit.symlink_to(good_unit)
+            with (
+                mock.patch("muse_doctor._WEB_CONTROL_SCRIPT", script_0644),
+                mock.patch("muse_doctor.os.geteuid", return_value=0),
+            ):
+                items_sym = run_preflight(wechat_config=wc_cfg, wechat_service_unit=symlink_unit)
+            perm_sym = next(i for i in items_sym if i.name == "wechat.web_control_permissions")
+            self.assertEqual(perm_sym.status, "warn")
+            self.assertIn("symlink", perm_sym.detail)
+
+            # 6. Zero secrets leaked in JSON or text output
+            buf_json = io.StringIO()
+            with (
+                mock.patch("muse_doctor._WEB_CONTROL_SCRIPT", script_0644),
+                redirect_stdout(buf_json),
+            ):
+                rc = main(
+                    [
+                        "preflight",
+                        "--wechat-config",
+                        str(wc_cfg),
+                        "--wechat-service-unit",
+                        str(good_unit),
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc, EXIT_OK)
+            self.assertNotIn("WECHAT_SECRET_TOKEN_NEVER_LEAK", buf_json.getvalue())
+
+            buf_text = io.StringIO()
+            with (
+                mock.patch("muse_doctor._WEB_CONTROL_SCRIPT", script_0644),
+                redirect_stdout(buf_text),
+            ):
+                rc_text = main(
+                    [
+                        "preflight",
+                        "--wechat-config",
+                        str(wc_cfg),
+                        "--wechat-service-unit",
+                        str(good_unit),
+                    ]
+                )
+            self.assertEqual(rc_text, EXIT_OK)
+            self.assertNotIn("WECHAT_SECRET_TOKEN_NEVER_LEAK", buf_text.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

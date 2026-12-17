@@ -41,6 +41,8 @@ from runtime_lease import ACTIVE_TURN_STATUSES, default_lease_db_path
 from tg_muse_ondemand_gateway import GatewayConfig, TelegramClient, load_config
 
 DEFAULT_WECHAT_PYTHON = "/opt/wechat-muse-bridge/venv/bin/python"
+DEFAULT_WECHAT_SERVICE_UNIT = "/etc/systemd/system/wechat-muse-bridge.service"
+_WEB_CONTROL_SCRIPT = _HERE / "muse_web_control.py"
 
 EXIT_OK = 0
 EXIT_WARN = 1
@@ -75,10 +77,10 @@ def _overall_exit_code(items: Sequence[CheckItem]) -> int:
 
 
 def _check_private_mode(path: Path, label: str) -> CheckItem:
-    if not path.exists():
-        return CheckItem(label, "crit", f"file missing: {path}")
     if path.is_symlink():
         return CheckItem(label, "crit", f"refusing symlink: {path}")
+    if not path.exists():
+        return CheckItem(label, "crit", f"file missing: {path}")
     if os.name == "posix":
         mode = stat.S_IMODE(path.stat().st_mode)
         if mode & 0o077:
@@ -89,6 +91,173 @@ def _check_private_mode(path: Path, label: str) -> CheckItem:
             )
         return CheckItem(label, "ok", f"permissions {oct(mode)} ok")
     return CheckItem(label, "ok", "present")
+
+
+def _effective_worker_python(configured: str | None, worker_python: str) -> Path:
+    if configured and worker_python == DEFAULT_WORKER_PYTHON:
+        return Path(configured)
+    return Path(worker_python)
+
+
+def _check_wechat_credential_parent_dir(cred_dir: Path) -> CheckItem:
+    if cred_dir.is_symlink():
+        return CheckItem("wechat.credential_dir", "crit", f"refusing symlink: {cred_dir}")
+    if not cred_dir.exists():
+        return CheckItem("wechat.credential_dir", "warn", f"directory missing: {cred_dir}")
+    if not cred_dir.is_dir():
+        return CheckItem("wechat.credential_dir", "crit", f"not a directory: {cred_dir}")
+    if os.name == "posix":
+        mode = stat.S_IMODE(cred_dir.stat().st_mode)
+        if mode & 0o007:
+            return CheckItem(
+                "wechat.credential_dir",
+                "crit",
+                f"world-accessible permissions {oct(mode)} on {cred_dir} (expected 0700)",
+            )
+        if mode & 0o070:
+            return CheckItem(
+                "wechat.credential_dir",
+                "warn",
+                f"group-accessible permissions {oct(mode)} on {cred_dir} (recommended 0700)",
+            )
+        return CheckItem("wechat.credential_dir", "ok", f"permissions {oct(mode)} ok")
+    return CheckItem("wechat.credential_dir", "ok", "present")
+
+
+def _check_wechat_credential_account_dir(acct_dir: Path, label: str) -> CheckItem | None:
+    if acct_dir.is_symlink():
+        return CheckItem(label, "crit", f"refusing symlink: {acct_dir}")
+    if not acct_dir.exists():
+        return None
+    if not acct_dir.is_dir():
+        return CheckItem(label, "crit", f"not a directory: {acct_dir}")
+    if os.name == "posix":
+        mode = stat.S_IMODE(acct_dir.stat().st_mode)
+        if mode & 0o077:
+            return CheckItem(
+                label,
+                "crit",
+                f"insecure permissions {oct(mode)} on {acct_dir} (expected 0700)",
+            )
+        return CheckItem(label, "ok", f"permissions {oct(mode)} ok")
+    return CheckItem(label, "ok", "present")
+
+
+def _inspect_systemd_unit_web_control_directives(unit_path: Path) -> tuple[bool, list[str]]:
+    """Inspect a systemd unit's ``[Service]`` section for directives incompatible with setuid/runuser."""
+    if unit_path.is_symlink() or not unit_path.exists() or not unit_path.is_file():
+        return False, []
+    try:
+        text = unit_path.read_text(encoding="utf-8")
+    except OSError:
+        return False, []
+
+    in_service = False
+    directives: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or line.startswith(";"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            in_service = line.lower() == "[service]"
+            continue
+        if not in_service or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if key in ("User", "NoNewPrivileges", "RestrictSUIDSGID", "CapabilityBoundingSet"):
+            directives[key] = val
+
+    conflicts: list[str] = []
+    user_val = directives.get("User")
+    if user_val is not None and user_val != "" and user_val not in ("root", "0"):
+        conflicts.append(f"User={user_val}")
+    nnp_val = directives.get("NoNewPrivileges")
+    if nnp_val is not None and nnp_val.lower() in ("true", "yes", "1"):
+        conflicts.append(f"NoNewPrivileges={nnp_val}")
+    rsuid_val = directives.get("RestrictSUIDSGID")
+    if rsuid_val is not None and rsuid_val.lower() in ("true", "yes", "1"):
+        conflicts.append(f"RestrictSUIDSGID={rsuid_val}")
+    cbs_val = directives.get("CapabilityBoundingSet")
+    if cbs_val is not None and cbs_val == "":
+        conflicts.append("CapabilityBoundingSet=")
+    return True, conflicts
+
+
+def _check_wechat_web_control_permissions(
+    web_control_accounts: Sequence[Any],
+    *,
+    wechat_service_unit: str | Path | None,
+) -> CheckItem:
+    script = _WEB_CONTROL_SCRIPT
+    if script.is_symlink():
+        return CheckItem(
+            "wechat.web_control_permissions",
+            "crit",
+            f"refusing symlink for worker script: {script}",
+        )
+    if not script.exists() or not script.is_file():
+        return CheckItem(
+            "wechat.web_control_permissions",
+            "crit",
+            f"worker script missing: {script}",
+        )
+    if os.name == "posix":
+        script_mode = stat.S_IMODE(script.stat().st_mode)
+        if not (script_mode & stat.S_IROTH):
+            return CheckItem(
+                "wechat.web_control_permissions",
+                "crit",
+                f"worker script {script} has mode {oct(script_mode)} (must be world-readable o+r for muse-wake-* workers)",
+            )
+
+    warnings: list[str] = []
+    missing_profiles = [
+        acct.name
+        for acct in web_control_accounts
+        if not (getattr(acct, "web_wake_profile", None) and getattr(acct, "web_wake_vm_sha256", ""))
+    ]
+    if missing_profiles:
+        warnings.append(
+            f"missing web_wake_profile/web_wake_vm_sha256 on account(s): {', '.join(missing_profiles)}"
+        )
+
+    unit_inspected = False
+    if wechat_service_unit is not None:
+        unit_path = Path(wechat_service_unit)
+        if unit_path.is_symlink():
+            unit_inspected = True
+            warnings.append(
+                f"refusing symlink for systemd unit {unit_path}; cannot verify service privileges"
+            )
+        else:
+            unit_inspected, conflicts = _inspect_systemd_unit_web_control_directives(unit_path)
+            if unit_inspected and conflicts:
+                warnings.append(
+                    f"systemd unit {unit_path} contains non-root/no-setuid directive(s) incompatible with "
+                    f"muse-wake-* Web Control workers: {', '.join(conflicts)}"
+                )
+
+    if not unit_inspected and os.name == "posix" and os.geteuid() != 0:
+        warnings.append(
+            "WeChat Web Control spawns muse-wake-* via setuid/runuser and cannot run under "
+            "non-root User=wechat-muse with NoNewPrivileges=true (no systemd unit inspected and current euid != 0)"
+        )
+
+    if warnings:
+        return CheckItem("wechat.web_control_permissions", "warn", "; ".join(warnings))
+    if unit_inspected:
+        return CheckItem(
+            "wechat.web_control_permissions",
+            "ok",
+            f"worker script readable, profile bindings valid, systemd unit {wechat_service_unit} compatible",
+        )
+    return CheckItem(
+        "wechat.web_control_permissions",
+        "ok",
+        "worker script readable and profile bindings valid",
+    )
 
 
 def _load_wechat_config_module():
@@ -137,6 +306,7 @@ def run_preflight(
     wechat_config: str | Path | None = None,
     worker_python: str = DEFAULT_WORKER_PYTHON,
     wechat_python: str | None = None,
+    wechat_service_unit: str | Path | None = DEFAULT_WECHAT_SERVICE_UNIT,
 ) -> list[CheckItem]:
     items: list[CheckItem] = []
 
@@ -202,8 +372,8 @@ def run_preflight(
                     )
                 )
                 if needs_web_worker:
-                    wp = Path(worker_python)
-                    if wp.exists() and os.access(wp, os.X_OK):
+                    wp = _effective_worker_python(cfg.web_control_python, worker_python)
+                    if wp.is_file() and os.access(wp, os.X_OK):
                         items.append(
                             CheckItem("tg.web_control_venv", "ok", f"executable: {wp}")
                         )
@@ -212,7 +382,7 @@ def run_preflight(
                             CheckItem(
                                 "tg.web_control_venv",
                                 "crit",
-                                f"native approvals or /screen enabled, but worker Python missing: {wp}",
+                                f"native approvals or /screen enabled, but worker Python missing or not executable file: {wp}",
                             )
                         )
                 else:
@@ -234,7 +404,7 @@ def run_preflight(
         ]
         if missing_deps:
             alt_py = Path(wechat_python or DEFAULT_WECHAT_PYTHON)
-            if alt_py.exists() and os.access(alt_py, os.X_OK):
+            if alt_py.is_file() and os.access(alt_py, os.X_OK):
                 import subprocess
 
                 probe = subprocess.run(
@@ -272,9 +442,30 @@ def run_preflight(
                             {"accounts": [a.name for a in wcfg.accounts]},
                         )
                     )
+                    wdb_parent = Path(wcfg.turn_db).parent
+                    if wdb_parent.exists() and os.access(wdb_parent, os.W_OK):
+                        items.append(
+                            CheckItem("wechat.turn_db_dir", "ok", f"writable: {wdb_parent}")
+                        )
+                    else:
+                        items.append(
+                            CheckItem(
+                                "wechat.turn_db_dir",
+                                "warn",
+                                f"not writable or missing: {wdb_parent}",
+                            )
+                        )
+                    cred_dir = Path(wcfg.credential_dir)
+                    items.append(_check_wechat_credential_parent_dir(cred_dir))
                     for acct in wcfg.accounts:
-                        cred_file = Path(wcfg.credential_dir) / acct.name / "credentials.json"
-                        if not cred_file.exists():
+                        acct_cred_dir = cred_dir / acct.name
+                        acct_dir_item = _check_wechat_credential_account_dir(
+                            acct_cred_dir, f"wechat.credential_dir.{acct.name}"
+                        )
+                        if acct_dir_item is not None:
+                            items.append(acct_dir_item)
+                        cred_file = acct_cred_dir / "credentials.json"
+                        if not cred_file.exists() and not cred_file.is_symlink():
                             items.append(
                                 CheckItem(
                                     f"wechat.credentials.{acct.name}",
@@ -288,6 +479,52 @@ def run_preflight(
                                     cred_file, f"wechat.credentials.{acct.name}"
                                 )
                             )
+
+                    def _eff(acct_val: bool | None, global_val: bool) -> bool:
+                        return bool(acct_val) if acct_val is not None else bool(global_val)
+
+                    web_control_accounts = [
+                        a
+                        for a in wcfg.accounts
+                        if _eff(a.enable_native_approvals, wcfg.enable_native_approvals)
+                        or _eff(a.enable_browser_screenshots, wcfg.enable_browser_screenshots)
+                    ]
+                    needs_wechat_web_worker = bool(web_control_accounts)
+                    if needs_wechat_web_worker:
+                        wwp = _effective_worker_python(wcfg.web_control_python, worker_python)
+                        if wwp.is_file() and os.access(wwp, os.X_OK):
+                            items.append(
+                                CheckItem("wechat.web_control_venv", "ok", f"executable: {wwp}")
+                            )
+                        else:
+                            items.append(
+                                CheckItem(
+                                    "wechat.web_control_venv",
+                                    "crit",
+                                    f"WeChat native approvals or /screen enabled, but worker Python missing or not executable file: {wwp}",
+                                )
+                            )
+                        items.append(
+                            _check_wechat_web_control_permissions(
+                                web_control_accounts,
+                                wechat_service_unit=wechat_service_unit,
+                            )
+                        )
+                    else:
+                        items.append(
+                            CheckItem(
+                                "wechat.web_control_venv",
+                                "skip",
+                                "WeChat native approvals and /screen disabled on all accounts",
+                            )
+                        )
+                        items.append(
+                            CheckItem(
+                                "wechat.web_control_permissions",
+                                "skip",
+                                "WeChat native approvals and /screen disabled on all accounts",
+                            )
+                        )
                 except Exception as exc:
                     items.append(
                         CheckItem("wechat.config_schema", "crit", f"invalid config: {exc}")
@@ -666,12 +903,14 @@ async def run_smoke_test(
     wechat_config: str | Path | None = None,
     no_send: bool = True,
     worker_python: str = DEFAULT_WORKER_PYTHON,
+    wechat_service_unit: str | Path | None = DEFAULT_WECHAT_SERVICE_UNIT,
     tg_probe_factory: Callable[[str], Any] = TelegramClient,
 ) -> list[CheckItem]:
     items = run_preflight(
         tg_config=tg_config,
         wechat_config=wechat_config,
         worker_python=worker_python,
+        wechat_service_unit=wechat_service_unit,
     )
     items.extend(
         await run_health(
@@ -724,6 +963,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pre = sub.add_parser("preflight", help="Validate environment, configs, permissions, and venvs")
     _add_common(p_pre)
     p_pre.add_argument("--worker-python", default=DEFAULT_WORKER_PYTHON)
+    p_pre.add_argument("--wechat-service-unit", default=DEFAULT_WECHAT_SERVICE_UNIT)
 
     p_health = sub.add_parser("health", help="Inspect ledger, leases, sessions, alerts, and live probes")
     _add_common(p_health)
@@ -736,6 +976,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common(p_smoke)
     p_smoke.add_argument("--no-send", action="store_true", help="Offline smoke check without live probes")
     p_smoke.add_argument("--worker-python", default=DEFAULT_WORKER_PYTHON)
+    p_smoke.add_argument("--wechat-service-unit", default=DEFAULT_WECHAT_SERVICE_UNIT)
 
     return parser
 
@@ -747,6 +988,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             tg_config=args.tg_config,
             wechat_config=args.wechat_config,
             worker_python=args.worker_python,
+            wechat_service_unit=args.wechat_service_unit,
         )
         return _print_report("preflight", items, as_json=args.json)
     if args.command == "health":
@@ -776,6 +1018,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 wechat_config=args.wechat_config,
                 no_send=args.no_send,
                 worker_python=args.worker_python,
+                wechat_service_unit=args.wechat_service_unit,
             )
         )
         return _print_report("smoke-test", items, as_json=args.json)

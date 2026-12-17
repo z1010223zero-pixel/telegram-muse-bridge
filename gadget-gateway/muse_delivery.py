@@ -458,10 +458,20 @@ class TurnView:
         message_id = payload.get("message_id") or event.get("message_id") or payload.get("id")
         if not isinstance(message_id, str) or not message_id:
             return []
+        raw_id = payload.get("id")
+        raw_pres_id = (
+            str(raw_id).strip()
+            if isinstance(raw_id, (str, int)) and not isinstance(raw_id, bool)
+            else ""
+        )
+        if raw_pres_id and raw_pres_id != message_id:
+            reply_key = f"pres:{message_id}:{raw_pres_id}"
+        else:
+            reply_key = f"pres:{message_id}"
         parent = payload.get("reply_to_message_id") or payload.get("parent_message_id")
         if parent and not self._linked(parent):
             return []
-        if message_id not in self.replies:
+        if reply_key not in self.replies:
             if parent is None and not self.only_turn_on_session:
                 return []
             if len(self.replies) >= MAX_REPLIES_PER_TURN:
@@ -492,9 +502,9 @@ class TurnView:
         if len(text.encode("utf-8")) > MAX_REPLY_BYTES:
             text = _cap_utf8_bytes(text, MAX_REPLY_BYTES)
         bound = (parent in self.user_ids or parent in self.replies) if parent else True
-        reply = Reply(message_id, text, text, True, bound)
-        self.replies[message_id] = reply
-        self.seen_message_ids.add(message_id)
+        reply = Reply(reply_key, text, text, True, bound)
+        self.replies[reply_key] = reply
+        self.seen_message_ids.add(reply_key)
         self.last_activity = time.monotonic()
         self.changed.set()
         return [("reply", reply)]
@@ -1020,13 +1030,13 @@ class TaskStore:
         session_id: str | None = None,
         expires_at: float | None = None,
         is_sensitive_payment: bool = False,
+        rotate_token: bool = False,
         now: float | None = None,
     ) -> tuple[dict[str, Any], bool, str | None]:
         """Insert a native approval request once; return ``(row, created, raw_token)``."""
         if not account or not native_approval_id or not request_hash:
             raise ValueError("account, native_approval_id, and request_hash are required")
         ts = time.time() if now is None else float(now)
-        raw_token, token_hash = generate_callback_token()
         with self._lock:
             self._db.execute("BEGIN IMMEDIATE")
             try:
@@ -1035,14 +1045,17 @@ class TaskStore:
                     (account, native_approval_id),
                 ).fetchone()
                 if existing is not None:
-                    # Recover cards whose initial Telegram send failed before
-                    # binding (card_message_id is still NULL while WAITING):
-                    # rotate a fresh opaque callback token safely since no card
-                    # was ever bound.
+                    # Only rotate the opaque callback token when explicitly requested
+                    # by the Telegram card dispatcher (rotate_token=True) and no card
+                    # has been bound yet while still WAITING_APPROVAL. Passive sync
+                    # callers (WeChat / idle snapshots) pass rotate_token=False so
+                    # they can never overwrite an in-flight Telegram card token.
                     if (
-                        existing["state"] == STATE_WAITING_APPROVAL
+                        rotate_token
+                        and existing["state"] == STATE_WAITING_APPROVAL
                         and existing["card_message_id"] is None
                     ):
+                        raw_token, token_hash = generate_callback_token()
                         self._db.execute(
                             "UPDATE approval_requests SET request_hash=?, sanitized_summary=?,"
                             " is_sensitive_payment=?, expires_at=?, callback_token_hash=?,"
@@ -1067,6 +1080,7 @@ class TaskStore:
                         return dict(refreshed), True, raw_token
                     self._db.commit()
                     return dict(existing), False, None
+                raw_token, token_hash = generate_callback_token()
                 self._db.execute(
                     "INSERT INTO approval_requests ("
                     "account, channel, turn_id, session_id, native_approval_id,"
@@ -1107,14 +1121,32 @@ class TaskStore:
         chat_id: int | str,
         thread_id: int | None,
         message_id: int,
+        expected_callback_token_hash: str | None = None,
     ) -> bool:
         with self._lock, self._db:
-            cur = self._db.execute(
-                "UPDATE approval_requests SET card_chat_id=?, card_thread_id=?,"
-                " card_message_id=?, dispatch_state='card_sent', last_error='', updated_at=?"
-                " WHERE account=? AND native_approval_id=?",
-                (str(chat_id), thread_id, int(message_id), time.time(), account, native_approval_id),
-            )
+            if expected_callback_token_hash is not None:
+                cur = self._db.execute(
+                    "UPDATE approval_requests SET card_chat_id=?, card_thread_id=?,"
+                    " card_message_id=?, dispatch_state='card_sent', last_error='', updated_at=?"
+                    " WHERE account=? AND native_approval_id=?"
+                    " AND callback_token_hash=? AND card_message_id IS NULL",
+                    (
+                        str(chat_id),
+                        thread_id,
+                        int(message_id),
+                        time.time(),
+                        account,
+                        native_approval_id,
+                        expected_callback_token_hash,
+                    ),
+                )
+            else:
+                cur = self._db.execute(
+                    "UPDATE approval_requests SET card_chat_id=?, card_thread_id=?,"
+                    " card_message_id=?, dispatch_state='card_sent', last_error='', updated_at=?"
+                    " WHERE account=? AND native_approval_id=?",
+                    (str(chat_id), thread_id, int(message_id), time.time(), account, native_approval_id),
+                )
             return cur.rowcount == 1
 
     def record_native_approval_card_failure(
@@ -1448,6 +1480,57 @@ class TaskStore:
                     "UPDATE approval_requests SET state=?, dispatch_state=?, last_error=?, updated_at=?"
                     " WHERE account=? AND native_approval_id=?",
                     (next_state, dispatch_state, str(error or "")[:500], ts, account, native_approval_id),
+                )
+                updated = self._db.execute(
+                    "SELECT * FROM approval_requests WHERE account=? AND native_approval_id=?",
+                    (account, native_approval_id),
+                ).fetchone()
+                self._db.commit()
+                return dict(updated) if updated is not None else None
+            except Exception:
+                self._db.rollback()
+                raise
+
+    def rollback_native_approval_submission(
+        self,
+        account: str,
+        native_approval_id: str,
+        *,
+        error: str = "",
+        now: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Revert APPROVAL_SUBMITTING back to WAITING_APPROVAL on pre-network local failures.
+
+        Never reverts terminal or non-submitting states.
+        """
+        ts = time.time() if now is None else float(now)
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._db.execute(
+                    "SELECT * FROM approval_requests WHERE account=? AND native_approval_id=?",
+                    (account, native_approval_id),
+                ).fetchone()
+                if row is None or row["state"] != STATE_APPROVAL_SUBMITTING:
+                    self._db.commit()
+                    return dict(row) if row is not None else None
+                restored_dispatch = (
+                    "card_sent" if row["card_message_id"] is not None else "card_pending"
+                )
+                self._db.execute(
+                    "UPDATE approval_requests"
+                    " SET state=?, decision=NULL, decided_by=NULL, decided_at=NULL,"
+                    " dispatch_state=?, last_error=?, updated_at=?"
+                    " WHERE account=? AND native_approval_id=? AND state=?",
+                    (
+                        STATE_WAITING_APPROVAL,
+                        restored_dispatch,
+                        str(error or "")[:500],
+                        ts,
+                        account,
+                        native_approval_id,
+                        STATE_APPROVAL_SUBMITTING,
+                    ),
                 )
                 updated = self._db.execute(
                     "SELECT * FROM approval_requests WHERE account=? AND native_approval_id=?",
@@ -2809,12 +2892,14 @@ class ChatSubscription:
         session_id: str | None,
         store: TaskStore,
         on_event: Callable[[dict], None] | None = None,
+        persist_idle_approvals: bool = False,
     ) -> None:
         self.account = account
         self.socket_path = socket_path
         self.session_id = session_id
         self.store = store
         self.on_event = on_event
+        self.persist_idle_approvals = bool(persist_idle_approvals)
         self.views: dict[str, TurnView] = {}
         self.ready = asyncio.Event()
         self.connected = False
@@ -2952,7 +3037,11 @@ class ChatSubscription:
                     if isinstance(event, dict):
                         self._update_seq_watermarks(event)
                         self._dispatch(event)
-                        if not self.views and event.get("event") in APPROVAL_EVENTS:
+                        if (
+                            self.persist_idle_approvals
+                            and not self.views
+                            and event.get("event") in APPROVAL_EVENTS
+                        ):
                             self._persist_idle_approval_snapshot(event)
                 elif kind == "error":
                     raise ConnectionError(str(record.get("error") or "subscription error"))
@@ -3011,7 +3100,7 @@ class ChatSubscription:
         originated on Muse Web) enter ``approval_requests`` so cross-channel
         Telegram cards and WeChat ``/approvals`` see them immediately.
         """
-        if not hasattr(self.store, "upsert_native_approval"):
+        if not self.persist_idle_approvals or not hasattr(self.store, "upsert_native_approval"):
             return
         payload = event.get("payload")
         if not isinstance(payload, dict):
@@ -3038,6 +3127,7 @@ class ChatSubscription:
                     session_id=self.session_id,
                     expires_at=exp_sec,
                     is_sensitive_payment=rec.is_sensitive_payment,
+                    rotate_token=False,
                 )
         except Exception:
             log.warning(
@@ -3143,11 +3233,13 @@ class SubscriptionHub:
         socket_path: str,
         store: TaskStore,
         on_event: Callable[[dict], None] | None = None,
+        persist_idle_approvals: bool = False,
     ) -> None:
         self.account = account
         self.socket_path = socket_path
         self.store = store
         self.on_event = on_event
+        self.persist_idle_approvals = bool(persist_idle_approvals)
         self._subs: dict[str, ChatSubscription] = {}
         self._tail_tasks: set[asyncio.Task] = set()
         self._closed = False
@@ -3198,6 +3290,7 @@ class SubscriptionHub:
                 session_id=session_id,
                 store=self.store,
                 on_event=self.on_event,
+                persist_idle_approvals=self.persist_idle_approvals,
             )
             self._subs[key] = sub
         sub.last_used_at = time.monotonic()

@@ -372,10 +372,21 @@ class WeChatService:
                 turn_store=self.store,
                 channel="wechat",
             )
+            enable_native = (
+                bool(account.enable_native_approvals)
+                if account.enable_native_approvals is not None
+                else bool(self.cfg.enable_native_approvals)
+            )
+            notify_native = (
+                bool(account.notify_native_approvals)
+                if account.notify_native_approvals is not None
+                else bool(self.cfg.notify_native_approvals)
+            )
             hub = SubscriptionHub(
                 account=account.muse_account,
                 socket_path=account.socket_path,
                 store=self.store,
+                persist_idle_approvals=(enable_native or notify_native),
             )
             runtime.hub = hub
             self.runtimes[account.muse_account] = WeChatRuntime(
@@ -1020,25 +1031,38 @@ class WeChatService:
             else {}
         )
         lease_store = runtime.rt.lease_store or self.lease_store
-        async with AsyncExitStack() as stack:
-            if lease_store is not None:
-                await stack.enter_async_context(
-                    lease_store.hold_lease(
-                        f"{account}:approvals",
-                        LEASE_APPROVAL_PENDING,
-                        account=account,
-                        channel="wechat",
-                        ttl_sec=60.0,
-                        wait_timeout_sec=15.0,
-                        conflict_kinds=SESSION_CONFLICTING_KINDS,
-                        metadata={"op": "list_approvals"},
+        try:
+            async with AsyncExitStack() as stack:
+                if lease_store is not None:
+                    await stack.enter_async_context(
+                        lease_store.hold_lease(
+                            f"{account}:approvals",
+                            LEASE_APPROVAL_PENDING,
+                            account=account,
+                            channel="wechat",
+                            ttl_sec=60.0,
+                            wait_timeout_sec=15.0,
+                            conflict_kinds=SESSION_CONFLICTING_KINDS,
+                            metadata={"op": "list_approvals"},
+                        )
                     )
+                res = await list_native_approvals(
+                    account,
+                    runtime.cfg.web_wake_profile,
+                    runtime.cfg.web_wake_vm_sha256,
+                    **extra_kw,
                 )
-            res = await list_native_approvals(
+        except LeaseTimeoutError:
+            return None, "⏳ 当前账号正在处理其他审批或会话切换，请稍后再试。"
+        except (PermissionError, FileNotFoundError) as exc:
+            log.warning(
+                "[%s] WeChat list_native_approvals local execution failed: %s",
                 account,
-                runtime.cfg.web_wake_profile,
-                runtime.cfg.web_wake_vm_sha256,
-                **extra_kw,
+                type(exc).__name__,
+            )
+            return (
+                None,
+                f"⚠️ 本地 Web Control 执行失败（{type(exc).__name__}），请检查服务权限或 web_control_python 配置。",
             )
         if not res.get("ok"):
             code = str(res.get("code") or "unavailable")
@@ -1076,6 +1100,7 @@ class WeChatService:
                 session_id=str(item.get("session_id") or "") or None,
                 expires_at=exp_sec,
                 is_sensitive_payment=bool(item.get("is_sensitive_payment")),
+                rotate_token=False,
             )
             stored_rows.append(row)
         return stored_rows, ""
@@ -1128,19 +1153,6 @@ class WeChatService:
             target = matches[0]
 
         aid = str(target["native_approval_id"])
-        claimed, claim_status = self.store.claim_native_approval_decision_by_id(
-            account=account,
-            native_approval_id=aid,
-            decision=decision,
-            actor_id=f"wechat:{user_id}",
-        )
-        if claim_status == "payment_allow_blocked":
-            return "🚫 支付/敏感类审批禁止远程一键允许，请前往 Muse App/Web 核对，或发送 /deny 拒绝。"
-        if claim_status == "expired":
-            return "⌛ 该审批已过期。"
-        if claim_status != "claimed" or claimed is None:
-            return f"ℹ️ 该审批状态已变更（{claim_status}），未重复提交。"
-
         extra_kw = (
             {"worker_python": self.cfg.web_control_python}
             if self.cfg.web_control_python
@@ -1162,35 +1174,68 @@ class WeChatService:
                             metadata={"op": "decide_approval", "approval_id": aid},
                         )
                     )
-                res = await submit_native_approval(
-                    account,
-                    runtime.cfg.web_wake_profile,
-                    runtime.cfg.web_wake_vm_sha256,
-                    aid,
-                    decision,
-                    expected_request_hash=str(claimed.get("request_hash") or "") or None,
-                    **extra_kw,
+                claimed, claim_status = self.store.claim_native_approval_decision_by_id(
+                    account=account,
+                    native_approval_id=aid,
+                    decision=decision,
+                    actor_id=f"wechat:{user_id}",
                 )
-        except Exception as exc:
-            self.store.finalize_native_approval_decision(
-                account=account,
-                native_approval_id=aid,
-                outcome="unknown",
-                remote_status="",
-                error=f"{type(exc).__name__}: {exc}",
-            )
-            return f"⚠️ 提交审批结果未知（{type(exc).__name__}），请到 Muse App/Web 核对。"
+                if claim_status == "payment_allow_blocked":
+                    return "🚫 支付/敏感类审批禁止远程一键允许，请前往 Muse App/Web 核对，或发送 /deny 拒绝。"
+                if claim_status == "expired":
+                    return "⌛ 该审批已过期。"
+                if claim_status != "claimed" or claimed is None:
+                    return f"ℹ️ 该审批状态已变更（{claim_status}），未重复提交。"
 
-        outcome = str(res.get("outcome") or "unknown")
-        remote_status = str(res.get("remote_status") or "")
-        code = str(res.get("code") or "")
-        final_row = self.store.finalize_native_approval_decision(
-            account=account,
-            native_approval_id=aid,
-            outcome=outcome,
-            remote_status=remote_status,
-            error=code if outcome != "accepted" else "",
-        )
+                try:
+                    res = await submit_native_approval(
+                        account,
+                        runtime.cfg.web_wake_profile,
+                        runtime.cfg.web_wake_vm_sha256,
+                        aid,
+                        decision,
+                        expected_request_hash=str(claimed.get("request_hash") or "") or None,
+                        **extra_kw,
+                    )
+                except (PermissionError, FileNotFoundError) as exc:
+                    self.store.rollback_native_approval_submission(
+                        account,
+                        aid,
+                        error=f"{type(exc).__name__}: {exc}",
+                    )
+                    log.warning(
+                        "[%s] WeChat submit_native_approval local execution failed for %s: %s",
+                        account,
+                        aid[:16],
+                        type(exc).__name__,
+                    )
+                    return (
+                        f"⚠️ 本地 Web Control 执行失败（{type(exc).__name__}），审批未被提交，"
+                        "请检查服务权限或 web_control_python 配置后重试。"
+                    )
+                except Exception as exc:
+                    self.store.finalize_native_approval_decision(
+                        account=account,
+                        native_approval_id=aid,
+                        outcome="unknown",
+                        remote_status="",
+                        error=f"{type(exc).__name__}: {exc}",
+                    )
+                    return f"⚠️ 提交审批结果未知（{type(exc).__name__}），请到 Muse App/Web 核对。"
+
+                outcome = str(res.get("outcome") or "unknown")
+                remote_status = str(res.get("remote_status") or "")
+                code = str(res.get("code") or "")
+                final_row = self.store.finalize_native_approval_decision(
+                    account=account,
+                    native_approval_id=aid,
+                    outcome=outcome,
+                    remote_status=remote_status,
+                    error=code if outcome != "accepted" else "",
+                )
+        except LeaseTimeoutError:
+            return "⏳ 当前账号正在处理其他审批或会话切换，请稍后重试。"
+
         final_state = (final_row or {}).get("state", "APPROVAL_UNKNOWN")
         if final_state == STATE_APPROVAL_CONFIRMED:
             return "✅ 已确认允许（仅此次），Muse 将继续执行。"
@@ -1257,6 +1302,15 @@ class WeChatService:
                 )
         except LeaseTimeoutError:
             return "⏳ 当前账号已有其他实时预览或截图正在占用浏览器会话，请稍后再试。"
+        except (PermissionError, FileNotFoundError) as exc:
+            log.warning(
+                "[%s] WeChat capture_browser_screenshot local execution failed: %s",
+                account,
+                type(exc).__name__,
+            )
+            return (
+                f"⚠️ 本地 Web Control 执行失败（{type(exc).__name__}），请检查服务权限或 web_control_python 配置。"
+            )
         if artifact is None:
             code = str(meta.get("code") or "unavailable")
             details = meta.get("available_task_details")
@@ -1510,6 +1564,7 @@ class WeChatService:
                                         session_id=_session_id,
                                         expires_at=exp_sec,
                                         is_sensitive_payment=bool(rec.get("is_sensitive_payment")),
+                                        rotate_token=False,
                                     )
                                 except Exception:
                                     log.warning("[%s] could not persist WeChat native approval %s", _account, aid[:16], exc_info=True)

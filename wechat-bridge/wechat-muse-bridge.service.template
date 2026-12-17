@@ -5,6 +5,25 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+# Default hardening (`User=wechat-muse`, `Group=wechat-muse`, `NoNewPrivileges=true`,
+# `ProtectHome=true`, `RestrictSUIDSGID=true`, empty `CapabilityBoundingSet=`) is designed
+# for SDK-only WeChat deployments where `web_wake_profile`, `enable_native_approvals`, and
+# `enable_browser_screenshots` are all disabled.
+#
+# IMPORTANT — Web Wake & Web Control (`runuser` / `setuid`) requirement:
+# Enabling `web_wake_profile`, `enable_native_approvals`, or `enable_browser_screenshots`
+# on WeChat spawns per-account unprivileged `muse-wake-<account>` workers via `runuser` or
+# `create_subprocess_exec(..., user=uid, group=gid)` (`setuid`/`setgid`), which fails with
+# `PermissionError` under non-root `User=wechat-muse`, `NoNewPrivileges=true`,
+# `RestrictSUIDSGID=true`, `ProtectHome=true`, or empty `CapabilityBoundingSet=`.
+# When enabling Web Wake or Web Control on WeChat:
+#   1. Remove `User=wechat-muse`, `Group=wechat-muse`, `NoNewPrivileges=true`,
+#      `ProtectHome=true`, `RestrictSUIDSGID=true`, and `CapabilityBoundingSet=`
+#      (running as root solely to drop privileges into `muse-wake-<account>`).
+#   2. Retain `0600 root:root` permissions on `/etc/wechat-muse-bridge/config.json`.
+#   3. For dual-channel deployments sharing `/var/lib/tg-muse-gateway` SQLite WAL files
+#      with `tg-muse-gateway`, configure `SupplementaryGroups=muse-bridge` (or shared group)
+#      and `UMask=0007` (while keeping config/credential files `0600`).
 User=wechat-muse
 Group=wechat-muse
 # For dual-channel deployments sharing /var/lib/tg-muse-gateway WAL files with tg-muse-gateway,
@@ -38,11 +57,11 @@ CapabilityBoundingSet=
 AmbientCapabilities=
 SystemCallArchitectures=native
 # Steady-state SDK-only footprint is ~40 MB RAM and <10 tasks (fits easily on a 512 MB / 1 GB VPS).
-# If optional Web Wake (web_wake_profile) is enabled on WeChat, headless Chromium briefly peaks at
+# If optional Web Wake (`web_wake_profile`) or Web Control (`enable_native_approvals` /
+# `enable_browser_screenshots`) is enabled on WeChat, headless Chromium briefly peaks at
 # ~300-450 MB RAM and ~150-250 threads — TasksMax=128 causes exit 14 (session_error).
 # Using MemoryHigh=512M + MemoryMax=1G + TasksMax=512 keeps 1 GB VPSes (with swap) stable while
-# allowing Web Wake to complete; note Web Wake also spawns `runuser -u muse-wake-<account>`, so
-# remove User=/NoNewPrivileges=/ProtectHome= only when WeChat itself invokes Web Wake.
+# allowing Web Wake / Web Control to complete (see the `User=` / `setuid` note at top of [Service]).
 MemoryHigh=512M
 MemoryMax=1G
 TasksMax=512
