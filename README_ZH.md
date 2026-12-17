@@ -1,5 +1,7 @@
 <div align="center">
 
+![Telegram & 微信 Muse 远程控制桥](docs/assets/social-preview.png)
+
 # Telegram & 微信 Muse 远程控制桥 (`v3.3.0`)
 
 **Meta Muse AI 助手的 7×24 自托管远程控制网关 —— 同时支持 Telegram 与微信（iLink）、云端 VM 按需唤醒/自动休眠、原生审批交互卡片与云端浏览器真实截图（`/screen`）**

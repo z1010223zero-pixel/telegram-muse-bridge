@@ -1,5 +1,7 @@
 <div align="center">
 
+![Telegram & WeChat Muse Bridge](docs/assets/social-preview.png)
+
 # Telegram & WeChat Muse Bridge (`v3.3.0`)
 
 **24/7 Self-Hosted Remote Control for Meta Muse AI Agents — Telegram, WeChat (iLink), On-Demand Cloud VM Wake-Up, Native Approval Cards & Cloud Browser Screenshots**
