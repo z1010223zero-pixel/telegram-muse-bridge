@@ -910,14 +910,44 @@ class TaskStore:
                     (account, native_approval_id),
                 ).fetchone()
                 if existing is not None:
+                    # Recover cards whose initial Telegram send failed before
+                    # binding (card_message_id is still NULL while WAITING):
+                    # rotate a fresh opaque callback token safely since no card
+                    # was ever bound.
+                    if (
+                        existing["state"] == STATE_WAITING_APPROVAL
+                        and existing["card_message_id"] is None
+                    ):
+                        self._db.execute(
+                            "UPDATE approval_requests SET request_hash=?, sanitized_summary=?,"
+                            " is_sensitive_payment=?, expires_at=?, callback_token_hash=?,"
+                            " dispatch_state='card_pending', updated_at=?"
+                            " WHERE account=? AND native_approval_id=?",
+                            (
+                                request_hash,
+                                sanitized_summary[:1000],
+                                1 if is_sensitive_payment else 0,
+                                expires_at,
+                                token_hash,
+                                ts,
+                                account,
+                                native_approval_id,
+                            ),
+                        )
+                        refreshed = self._db.execute(
+                            "SELECT * FROM approval_requests WHERE account=? AND native_approval_id=?",
+                            (account, native_approval_id),
+                        ).fetchone()
+                        self._db.commit()
+                        return dict(refreshed), True, raw_token
                     self._db.commit()
                     return dict(existing), False, None
                 self._db.execute(
                     "INSERT INTO approval_requests ("
                     "account, channel, turn_id, session_id, native_approval_id,"
                     " request_hash, sanitized_summary, is_sensitive_payment, state,"
-                    " expires_at, callback_token_hash, created_at, updated_at"
-                    ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    " expires_at, callback_token_hash, dispatch_state, created_at, updated_at"
+                    ") VALUES (?,?,?,?,?,?,?,?,?,?,?,'card_pending',?,?)",
                     (
                         account,
                         channel,
@@ -956,9 +986,24 @@ class TaskStore:
         with self._lock, self._db:
             cur = self._db.execute(
                 "UPDATE approval_requests SET card_chat_id=?, card_thread_id=?,"
-                " card_message_id=?, updated_at=?"
+                " card_message_id=?, dispatch_state='card_sent', last_error='', updated_at=?"
                 " WHERE account=? AND native_approval_id=?",
                 (str(chat_id), thread_id, int(message_id), time.time(), account, native_approval_id),
+            )
+            return cur.rowcount == 1
+
+    def record_native_approval_card_failure(
+        self,
+        account: str,
+        native_approval_id: str,
+        error: str,
+    ) -> bool:
+        """Record a card-send error while keeping card_message_id NULL for retry."""
+        with self._lock, self._db:
+            cur = self._db.execute(
+                "UPDATE approval_requests SET dispatch_state='card_failed', last_error=?, updated_at=?"
+                " WHERE account=? AND native_approval_id=? AND card_message_id IS NULL",
+                (str(error or "")[:500], time.time(), account, native_approval_id),
             )
             return cur.rowcount == 1
 
@@ -1107,14 +1152,20 @@ class TaskStore:
                 norm_out = str(outcome or "").lower()
                 norm_remote = str(remote_status or "").lower()
                 if norm_out == "accepted":
-                    if norm_remote in ("denied", "rejected") or decision == "deny_once":
-                        next_state = STATE_APPROVAL_DENIED
-                    elif norm_remote == "expired":
-                        next_state = STATE_APPROVAL_EXPIRED
-                    else:
+                    if decision == "allow_once" and norm_remote in ("approved", "allowed"):
                         next_state = STATE_APPROVAL_CONFIRMED
-                    dispatch_state = "confirmed"
-                elif norm_out == "expired" or norm_remote == "expired":
+                        dispatch_state = "confirmed"
+                    elif decision == "deny_once" and norm_remote in ("denied", "rejected"):
+                        next_state = STATE_APPROVAL_DENIED
+                        dispatch_state = "confirmed"
+                    elif norm_remote in ("expired", "cancelled", "canceled"):
+                        next_state = STATE_APPROVAL_EXPIRED
+                        dispatch_state = "expired"
+                    else:
+                        # Never assume confirmed without an explicit matching server terminal status.
+                        next_state = STATE_APPROVAL_UNKNOWN
+                        dispatch_state = "unconfirmed"
+                elif norm_out == "expired" or norm_remote in ("expired", "cancelled", "canceled"):
                     next_state = STATE_APPROVAL_EXPIRED
                     dispatch_state = "expired"
                 elif norm_out == "rejected":

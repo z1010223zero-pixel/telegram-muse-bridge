@@ -25,24 +25,33 @@ _PROFILE_USER_RE = re.compile(r"^muse-wake-[a-z0-9-]+$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 DEFAULT_WORKER_PYTHON = "/opt/muse-web-wake/venv/bin/python"
-DEFAULT_EXTRA_SITE_PATHS = (
-    "/opt/musegadget/venv/lib/python3.14/site-packages",
-    "/opt/wechat-muse-bridge/venv/lib/python3.14/site-packages",
-)
+DEFAULT_MUSEGADGET_VENV_LIB = "/opt/musegadget/venv/lib"
 MAX_WORKER_STDOUT_BYTES = 16 * 1024 * 1024
 
 
-def _discover_extra_pythonpath() -> str:
+def _resolve_worker_python(worker_python: str | None = None) -> str:
+    chosen = (worker_python or os.environ.get("MUSE_WEB_CONTROL_PYTHON") or DEFAULT_WORKER_PYTHON).strip()
+    return chosen or DEFAULT_WORKER_PYTHON
+
+
+def _discover_extra_pythonpath(extra_pythonpath: str | None = None) -> str:
+    """Build worker PYTHONPATH without coupling to unrelated channel venvs.
+
+    The isolated Web Control venv (``requirements-web-control.txt``) owns
+    ``playwright``, ``cryptography``, and ``websockets``. Only the official
+    ``musegadget`` SDK site-packages (for ``musegadget.noise`` / ``LinkSession``)
+    and any explicitly configured extra paths are added.
+    """
     paths: list[str] = [str(Path(__file__).resolve().parent)]
-    for candidate in DEFAULT_EXTRA_SITE_PATHS:
-        if Path(candidate).is_dir():
-            paths.append(candidate)
-    # Also scan version-agnostic site-packages if Python minor version differs
-    for venv_root in ("/opt/musegadget/venv/lib", "/opt/wechat-muse-bridge/venv/lib"):
-        root = Path(venv_root)
-        if not root.is_dir():
-            continue
-        for sp in sorted(root.glob("python*/site-packages")):
+    env_extra = extra_pythonpath if extra_pythonpath is not None else os.environ.get("MUSE_WEB_CONTROL_EXTRA_PYTHONPATH", "")
+    for raw_entry in str(env_extra or "").split(os.pathsep):
+        entry = raw_entry.strip()
+        if entry and entry not in paths and Path(entry).is_dir():
+            paths.append(entry)
+
+    sdk_lib = Path(os.environ.get("MUSEGADGET_VENV_LIB", DEFAULT_MUSEGADGET_VENV_LIB))
+    if sdk_lib.is_dir():
+        for sp in sorted(sdk_lib.glob("python*/site-packages")):
             s = str(sp)
             if s not in paths and sp.is_dir():
                 paths.append(s)
@@ -67,7 +76,8 @@ async def _run_worker(
     expected_sha256: str,
     args: list[str],
     timeout_sec: float = 40.0,
-    worker_python: str = DEFAULT_WORKER_PYTHON,
+    worker_python: str | None = None,
+    extra_pythonpath: str | None = None,
 ) -> dict[str, Any]:
     uid, gid, home_dir = _validate_worker_identity(user, expected_sha256)
     script_path = str(Path(__file__).resolve().with_name("muse_web_control.py"))
@@ -75,10 +85,10 @@ async def _run_worker(
         "HOME": home_dir,
         "PATH": "/usr/bin:/bin",
         "LANG": "C.UTF-8",
-        "PYTHONPATH": _discover_extra_pythonpath(),
+        "PYTHONPATH": _discover_extra_pythonpath(extra_pythonpath),
     }
     proc = await asyncio.create_subprocess_exec(
-        worker_python,
+        _resolve_worker_python(worker_python),
         "-s",
         script_path,
         *args,
@@ -147,6 +157,7 @@ async def list_native_approvals(
     expected_sha256: str,
     *,
     timeout_sec: float = 35.0,
+    worker_python: str | None = None,
 ) -> dict[str, Any]:
     return await _run_worker(
         account=account,
@@ -154,6 +165,7 @@ async def list_native_approvals(
         expected_sha256=expected_sha256,
         args=["list-approvals", expected_sha256],
         timeout_sec=timeout_sec,
+        worker_python=worker_python,
     )
 
 
@@ -164,21 +176,29 @@ async def submit_native_approval(
     approval_id: str,
     decision: str,
     *,
+    expected_request_hash: str | None = None,
     timeout_sec: float = 40.0,
+    worker_python: str | None = None,
 ) -> dict[str, Any]:
     if not _SAFE_ID_RE.fullmatch(str(approval_id or "")):
         return {"ok": False, "outcome": "rejected", "code": "invalid_approval_id"}
     if decision not in ALLOWED_NATIVE_DECISIONS:
         return {"ok": False, "outcome": "rejected", "code": "invalid_decision"}
+    args = ["decide-approval", expected_sha256, approval_id, decision]
+    if expected_request_hash:
+        if not re.fullmatch(r"[0-9a-f]{16,64}", str(expected_request_hash)):
+            return {"ok": False, "outcome": "rejected", "code": "invalid_request_hash"}
+        args.extend(["--expected-hash", str(expected_request_hash)])
     res = await _run_worker(
         account=account,
         user=user,
         expected_sha256=expected_sha256,
-        args=["decide-approval", expected_sha256, approval_id, decision],
+        args=args,
         timeout_sec=timeout_sec,
+        worker_python=worker_python,
     )
     if "outcome" not in res:
-        res["outcome"] = "accepted" if res.get("ok") else "unknown"
+        res["outcome"] = "unknown"
     return res
 
 
@@ -194,6 +214,7 @@ async def capture_browser_screenshot(
     task_id: str | None = None,
     action_id: str | None = None,
     timeout_sec: float = 45.0,
+    worker_python: str | None = None,
 ) -> tuple[ArtifactRecord | None, dict[str, Any]]:
     args = ["capture-browser", expected_sha256]
     if task_id:
@@ -204,6 +225,8 @@ async def capture_browser_screenshot(
         if not _SAFE_ID_RE.fullmatch(action_id):
             return None, {"ok": False, "code": "invalid_action_id"}
         args.extend(["--action-id", action_id])
+    if session_id and _SAFE_ID_RE.fullmatch(str(session_id)):
+        args.extend(["--session-id", str(session_id)])
 
     res = await _run_worker(
         account=account,
@@ -211,6 +234,7 @@ async def capture_browser_screenshot(
         expected_sha256=expected_sha256,
         args=args,
         timeout_sec=timeout_sec,
+        worker_python=worker_python,
     )
     if not res.get("ok"):
         return None, {k: v for k, v in res.items() if k != "image_b64"}
@@ -224,13 +248,16 @@ async def capture_browser_screenshot(
         return None, {"ok": False, "code": "invalid_image_b64"}
 
     expected_digest = str(res.get("sha256") or "").lower()
+    # Bind the artifact to the authoritative Muse task_session_id returned by
+    # /api/computer/context rather than assuming the caller's Telegram session.
+    authoritative_session = str(res.get("task_session_id") or "").strip() or None
     try:
         record = artifact_store.ingest_image_bytes(
             raw,
             account=account,
             channel=channel,
             turn_id=turn_id,
-            session_id=session_id,
+            session_id=authoritative_session,
             native_artifact_id=str(res.get("artifact_id") or "browser"),
             kind=str(res.get("source_kind") or "browser_screenshot"),
         )

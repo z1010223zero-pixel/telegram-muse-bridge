@@ -77,6 +77,8 @@ from runtime_lease import (
     DEFAULT_SLEEP_LEASE_TTL_SEC,
     DEFAULT_TURN_SUBMIT_LEASE_TTL_SEC,
     DEFAULT_WAKE_LEASE_TTL_SEC,
+    LEASE_APPROVAL_PENDING,
+    LEASE_BROWSER_SESSION,
     LEASE_SESSION,
     LEASE_TURN_SUBMIT,
     LEASE_WAKE,
@@ -366,6 +368,7 @@ class GatewayConfig:
     notify_native_approvals: bool = False
     enable_native_approvals: bool = False
     enable_browser_screenshots: bool = False
+    web_control_python: str | None = None
 
 
 def sanitize_inbox_filename(raw: str, fallback: str = "file.bin", max_len: int = 96) -> str:
@@ -671,6 +674,7 @@ def load_config(path: str | Path, *, check_permissions: bool = True) -> GatewayC
         notify_native_approvals=global_notify_native_approvals,
         enable_native_approvals=global_enable_native_approvals,
         enable_browser_screenshots=global_enable_browser_screenshots,
+        web_control_python=(str(raw.get("web_control_python") or "").strip() or None),
     )
 
 
@@ -1877,13 +1881,19 @@ class Gateway:
                     card_text, markup = format_native_approval_card(
                         rec, account=rt.cfg.name, callback_token=raw_token
                     )
-                    sent = await rt.tg.send_message(
-                        chat_id,
-                        card_text,
-                        reply_to_message_id=reply_to,
-                        thread_id=thread_id,
-                        reply_markup=markup,
-                    )
+                    try:
+                        sent = await rt.tg.send_message(
+                            chat_id,
+                            card_text,
+                            reply_to_message_id=reply_to,
+                            thread_id=thread_id,
+                            reply_markup=markup,
+                        )
+                    except Exception as exc:
+                        self.store.record_native_approval_card_failure(
+                            rt.cfg.name, aid, f"{type(exc).__name__}: {exc}"
+                        )
+                        raise
                     msg_id = sent.get("message_id") if isinstance(sent, dict) else None
                     if isinstance(msg_id, int):
                         self.store.bind_native_approval_card(
@@ -1892,6 +1902,10 @@ class Gateway:
                             chat_id=chat_id,
                             thread_id=thread_id,
                             message_id=msg_id,
+                        )
+                    else:
+                        self.store.record_native_approval_card_failure(
+                            rt.cfg.name, aid, "telegram_missing_message_id"
                         )
                 return
 
@@ -2288,9 +2302,20 @@ class Gateway:
                     thread_id=thread_id,
                 )
                 return True
-            res = await self._list_native_approvals(
-                rt.cfg.name, rt.cfg.web_wake_profile, rt.cfg.web_wake_vm_sha256
-            )
+            async with self.lease_store.hold_lease(
+                f"{rt.cfg.name}:approvals:list",
+                LEASE_APPROVAL_PENDING,
+                account=rt.cfg.name,
+                channel="telegram",
+                ttl_sec=60.0,
+                wait_timeout_sec=15.0,
+                conflict_kinds=SESSION_CONFLICTING_KINDS,
+                metadata={"op": "list_approvals"},
+            ):
+                extra_kw = {"worker_python": self.cfg.web_control_python} if self.cfg.web_control_python else {}
+                res = await self._list_native_approvals(
+                    rt.cfg.name, rt.cfg.web_wake_profile, rt.cfg.web_wake_vm_sha256, **extra_kw
+                )
             if not res.get("ok"):
                 code = str(res.get("code") or "unavailable")
                 msg_text = (
@@ -2337,22 +2362,41 @@ class Gateway:
             parts = cmd.split()
             task_arg = parts[1].strip() if len(parts) >= 2 else None
             turn_tag = f"screen-{int(time.time())}-{msg_id or 0}"
-            artifact, meta = await self._capture_browser_screenshot(
-                rt.cfg.name,
-                rt.cfg.web_wake_profile,
-                rt.cfg.web_wake_vm_sha256,
-                artifact_store=self.artifact_store,
+            extra_kw = {"worker_python": self.cfg.web_control_python} if self.cfg.web_control_python else {}
+            async with self.lease_store.hold_lease(
+                f"{rt.cfg.name}:browser",
+                LEASE_BROWSER_SESSION,
+                account=rt.cfg.name,
                 channel="telegram",
-                turn_id=turn_tag,
-                session_id=rt.resolve_session_id(chat_id, thread_id),
-                task_id=task_arg,
-            )
+                ttl_sec=60.0,
+                wait_timeout_sec=15.0,
+                conflict_kinds=SESSION_CONFLICTING_KINDS,
+                metadata={"op": "screen", "task_id": task_arg or ""},
+            ):
+                artifact, meta = await self._capture_browser_screenshot(
+                    rt.cfg.name,
+                    rt.cfg.web_wake_profile,
+                    rt.cfg.web_wake_vm_sha256,
+                    artifact_store=self.artifact_store,
+                    channel="telegram",
+                    turn_id=turn_tag,
+                    session_id=rt.resolve_session_id(chat_id, thread_id),
+                    task_id=task_arg,
+                    **extra_kw,
+                )
             if artifact is None:
                 code = str(meta.get("code") or "unavailable")
+                avail = meta.get("available_tasks") or []
                 if code == "vm_sleeping":
                     err_msg = "💤 Muse VM 当前处于休眠状态（/screen 默认不唤醒休眠 VM）。"
                 elif code == "no_active_browser_task":
                     err_msg = "🌐 当前没有活跃的 Muse 云端浏览器任务画面。"
+                elif code == "task_not_found":
+                    avail_text = f"\n当前可用任务：{', '.join(avail[:5])}" if avail else ""
+                    err_msg = f"⚠️ 未找到指定的浏览器任务 `{task_arg}`，已拒绝回退到其他任务。{avail_text}"
+                elif code == "ambiguous_browser_tasks":
+                    avail_text = "\n".join(f"• /screen {tid}" for tid in avail[:5])
+                    err_msg = f"🔀 当前存在多个云端浏览器任务，请显式指定任务 ID：\n{avail_text}"
                 else:
                     err_msg = f"⚠️ 暂未获取到云端浏览器截图（{code}）。"
                 await rt.tg.send_message(chat_id, err_msg, reply_to_message_id=reply_to, thread_id=thread_id)
@@ -2971,15 +3015,29 @@ class Gateway:
             await rt.tg.clear_inline_keyboard(chat_id, msg_id)
 
         native_id = str(rec["native_approval_id"])
+        expected_hash = str(rec.get("request_hash") or "")
+        extra_kw = {"worker_python": self.cfg.web_control_python} if self.cfg.web_control_python else {}
         try:
-            result = await self._submit_native_approval(
-                rt.cfg.name,
-                rt.cfg.web_wake_profile,
-                rt.cfg.web_wake_vm_sha256,
-                native_id,
-                decision,
-            )
-            outcome = str(result.get("outcome") or ("accepted" if result.get("ok") else "unknown"))
+            async with self.lease_store.hold_lease(
+                f"{rt.cfg.name}:approval:{native_id}",
+                LEASE_APPROVAL_PENDING,
+                account=rt.cfg.name,
+                channel="telegram",
+                ttl_sec=60.0,
+                wait_timeout_sec=15.0,
+                conflict_kinds=SESSION_CONFLICTING_KINDS,
+                metadata={"op": "decide_approval", "approval_id": native_id},
+            ):
+                result = await self._submit_native_approval(
+                    rt.cfg.name,
+                    rt.cfg.web_wake_profile,
+                    rt.cfg.web_wake_vm_sha256,
+                    native_id,
+                    decision,
+                    expected_request_hash=expected_hash,
+                    **extra_kw,
+                )
+            outcome = str(result.get("outcome") or "unknown")
             remote_status = str(result.get("remote_status") or "")
             err = str(result.get("code") or "")
         except Exception as exc:

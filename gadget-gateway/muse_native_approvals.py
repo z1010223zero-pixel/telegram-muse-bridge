@@ -328,6 +328,11 @@ def _parse_approval_item(raw: Any, *, default_status: str = "unknown") -> Native
     )
 
 
+def parse_approval_item(raw: Any, *, default_status: str = "unknown") -> NativeApprovalRecord | None:
+    """Parse one Muse approval dict into an allowlisted, sanitized record."""
+    return _parse_approval_item(raw, default_status=default_status)
+
+
 def parse_approvals_snapshot(payload: Mapping[str, Any]) -> ApprovalSnapshot:
     """Parse ``approvals.snapshot`` into strictly allowlisted records."""
     if not isinstance(payload, Mapping):
