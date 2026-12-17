@@ -350,6 +350,7 @@ class AuditPR27HotfixTests(unittest.IsolatedAsyncioTestCase):
                 )
                 pending = store.list_pending_native_approvals("demo", now=now)
                 self.assertEqual([r["native_approval_id"] for r in pending], ["ap-live"])
+                self.assertEqual(store.recover_stuck_native_approvals(stale_sec=10.0, now=now), 0)
             finally:
                 store.close()
 

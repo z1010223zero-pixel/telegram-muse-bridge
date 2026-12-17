@@ -4357,7 +4357,7 @@ class Gateway:
         # Recover any native approval rows left in APPROVAL_SUBMITTING by a prior crash
         # immediately on startup so /sleep and card recovery aren't blocked for 5 minutes.
         try:
-            recovered = self.store.recover_stuck_native_approvals(stale_after_sec=10.0)
+            recovered = self.store.recover_stuck_native_approvals(stale_sec=10.0)
             if recovered:
                 log.warning("Recovered %d stuck native approval submission(s) on startup", recovered)
         except Exception:
