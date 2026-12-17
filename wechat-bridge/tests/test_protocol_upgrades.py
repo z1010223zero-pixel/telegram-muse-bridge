@@ -15,14 +15,13 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import httpx
-from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from muse_delivery import TaskStore
 from wechat_bridge.burst import BurstMerger
 from wechat_bridge.context_store import ContextTokenStore
 from wechat_bridge.ilink_client import ILinkClient, ILinkClientConfig
 from wechat_bridge.login import LoginError, run_login
-from wechat_bridge.media import MediaError, WeChatMediaManager
+from wechat_bridge.media import MediaError, WeChatMediaManager, _encrypt_aes_ecb
 from wechat_bridge.models import Credentials, ILinkMessage, MessageItem, QRCode, QRStatus, QRStatusValue
 from wechat_bridge.notifier import OutboundDeliveryManager, WeChatNotifier
 from wechat_bridge.quote_cache import QuoteCache
@@ -33,13 +32,6 @@ from wechat_bridge.service_config import WeChatAccountConfig, WeChatGatewayConfi
 BASE = "https://ilinkai.weixin.qq.com"
 CDN_HOST = "novac2c.cdn.weixin.qq.com"
 KEY = bytes.fromhex("00112233445566778899aabbccddeeff")
-
-
-def _encrypt_aes_ecb(data: bytes, key: bytes = KEY) -> bytes:
-    pad = 16 - (len(data) % 16)
-    padded = data + bytes([pad]) * pad
-    enc = Cipher(algorithms.AES(key), modes.ECB()).encryptor()
-    return enc.update(padded) + enc.finalize()
 
 
 def _public_resolver(host: str, port: int):
@@ -253,7 +245,7 @@ class BurstIdleResetTests(unittest.IsolatedAsyncioTestCase):
 class MediaResumeAndOutboundTests(unittest.IsolatedAsyncioTestCase):
     async def test_resumable_range_download_across_206_and_transient_503(self):
         plaintext = b"hello resumable wechat cdn download payload!" * 4
-        ciphertext = _encrypt_aes_ecb(plaintext)
+        ciphertext = _encrypt_aes_ecb(plaintext, KEY)
         half = len(ciphertext) // 2
         requests_seen: list[dict[str, str]] = []
         attempt = 0
