@@ -20,7 +20,7 @@ _GW_DIR = Path(__file__).resolve().parent.parent
 if str(_GW_DIR) not in sys.path:
     sys.path.insert(0, str(_GW_DIR))
 
-from muse_delivery import TaskStore
+from muse_delivery import TaskStore, strip_controls
 from muse_native_approvals import _detect_sensitive_payment
 from tg_muse_ondemand_gateway import AccountConfig, AccountRuntime, load_config
 
@@ -134,6 +134,10 @@ class AuditPR29FinalPolishTests(unittest.IsolatedAsyncioTestCase):
             with self.assertLogs("tg_muse_gateway", level="WARNING") as cm:
                 load_config(cfg_path, check_permissions=True)
             self.assertTrue(any("use_side_chat=false" in line for line in cm.output))
+
+    def test_strip_controls_removes_internal_hatch_widget_markup(self) -> None:
+        raw = "回复正文\n\n[[hatch_widget:widget-230b19ad-59f3-4eaf-9f39-1ff9db042543]]\n"
+        self.assertEqual(strip_controls(raw), "回复正文")
 
 
 if __name__ == "__main__":

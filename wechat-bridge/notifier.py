@@ -472,11 +472,13 @@ class WeChatNotifier:
         account: str,
         destination: str,
         turn_id: str,
+        emit_status_messages: bool = False,
     ) -> None:
         self.manager = manager
         self.account = account
         self.destination = destination
         self.turn_id = turn_id
+        self.emit_status_messages = emit_status_messages
         self._status_visible = False
 
     @property
@@ -488,6 +490,8 @@ class WeChatNotifier:
         return None
 
     async def ensure_status(self, text: str) -> None:
+        if not self.emit_status_messages:
+            return
         self._status_visible = True
         await self.manager.publish(
             account=self.account,
@@ -499,7 +503,8 @@ class WeChatNotifier:
         )
 
     async def set_status(self, text: str) -> None:
-        if text[:1] not in ("✅", "⏹", "⚠️", "❌"):
+        allowed_prefixes = ("✅", "⏹", "⚠️", "❌") if self.emit_status_messages else ("⏹", "⚠️", "❌")
+        if not text.startswith(allowed_prefixes):
             return
         await self.manager.publish(
             account=self.account,

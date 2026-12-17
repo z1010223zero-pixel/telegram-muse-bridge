@@ -218,14 +218,31 @@ class OutboundDeliveryManagerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row["status"], "uncertain")
         self.assertIsNone(row["receipt_id"])
 
-    async def test_notifier_status_keys_are_turn_scoped_and_ignore_nonterminal_status(self):
+    async def test_notifier_status_silent_by_default_and_turn_scoped_when_opted_in(self):
         self.context_tokens.set("wechat-account", "owner-1", "context-1")
         manager = self.make_manager(self.delivered_handler(self.requests))
+
+        # Default (emit_status_messages=False): suppress noisy "is working" & "✅" bubbles
+        quiet_notifier = WeChatNotifier(
+            manager,
+            account="muse-shared",
+            destination="owner-1",
+            turn_id="turn-quiet",
+        )
+        await quiet_notifier.ensure_status("is working")
+        await quiet_notifier.set_status("✅ 完成 · 0分12秒")
+        self.assertEqual(len(self.requests), 0)
+        await quiet_notifier.set_status("⚠️ timeout")
+        self.assertEqual(len(self.requests), 1)
+        self.requests.clear()
+
+        # Opt-in (emit_status_messages=True): emit start & terminal status bubbles
         notifier = WeChatNotifier(
             manager,
             account="muse-shared",
             destination="owner-1",
             turn_id="turn-2",
+            emit_status_messages=True,
         )
 
         await notifier.ensure_status("working")
@@ -240,6 +257,7 @@ class OutboundDeliveryManagerTests(unittest.IsolatedAsyncioTestCase):
             for row in self.store.pending_outbound_deliveries(
                 channel="wechat", statuses=("delivered",)
             )
+            if str(row["idempotency_key"]).startswith("turn-2:")
         }
         self.assertEqual(len(keys), 2)
         self.assertTrue(all(key.startswith("turn-2:status:") for key in keys))

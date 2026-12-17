@@ -554,6 +554,114 @@ class SessionAlertAndServiceIntegrationTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 tstore.close()
 
+    async def test_wechat_image_passes_multimodal_vision_payload_and_real_extension(self):
+        from wechat_bridge.media import sniff_image_mime
+        from wechat_bridge.service import _extract_image_payload
+
+        fake_jpeg = b"\xff\xd8\xff\xe0" + b"JPEGDATA" * 8
+        fake_png = b"\x89PNG\r\n\x1a\n" + b"PNGDATA" * 8
+        self.assertEqual(sniff_image_mime(fake_jpeg), ("image/jpeg", ".jpg"))
+        self.assertEqual(sniff_image_mime(fake_png), ("image/png", ".png"))
+        self.assertIsNone(sniff_image_mime(b"plain text file"))
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            img_path = root / "shot.jpg"
+            img_path.write_bytes(fake_jpeg)
+            payload = _extract_image_payload([str(img_path)])
+            self.assertIsNotNone(payload)
+            assert payload is not None
+            self.assertEqual(payload["mime_type"], "image/jpeg")
+            self.assertEqual(payload["filename"], "shot.jpg")
+            self.assertEqual(base64.b64decode(payload["data_base64"]), fake_jpeg)
+
+            # Verify WeChatService._process_batch forwards image= to driver.submit()
+            cred_dir = root / "creds"
+            CredentialStore(cred_dir / "alice").save(
+                Credentials("bot-secret", "bot-1", "owner-1", BASE)
+            )
+            cfg = WeChatGatewayConfig(
+                turn_db=str(root / "turns.sqlite3"),
+                state_file=str(root / "state.json"),
+                credential_dir=str(cred_dir),
+                inbox_dir=str(root / "inbox"),
+                accounts=(
+                    WeChatAccountConfig(
+                        name="alice",
+                        muse_account="muse-alice",
+                        socket_path=str(root / "muse.sock"),
+                        systemd_unit="muse.service",
+                    ),
+                ),
+            )
+            submitted: list[tuple[str, dict | None]] = []
+
+            class _VisionDriver:
+                def __init__(self, **kw) -> None:
+                    pass
+
+                async def submit(self, text: str, *, image: dict | None = None):
+                    submitted.append((text, image))
+                    return True, ""
+
+                async def run(self) -> str:
+                    return "finished"
+
+                async def close_tracking(self) -> None:
+                    pass
+
+            transport = httpx.MockTransport(lambda req: httpx.Response(200, json={"ret": 0}))
+            service = WeChatService(cfg, transports={"alice": transport})
+            service.initialize()
+            try:
+                runtime = service.runtimes["muse-alice"]
+                runtime.rt.ensure_awake = AsyncMock(return_value=(True, False))
+                with patch("wechat_bridge.service.TurnDriver", _VisionDriver):
+                    await service._process_batch(
+                        runtime,
+                        [
+                            {
+                                "event_id": "ev-img-only",
+                                "message_id": "m-img-1",
+                                "from_user_id": "owner-1",
+                                "text": "",
+                                "voice_text": "",
+                                "has_media": True,
+                                "media_paths": [str(img_path)],
+                                "quoted_contexts": [],
+                                "too_long": False,
+                                "command": False,
+                            }
+                        ],
+                    )
+                    # Quoted image follow-up also passes vision image!
+                    await service._process_batch(
+                        runtime,
+                        [
+                            {
+                                "event_id": "ev-quote-img",
+                                "message_id": "m-img-2",
+                                "from_user_id": "owner-1",
+                                "text": "这是哪个厂商？",
+                                "voice_text": "",
+                                "has_media": False,
+                                "media_paths": [],
+                                "quoted_contexts": [{"text": "", "media_path": str(img_path)}],
+                                "too_long": False,
+                                "command": False,
+                            }
+                        ],
+                    )
+                self.assertEqual(len(submitted), 2)
+                self.assertIn("请直接结合图片内容回复", submitted[0][0])
+                self.assertIsNotNone(submitted[0][1])
+                self.assertEqual(submitted[0][1]["mime_type"], "image/jpeg")
+                self.assertIn("这是哪个厂商", submitted[1][0])
+                self.assertIsNotNone(submitted[1][1])
+                self.assertEqual(submitted[1][1]["mime_type"], "image/jpeg")
+            finally:
+                await service.shutdown()
+
     async def test_service_voice_transcription_quote_context_and_typing_lifecycle(self):
         with tempfile.TemporaryDirectory() as temp:
             cred_dir = Path(temp) / "creds"

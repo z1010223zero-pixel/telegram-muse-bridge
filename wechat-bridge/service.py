@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import hashlib
 import json
 import logging
@@ -47,7 +48,7 @@ from tg_muse_ondemand_gateway import AccountConfig, AccountRuntime, MuseSocketCl
 from .burst import BurstMerger
 from .context_store import ContextTokenStore
 from .ilink_client import DEFAULT_LONG_POLL_TIMEOUT_MS, ILinkClient, ILinkClientConfig
-from .media import DEFAULT_CDN_BASE_URL, MediaError, WeChatMediaManager
+from .media import DEFAULT_CDN_BASE_URL, MediaError, WeChatMediaManager, sniff_image_mime
 from .models import Credentials, ILinkError, ILinkMessage
 from .notifier import OutboundDeliveryManager, WeChatNotifier
 from .quote_cache import QuoteCache
@@ -58,6 +59,7 @@ from .sync_store import SyncStore
 
 log = logging.getLogger(__name__)
 MAX_INBOUND_TEXT_CHARS = 60_000
+MAX_VISION_IMAGE_BYTES = 10 * 1024 * 1024
 MAX_BATCH_TASKS = 64
 PENDING_SWEEP_SECONDS = 0.5
 INBOX_CLEANUP_SECONDS = 300.0
@@ -174,6 +176,42 @@ class SessionAlertTracker:
             self._save()
             return "poll_failing_repeat"
         return None
+
+
+def _extract_image_payload(paths: list[str]) -> dict[str, str] | None:
+    """Load the first valid downloaded image (<=10 MiB) as a multimodal Muse image payload."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    for raw_path in paths:
+        if not raw_path:
+            continue
+        fd = -1
+        try:
+            fd = os.open(raw_path, flags)
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > MAX_VISION_IMAGE_BYTES:
+                continue
+            with os.fdopen(fd, "rb") as handle:
+                fd = -1
+                data = handle.read(MAX_VISION_IMAGE_BYTES + 1)
+            if len(data) > MAX_VISION_IMAGE_BYTES:
+                continue
+            detected = sniff_image_mime(data)
+            if detected is None:
+                continue
+            mime, ext = detected
+            stem = Path(raw_path).stem or "wechat-image"
+            return {
+                "filename": f"{stem}{ext}",
+                "mime_type": mime,
+                "data_base64": base64.b64encode(data).decode("ascii"),
+            }
+        except OSError:
+            continue
+        finally:
+            if fd >= 0:
+                with suppress(OSError):
+                    os.close(fd)
+    return None
 
 
 @dataclass
@@ -882,12 +920,16 @@ class WeChatService:
             )
             return
         parts: list[str] = []
+        quoted_media_paths: list[str] = []
+        has_user_text = False
         for item in items:
             for quoted in item.get("quoted_contexts") or ():
                 if not isinstance(quoted, Mapping):
                     continue
                 q_text = str(quoted.get("text") or "").strip()
                 q_media = str(quoted.get("media_path") or "").strip()
+                if q_media:
+                    quoted_media_paths.append(q_media)
                 if q_text and q_media:
                     parts.append(f"[引用消息: {q_text} (附件: {q_media})]")
                 elif q_text:
@@ -896,9 +938,11 @@ class WeChatService:
                     parts.append(f"[引用附件: {q_media}]")
             item_text = str(item.get("text") or "").strip()
             if item_text:
+                has_user_text = True
                 parts.append(item_text)
             item_voice = str(item.get("voice_text") or "").strip()
             if item_voice:
+                has_user_text = True
                 parts.append(f"[语音转写] {item_voice}")
         media_paths = [
             str(path)
@@ -906,7 +950,12 @@ class WeChatService:
             for path in item.get("media_paths", ())
             if isinstance(path, str) and path
         ]
+        image_payload = _extract_image_payload(media_paths) or _extract_image_payload(
+            quoted_media_paths
+        )
         if media_paths:
+            if image_payload is not None and not has_user_text:
+                parts.append("用户发送了一张图片，请直接结合图片内容回复。")
             parts.extend(f"[用户上传的附件: {path}]" for path in media_paths)
         text = "\n".join(part for part in parts if part)
         if not text:
@@ -1012,7 +1061,11 @@ class WeChatService:
                     assert self.outbox is not None
                     view = TurnView(session_id, channel="wechat")
                     notifier = WeChatNotifier(
-                        self.outbox, account=account, destination=user_id, turn_id=turn_id
+                        self.outbox,
+                        account=account,
+                        destination=user_id,
+                        turn_id=turn_id,
+                        emit_status_messages=self.cfg.emit_status_messages,
                     )
                     on_approval = None
                     if self.cfg.notify_native_approvals:
@@ -1042,7 +1095,13 @@ class WeChatService:
                         lease_store=lease_store,
                     )
                     try:
-                        ok, detail = await driver.submit(text)
+                        if image_payload is not None:
+                            try:
+                                ok, detail = await driver.submit(text, image=image_payload)
+                            except TypeError:
+                                ok, detail = await driver.submit(text)
+                        else:
+                            ok, detail = await driver.submit(text)
                     except BaseException:
                         if hasattr(driver, "close_tracking"):
                             await driver.close_tracking()
@@ -1104,6 +1163,7 @@ class WeChatService:
                         account=account,
                         destination=destination,
                         turn_id=row["turn_id"],
+                        emit_status_messages=self.cfg.emit_status_messages,
                     )
                     resumed_on_approval = None
                     if self.cfg.notify_native_approvals:
