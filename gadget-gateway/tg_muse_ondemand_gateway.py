@@ -815,6 +815,11 @@ class TelegramClient:
     async def get_me(self) -> dict[str, Any]:
         return await self.call("getMe", timeout=15.0)
 
+    async def set_my_commands(self, commands: list[dict[str, str]]) -> bool:
+        """Register the bot's native Telegram '/' command menu."""
+        res = await self.call("setMyCommands", {"commands": commands}, timeout=15.0)
+        return bool(res)
+
     async def get_updates(self, offset: int | None, timeout_sec: int) -> list[dict[str, Any]]:
         payload: dict[str, Any] = {
             "timeout": timeout_sec,
@@ -1842,6 +1847,40 @@ class Gateway:
         if rt.cfg.enable_native_approvals is not None:
             return bool(rt.cfg.enable_native_approvals)
         return bool(self.cfg.enable_native_approvals)
+
+    def _build_bot_commands(self, rt: AccountRuntime) -> list[dict[str, str]]:
+        """Build the per-account native Telegram '/' menu matching enabled features."""
+        commands = [
+            {"command": "status", "description": "查看 Muse 唤醒/休眠状态与会话"},
+            {"command": "sleep", "description": "立即休眠并断开 Muse 连接"},
+            {"command": "new", "description": "新建一个隔离侧会话"},
+            {"command": "main", "description": "切回 Muse 主对话"},
+            {"command": "sessions", "description": "查看所有侧会话列表"},
+            {"command": "use", "description": "切换到指定序号的侧会话"},
+            {"command": "rename", "description": "给指定侧会话重命名"},
+        ]
+        if self._native_approvals_enabled(rt) or self._native_approval_notices_enabled(rt):
+            commands.append(
+                {"command": "approvals", "description": "查看并处理 Muse 原生审批"}
+            )
+        if self._browser_screenshots_enabled(rt):
+            commands.append(
+                {"command": "screen", "description": "抓取 Muse 云端浏览器当前截图"}
+            )
+        return commands
+
+    async def _sync_bot_commands(self, rt: AccountRuntime) -> None:
+        commands = self._build_bot_commands(rt)
+        try:
+            await rt.tg.set_my_commands(commands)
+            log.info(
+                "[%s] Synced %d Telegram native commands: %s",
+                rt.cfg.name,
+                len(commands),
+                ", ".join(f"/{c['command']}" for c in commands),
+            )
+        except Exception as exc:
+            log.warning("[%s] setMyCommands failed (non-fatal): %s", rt.cfg.name, exc)
 
     def _browser_screenshots_enabled(self, rt: AccountRuntime) -> bool:
         if rt.cfg.enable_browser_screenshots is not None:
@@ -3243,6 +3282,7 @@ class Gateway:
                     rt.sock.socket_path,
                     rt.cfg.idle_timeout_sec,
                 )
+                await self._sync_bot_commands(rt)
                 break
             except Exception as exc:
                 log.warning("[%s] getMe failed, retrying in 5s: %s", rt.cfg.name, exc)
