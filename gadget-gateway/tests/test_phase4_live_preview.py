@@ -397,6 +397,137 @@ class Phase4GatewayWatchTests(unittest.IsolatedAsyncioTestCase):
                 gw.store.close()
                 gw.lease_store.close()
 
+    async def test_watch_uses_single_streaming_session_across_multiple_frames(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            gw, rt, tg = self._make_gateway(root, enable_watch=True)
+            try:
+                png1 = _make_png(16, 12, b"stream1")
+                png2 = _make_png(16, 12, b"stream2")
+                sha1 = hashlib.sha256(png1).hexdigest()
+                sha2 = hashlib.sha256(png2).hexdigest()
+                open_calls = []
+                capture_calls = []
+                closed_flag = {"closed": False}
+
+                class FakeStreamSession:
+                    @property
+                    def closed(self) -> bool:
+                        return closed_flag["closed"]
+
+                    async def capture(
+                        self,
+                        *,
+                        artifact_store: ArtifactStore,
+                        channel: str,
+                        turn_id: str,
+                        session_id=None,
+                        task_id=None,
+                        if_none_match_sha256=None,
+                        include_task_lease=True,
+                        allow_default_fallback=False,
+                        **kwargs,
+                    ):
+                        capture_calls.append((task_id, if_none_match_sha256, allow_default_fallback))
+                        idx = len(capture_calls)
+                        if idx == 1:
+                            rec = artifact_store.ingest_image_bytes(
+                                png1,
+                                account="duoji",
+                                channel=channel,
+                                turn_id=turn_id,
+                                session_id="default",
+                                native_artifact_id="sf1",
+                                kind="browser_latest_screenshot",
+                            )
+                            return rec, {
+                                "ok": True,
+                                "unchanged": False,
+                                "task_id": "browser-task:t-stream",
+                                "domain": "example.com",
+                                "task_status": "Running",
+                                "control_owner": "agent",
+                                "step_count": 1,
+                                "sha256": sha1,
+                            }
+                        rec = artifact_store.ingest_image_bytes(
+                            png2,
+                            account="duoji",
+                            channel=channel,
+                            turn_id=turn_id,
+                            session_id="default",
+                            native_artifact_id="sf2",
+                            kind="browser_latest_screenshot",
+                        )
+                        return rec, {
+                            "ok": True,
+                            "unchanged": False,
+                            "task_id": "browser-task:t-stream",
+                            "domain": "example.com",
+                            "task_status": "Running",
+                            "control_owner": "agent",
+                            "step_count": 2,
+                            "sha256": sha2,
+                        }
+
+                    async def close(self) -> None:
+                        closed_flag["closed"] = True
+
+                async def fake_open(account, user, sha, **kwargs):
+                    open_calls.append((account, user, sha, kwargs))
+                    return FakeStreamSession(), {"type": "ready", "ok": True, "vm_state": "RUNNING"}
+
+                gw._open_browser_watch_session = fake_open
+                await gw._handle_command(rt, "/watch 30", 100, None, 20)
+                for _ in range(50):
+                    if tg.sent_photos:
+                        break
+                    await asyncio.sleep(0.02)
+                self.assertEqual(len(open_calls), 1)
+                self.assertEqual(len(tg.sent_photos), 1)
+                kb = tg.sent_photos[0]["reply_markup"]["inline_keyboard"][0]
+                now_cb = kb[0]["callback_data"]
+                stop_cb = kb[1]["callback_data"]
+
+                await gw._process_callback(
+                    rt,
+                    {
+                        "id": "cq-s1",
+                        "data": now_cb,
+                        "from": {"id": 100},
+                        "message": {"chat": {"id": 100}, "message_id": 500},
+                    },
+                    upd_id=10,
+                )
+                for _ in range(50):
+                    if len(tg.edited_media) >= 1:
+                        break
+                    await asyncio.sleep(0.02)
+                self.assertEqual(len(open_calls), 1)
+                self.assertEqual(len(capture_calls), 2)
+                self.assertEqual(capture_calls[1][0], "browser-task:t-stream")
+                self.assertEqual(capture_calls[1][1], sha1)
+
+                await gw._process_callback(
+                    rt,
+                    {
+                        "id": "cq-s2",
+                        "data": stop_cb,
+                        "from": {"id": 100},
+                        "message": {"chat": {"id": 100}, "message_id": 500},
+                    },
+                    upd_id=11,
+                )
+                for _ in range(50):
+                    if not gw._active_watches:
+                        break
+                    await asyncio.sleep(0.02)
+                self.assertTrue(closed_flag["closed"])
+                self.assertEqual(gw.lease_store.list_active(account="duoji"), [])
+            finally:
+                gw.store.close()
+                gw.lease_store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

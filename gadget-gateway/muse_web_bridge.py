@@ -35,6 +35,11 @@ def _is_safe_id(value: str | None) -> bool:
 DEFAULT_WORKER_PYTHON = "/opt/muse-web-wake/venv/bin/python"
 DEFAULT_MUSEGADGET_VENV_LIB = "/opt/musegadget/venv/lib"
 MAX_WORKER_STDOUT_BYTES = 16 * 1024 * 1024
+_WEB_CONTROL_SCRIPT = Path(__file__).resolve().with_name("muse_web_control.py")
+
+
+class _StdoutOverflowError(Exception):
+    """Raised when a worker emits a line exceeding MAX_WORKER_STDOUT_BYTES."""
 
 
 def _resolve_worker_python(worker_python: str | None = None) -> str:
@@ -88,7 +93,7 @@ async def _run_worker(
     extra_pythonpath: str | None = None,
 ) -> dict[str, Any]:
     uid, gid, home_dir = _validate_worker_identity(user, expected_sha256)
-    script_path = str(Path(__file__).resolve().with_name("muse_web_control.py"))
+    script_path = str(_WEB_CONTROL_SCRIPT)
     env = {
         "HOME": home_dir,
         "PATH": "/usr/bin:/bin",
@@ -216,6 +221,52 @@ async def submit_native_approval(
     return res
 
 
+def _ingest_capture_result(
+    res: dict[str, Any],
+    *,
+    artifact_store: ArtifactStore,
+    account: str,
+    channel: str,
+    turn_id: str,
+) -> tuple[ArtifactRecord | None, dict[str, Any]]:
+    meta = dict(res)
+    if not meta.get("ok"):
+        meta.pop("image_b64", None)
+        return None, meta
+    if meta.get("unchanged"):
+        meta.pop("image_b64", None)
+        return None, meta
+
+    b64 = meta.pop("image_b64", "")
+    if not isinstance(b64, str) or not b64:
+        return None, {"ok": False, "code": "missing_image_bytes"}
+    try:
+        raw = base64.b64decode(b64, validate=True)
+    except ValueError:
+        return None, {"ok": False, "code": "invalid_image_b64"}
+
+    expected_digest = str(meta.get("sha256") or "").lower()
+    # Bind the artifact to the authoritative Muse task_session_id returned by
+    # /api/computer/context rather than assuming the caller's Telegram session.
+    authoritative_session = str(meta.get("task_session_id") or "").strip() or None
+    try:
+        record = artifact_store.ingest_image_bytes(
+            raw,
+            account=account,
+            channel=channel,
+            turn_id=turn_id,
+            session_id=authoritative_session,
+            native_artifact_id=str(meta.get("artifact_id") or "browser"),
+            kind=str(meta.get("source_kind") or "browser_screenshot"),
+        )
+    except ArtifactError as exc:
+        return None, {"ok": False, "code": "artifact_rejected", "detail": str(exc)}
+
+    if expected_digest and record.sha256 != expected_digest:
+        return None, {"ok": False, "code": "sha256_mismatch"}
+    return record, meta
+
+
 async def capture_browser_screenshot(
     account: str,
     user: str,
@@ -261,37 +312,328 @@ async def capture_browser_screenshot(
         timeout_sec=timeout_sec,
         worker_python=worker_python,
     )
-    if not res.get("ok"):
-        return None, {k: v for k, v in res.items() if k != "image_b64"}
-    if res.get("unchanged"):
-        res.pop("image_b64", None)
-        return None, res
+    return _ingest_capture_result(
+        res,
+        artifact_store=artifact_store,
+        account=account,
+        channel=channel,
+        turn_id=turn_id,
+    )
 
-    b64 = res.pop("image_b64", "")
-    if not isinstance(b64, str) or not b64:
-        return None, {"ok": False, "code": "missing_image_bytes"}
+
+class BrowserWatchSession:
+    """Persistent NDJSON streaming handle to a single ``watch-browser`` worker."""
+
+    def __init__(
+        self,
+        *,
+        account: str,
+        proc: asyncio.subprocess.Process,
+        init_meta: dict[str, Any] | None = None,
+    ) -> None:
+        self.account = account
+        self._proc = proc
+        self.init_meta: dict[str, Any] = dict(init_meta or {})
+        self._lock = asyncio.Lock()
+        self._stdout_buf = bytearray()
+        self._closed = False
+
+    @property
+    def closed(self) -> bool:
+        return self._closed or self._proc.returncode is not None
+
+    async def __aenter__(self) -> "BrowserWatchSession":
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        await self.close()
+
+    def _signal_process_group(self, sig: int) -> None:
+        proc = self._proc
+        if proc.returncode is not None:
+            return
+        try:
+            os.killpg(proc.pid, sig)
+        except (ProcessLookupError, PermissionError, OSError):
+            if proc.returncode is not None:
+                return
+            try:
+                if sig == signal.SIGKILL:
+                    proc.kill()
+                else:
+                    proc.terminate()
+            except ProcessLookupError:
+                pass
+
+    async def _read_json_line(self, timeout_sec: float) -> dict[str, Any]:
+        assert self._proc.stdout is not None
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(0.05, float(timeout_sec))
+        while True:
+            nl_idx = self._stdout_buf.find(b"\n")
+            if nl_idx != -1:
+                if nl_idx > MAX_WORKER_STDOUT_BYTES:
+                    raise _StdoutOverflowError()
+                raw_line = bytes(self._stdout_buf[:nl_idx])
+                del self._stdout_buf[: nl_idx + 1]
+                text = raw_line.decode("utf-8", "replace").strip()
+                if not text:
+                    return {"ok": False, "code": "malformed_json"}
+                try:
+                    parsed = json.loads(text)
+                except (ValueError, json.JSONDecodeError):
+                    return {"ok": False, "code": "malformed_json"}
+                if not isinstance(parsed, dict):
+                    return {"ok": False, "code": "invalid_json_type"}
+                return parsed
+            if len(self._stdout_buf) > MAX_WORKER_STDOUT_BYTES:
+                raise _StdoutOverflowError()
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise asyncio.TimeoutError
+            chunk = await asyncio.wait_for(self._proc.stdout.read(65536), timeout=remaining)
+            if not chunk:
+                if self._stdout_buf:
+                    if len(self._stdout_buf) > MAX_WORKER_STDOUT_BYTES:
+                        raise _StdoutOverflowError()
+                    raw_line = bytes(self._stdout_buf)
+                    self._stdout_buf.clear()
+                    text = raw_line.decode("utf-8", "replace").strip()
+                    if text:
+                        try:
+                            parsed = json.loads(text)
+                        except (ValueError, json.JSONDecodeError):
+                            return {"ok": False, "code": "malformed_json"}
+                        if not isinstance(parsed, dict):
+                            return {"ok": False, "code": "invalid_json_type"}
+                        return parsed
+                try:
+                    await asyncio.wait_for(self._proc.wait(), timeout=2.0)
+                except asyncio.TimeoutError:
+                    pass
+                rc = self._proc.returncode
+                return {"ok": False, "code": f"empty_exit_{rc}", "fatal": True}
+            self._stdout_buf.extend(chunk)
+
+    async def capture(
+        self,
+        *,
+        artifact_store: ArtifactStore,
+        channel: str,
+        turn_id: str,
+        session_id: str | None = None,
+        task_id: str | None = None,
+        action_id: str | None = None,
+        if_none_match_sha256: str | None = None,
+        include_task_lease: bool = True,
+        allow_default_fallback: bool = False,
+        timeout_sec: float = 20.0,
+    ) -> tuple[ArtifactRecord | None, dict[str, Any]]:
+        async with self._lock:
+            if self.closed:
+                self._closed = True
+                return None, {"ok": False, "code": "session_closed", "fatal": True}
+
+            if task_id and not _is_safe_id(task_id):
+                return None, {"ok": False, "code": "invalid_task_id"}
+            if action_id and not _is_safe_id(action_id):
+                return None, {"ok": False, "code": "invalid_action_id"}
+            if session_id and not _is_safe_id(str(session_id)):
+                return None, {"ok": False, "code": "invalid_session_id"}
+            digest = ""
+            if if_none_match_sha256:
+                digest = str(if_none_match_sha256).strip().lower()
+                if not _SHA256_RE.fullmatch(digest):
+                    return None, {"ok": False, "code": "invalid_sha256"}
+
+            req: dict[str, Any] = {
+                "cmd": "capture",
+                "include_task_lease": bool(include_task_lease),
+                "allow_default_fallback": bool(allow_default_fallback),
+            }
+            if task_id:
+                req["task_id"] = task_id
+            if action_id:
+                req["action_id"] = action_id
+            if session_id:
+                req["session_id"] = str(session_id)
+            if digest:
+                req["if_none_match_sha256"] = digest
+
+            assert self._proc.stdin is not None
+            try:
+                try:
+                    self._proc.stdin.write((json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8"))
+                    await asyncio.wait_for(self._proc.stdin.drain(), timeout=min(5.0, float(timeout_sec)))
+                except asyncio.TimeoutError:
+                    await self.close()
+                    return None, {"ok": False, "code": "timeout", "fatal": True}
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    await self.close()
+                    return None, {"ok": False, "code": "session_closed", "fatal": True}
+
+                try:
+                    res = await self._read_json_line(timeout_sec)
+                except asyncio.TimeoutError:
+                    log.warning("[%s] Web control watch capture timed out", self.account)
+                    await self.close()
+                    return None, {"ok": False, "code": "timeout", "fatal": True}
+                except _StdoutOverflowError:
+                    log.warning("[%s] Web control watch stdout exceeded limit", self.account)
+                    await self.close()
+                    return None, {"ok": False, "code": "stdout_overflow", "fatal": True}
+            except BaseException:
+                await self.close()
+                raise
+
+            code = str(res.get("code") or "")
+            if (
+                res.get("fatal")
+                or res.get("type") == "stopped"
+                or code.startswith("empty_exit_")
+                or code in ("malformed_json", "invalid_json_type")
+            ):
+                await self.close()
+                if res.get("type") == "stopped":
+                    return None, {
+                        "ok": False,
+                        "code": "session_closed",
+                        "reason": str(res.get("reason") or ""),
+                        "fatal": True,
+                    }
+                clean = {k: v for k, v in res.items() if k != "image_b64"}
+                clean["fatal"] = True
+                return None, clean
+
+            return _ingest_capture_result(
+                res,
+                artifact_store=artifact_store,
+                account=self.account,
+                channel=channel,
+                turn_id=turn_id,
+            )
+
+    async def close(self) -> None:
+        self._closed = True
+        proc = self._proc
+        if proc.returncode is not None:
+            if proc.stdin is not None and not proc.stdin.is_closing():
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+            return
+
+        cancelled = False
+        try:
+            if proc.stdin is not None and not proc.stdin.is_closing():
+                try:
+                    proc.stdin.write(b'{"cmd":"stop"}\n')
+                    await asyncio.wait_for(proc.stdin.drain(), timeout=1.0)
+                except (BrokenPipeError, ConnectionResetError, OSError, asyncio.TimeoutError):
+                    pass
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+            if proc.returncode is None:
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=3.0)
+                except asyncio.TimeoutError:
+                    pass
+        except asyncio.CancelledError:
+            cancelled = True
+        finally:
+            if proc.stdin is not None and not proc.stdin.is_closing():
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+            if proc.returncode is None:
+                self._signal_process_group(signal.SIGTERM)
+                try:
+                    await asyncio.wait_for(asyncio.shield(proc.wait()), timeout=3.0)
+                except asyncio.TimeoutError:
+                    pass
+                except asyncio.CancelledError:
+                    cancelled = True
+            if proc.returncode is None:
+                self._signal_process_group(signal.SIGKILL)
+                try:
+                    await asyncio.wait_for(asyncio.shield(proc.wait()), timeout=3.0)
+                except asyncio.TimeoutError:
+                    pass
+                except asyncio.CancelledError:
+                    cancelled = True
+
+        if cancelled:
+            raise asyncio.CancelledError
+
+
+async def open_browser_watch_session(
+    account: str,
+    user: str,
+    expected_sha256: str,
+    *,
+    max_duration_sec: float = 120.0,
+    idle_timeout_sec: float = 45.0,
+    startup_timeout_sec: float = 40.0,
+    worker_python: str | None = None,
+    extra_pythonpath: str | None = None,
+) -> tuple[BrowserWatchSession | None, dict[str, Any]]:
+    uid, gid, home_dir = _validate_worker_identity(user, expected_sha256)
+    script_path = str(_WEB_CONTROL_SCRIPT)
+    env = {
+        "HOME": home_dir,
+        "PATH": "/usr/bin:/bin",
+        "LANG": "C.UTF-8",
+        "PYTHONPATH": _discover_extra_pythonpath(extra_pythonpath),
+    }
+    max_dur = max(5, min(180, int(round(float(max_duration_sec)))))
+    idle_to = max(5, min(120, int(round(float(idle_timeout_sec)))))
+    args = [
+        "watch-browser",
+        expected_sha256,
+        "--max-duration-sec",
+        str(max_dur),
+        "--idle-timeout-sec",
+        str(idle_to),
+    ]
+    proc = await asyncio.create_subprocess_exec(
+        _resolve_worker_python(worker_python),
+        "-s",
+        script_path,
+        *args,
+        user=uid,
+        group=gid,
+        extra_groups=[],
+        umask=0o077,
+        cwd=home_dir,
+        env=env,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    session = BrowserWatchSession(account=account, proc=proc)
     try:
-        raw = base64.b64decode(b64, validate=True)
-    except ValueError:
-        return None, {"ok": False, "code": "invalid_image_b64"}
-
-    expected_digest = str(res.get("sha256") or "").lower()
-    # Bind the artifact to the authoritative Muse task_session_id returned by
-    # /api/computer/context rather than assuming the caller's Telegram session.
-    authoritative_session = str(res.get("task_session_id") or "").strip() or None
-    try:
-        record = artifact_store.ingest_image_bytes(
-            raw,
-            account=account,
-            channel=channel,
-            turn_id=turn_id,
-            session_id=authoritative_session,
-            native_artifact_id=str(res.get("artifact_id") or "browser"),
-            kind=str(res.get("source_kind") or "browser_screenshot"),
-        )
-    except ArtifactError as exc:
-        return None, {"ok": False, "code": "artifact_rejected", "detail": str(exc)}
-
-    if expected_digest and record.sha256 != expected_digest:
-        return None, {"ok": False, "code": "sha256_mismatch"}
-    return record, res
+        handshake = await session._read_json_line(startup_timeout_sec)
+        if handshake.get("ok") and handshake.get("type") == "ready":
+            session.init_meta = dict(handshake)
+            return session, handshake
+        await session.close()
+        if handshake.get("ok"):
+            return None, {"ok": False, "code": "malformed_json"}
+        clean = {k: v for k, v in handshake.items() if k != "image_b64"}
+        return None, clean
+    except asyncio.TimeoutError:
+        log.warning("[%s] Web control watch worker startup timed out", account)
+        await session.close()
+        return None, {"ok": False, "code": "timeout"}
+    except _StdoutOverflowError:
+        log.warning("[%s] Web control watch worker handshake exceeded stdout limit", account)
+        await session.close()
+        return None, {"ok": False, "code": "stdout_overflow"}
+    except BaseException:
+        await session.close()
+        raise

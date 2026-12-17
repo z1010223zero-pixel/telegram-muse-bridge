@@ -31,6 +31,7 @@ import re
 import signal
 import sys
 import urllib.parse
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
@@ -543,13 +544,34 @@ async def _open_noise_session(vm_id: str, vm_name: str, token: str):
     return session, stop, runner
 
 
-async def _close_noise_session(stop: asyncio.Event, runner: asyncio.Task) -> None:
-    stop.set()
-    runner.cancel()
-    try:
-        await runner
-    except BaseException:
-        pass
+_MAX_WATCH_CMD_BYTES = 65536
+_OVERSIZED_LINE = object()
+
+
+async def _close_noise_session(stop: asyncio.Event | None, runner: asyncio.Task | None) -> None:
+    if stop is not None:
+        stop.set()
+    if runner is not None:
+        runner.cancel()
+        try:
+            await runner
+        except BaseException:
+            pass
+
+
+def _is_transport_drop(exc: BaseException, runner: Any) -> bool:
+    if isinstance(exc, (ConnectionError, TimeoutError, OSError, EOFError)):
+        return True
+    if type(exc).__name__.startswith("ConnectionClosed"):
+        return True
+    if (
+        not isinstance(exc, (ValueError, ArtifactError, asyncio.CancelledError))
+        and runner is not None
+        and callable(getattr(runner, "done", None))
+        and runner.done()
+    ):
+        return True
+    return False
 
 
 async def _stream_binary_media(session: Any, path: str, *, max_bytes: int = DEFAULT_MAX_ARTIFACT_BYTES) -> tuple[int, bytes]:
@@ -569,6 +591,23 @@ async def _stream_binary_media(session: Any, path: str, *, max_bytes: int = DEFA
     return status, b"".join(chunks)
 
 
+async def _list_approvals_on_session(session: Any, vm_state: str) -> dict[str, Any]:
+    res = await session.request("GET", "/approvals", timeout=12.0, service="sentinel")
+    status = int(res.get("status", 0) or 0)
+    if status != 200:
+        return {"ok": False, "code": f"sentinel_http_{status}"}
+    body = res.get("response") or {}
+    result = body.get("result") if isinstance(body, dict) and isinstance(body.get("result"), dict) else body
+    snap = parse_approvals_snapshot(result if isinstance(result, dict) else {})
+    return {
+        "ok": True,
+        "vm_state": vm_state,
+        "schema_version": snap.schema_version,
+        "pending": [r.as_safe_dict() for r in snap.pending],
+        "recent_count": len(snap.recent),
+    }
+
+
 async def cmd_list_approvals(expected_sha256: str) -> dict[str, Any]:
     sess_info = await _fetch_web_session(expected_sha256, need_token=True)
     if not sess_info.get("ok"):
@@ -583,22 +622,141 @@ async def cmd_list_approvals(expected_sha256: str) -> dict[str, Any]:
     except (ConnectionError, TimeoutError):
         return {"ok": False, "code": "vm_sleeping", "vm_state": sess_info["vm_state"]}
     try:
-        res = await session.request("GET", "/approvals", timeout=12.0, service="sentinel")
-        status = int(res.get("status", 0) or 0)
-        if status != 200:
-            return {"ok": False, "code": f"sentinel_http_{status}"}
-        body = res.get("response") or {}
-        result = body.get("result") if isinstance(body, dict) and isinstance(body.get("result"), dict) else body
-        snap = parse_approvals_snapshot(result if isinstance(result, dict) else {})
-        return {
-            "ok": True,
-            "vm_state": sess_info["vm_state"],
-            "schema_version": snap.schema_version,
-            "pending": [r.as_safe_dict() for r in snap.pending],
-            "recent_count": len(snap.recent),
-        }
+        return await _list_approvals_on_session(session, sess_info["vm_state"])
     finally:
         await _close_noise_session(stop, runner)
+
+
+async def _decide_approval_on_session(
+    session: Any,
+    aid: str,
+    decision: str,
+    *,
+    expected_request_hash: str | None = None,
+) -> dict[str, Any]:
+    from musegadget.noise.envelope import Header
+
+    encoded_id = urllib.parse.quote(aid, safe="")
+
+    # Pre-submit integrity check: re-fetch the live approval from sentinel
+    # ``GET /approvals`` first (matching the exact schema and request_hash
+    # of ``approvals.snapshot`` / ``list-approvals``), falling back to
+    # ``GET /approvals/{id}`` only when the item is not in the list view.
+    remote_raw: dict[str, Any] | None = None
+    remote_rec = None
+    list_res = await session.request(
+        "GET",
+        "/approvals",
+        timeout=12.0,
+        service="sentinel",
+    )
+    list_status = int(list_res.get("status", 0) or 0)
+    if list_status == 200:
+        list_body = list_res.get("response") or {}
+        list_result = (
+            list_body.get("result")
+            if isinstance(list_body, dict) and isinstance(list_body.get("result"), dict)
+            else list_body
+        )
+        if isinstance(list_result, dict):
+            snap = parse_approvals_snapshot(list_result)
+            for rec in snap.pending:
+                if rec.approval_id == aid:
+                    remote_rec = rec
+                    break
+            if remote_rec is None:
+                for rec in snap.recent:
+                    if rec.approval_id == aid:
+                        remote_rec = rec
+                        break
+            for bucket_key in ("pending_approvals", "recent_approvals", "approvals"):
+                items = list_result.get(bucket_key)
+                if not isinstance(items, list):
+                    continue
+                for item in items:
+                    if isinstance(item, dict) and str(item.get("approval_id") or item.get("id") or "").strip() == aid:
+                        remote_raw = item
+                        break
+                if remote_raw is not None:
+                    break
+
+    if remote_rec is None:
+        detail_res = await session.request(
+            "GET",
+            f"/approvals/{encoded_id}",
+            timeout=12.0,
+            service="sentinel",
+        )
+        detail_status = int(detail_res.get("status", 0) or 0)
+        if detail_status == 410:
+            return {"ok": False, "outcome": "expired", "approval_id": aid, "http_status": detail_status}
+        if detail_status in (400, 403, 404):
+            return {"ok": False, "outcome": "rejected", "approval_id": aid, "http_status": detail_status}
+        if detail_status != 200:
+            return {"ok": False, "outcome": "unknown", "approval_id": aid, "code": f"preflight_http_{detail_status}"}
+
+        detail_body = detail_res.get("response") or {}
+        detail_result = (
+            detail_body.get("result")
+            if isinstance(detail_body, dict) and isinstance(detail_body.get("result"), dict)
+            else detail_body
+        )
+        remote_raw = (
+            detail_result.get("approval")
+            if isinstance(detail_result, dict) and isinstance(detail_result.get("approval"), dict)
+            else None
+        )
+        remote_rec = parse_approval_item(remote_raw) if remote_raw is not None else None
+
+    if remote_rec is None or remote_rec.approval_id != aid:
+        return {"ok": False, "outcome": "rejected", "approval_id": aid, "code": "preflight_invalid_approval"}
+    if not remote_rec.is_pending:
+        out_code = "expired" if remote_rec.status in ("expired", "cancelled") else "rejected"
+        return {
+            "ok": False,
+            "outcome": out_code,
+            "approval_id": aid,
+            "remote_status": remote_rec.status,
+            "code": f"already_{remote_rec.status}",
+        }
+    if remote_rec.is_sensitive_payment and decision == "allow_once":
+        return {"ok": False, "outcome": "rejected", "approval_id": aid, "code": "payment_allow_blocked"}
+    if expected_request_hash and remote_rec.request_hash != expected_request_hash:
+        return {"ok": False, "outcome": "rejected", "approval_id": aid, "code": "request_hash_mismatch"}
+
+    # Match Muse's advertised wire decision for deny (Muse advertises "deny"
+    # rather than "deny_once" in decision_options); never escalate allow_once.
+    wire_decision = decision
+    if decision == "deny_once":
+        advertised: set[str] = set()
+        if isinstance(remote_raw, dict) and isinstance(remote_raw.get("decision_options"), list):
+            for opt in remote_raw["decision_options"]:
+                if isinstance(opt, dict) and isinstance(opt.get("kind"), str):
+                    advertised.add(opt["kind"].strip())
+        if "deny_once" in advertised:
+            wire_decision = "deny_once"
+        elif "deny" in advertised:
+            wire_decision = "deny"
+        elif "deny_for_this_task" in advertised:
+            wire_decision = "deny_for_this_task"
+
+    payload = json.dumps({"approval_id": aid, "decision": wire_decision}).encode("utf-8")
+    res = await session.request(
+        "POST",
+        f"/approvals/{encoded_id}/decide",
+        payload,
+        headers=[Header("Content-Type", "application/json")],
+        timeout=15.0,
+        service="sentinel",
+    )
+    status = int(res.get("status", 0) or 0)
+    body = res.get("response") or {}
+    return classify_decide_response(
+        approval_id=aid,
+        decision=decision,
+        http_status=status,
+        body=body,
+    )
 
 
 async def cmd_decide_approval(
@@ -616,8 +774,6 @@ async def cmd_decide_approval(
     if not sess_info.get("ok"):
         return {"ok": False, "outcome": "unknown", "code": sess_info.get("code", "session_error")}
 
-    from musegadget.noise.envelope import Header
-
     try:
         session, stop, runner = await _open_noise_session(
             sess_info["vm_id"], sess_info["vm_name"], sess_info["token"]
@@ -625,126 +781,11 @@ async def cmd_decide_approval(
     except (ConnectionError, TimeoutError):
         return {"ok": False, "outcome": "unknown", "code": "vm_sleeping", "vm_state": sess_info["vm_state"]}
     try:
-        encoded_id = urllib.parse.quote(aid, safe="")
-
-        # Pre-submit integrity check: re-fetch the live approval from sentinel
-        # ``GET /approvals`` first (matching the exact schema and request_hash
-        # of ``approvals.snapshot`` / ``list-approvals``), falling back to
-        # ``GET /approvals/{id}`` only when the item is not in the list view.
-        remote_raw: dict[str, Any] | None = None
-        remote_rec = None
-        list_res = await session.request(
-            "GET",
-            "/approvals",
-            timeout=12.0,
-            service="sentinel",
-        )
-        list_status = int(list_res.get("status", 0) or 0)
-        if list_status == 200:
-            list_body = list_res.get("response") or {}
-            list_result = (
-                list_body.get("result")
-                if isinstance(list_body, dict) and isinstance(list_body.get("result"), dict)
-                else list_body
-            )
-            if isinstance(list_result, dict):
-                snap = parse_approvals_snapshot(list_result)
-                for rec in snap.pending:
-                    if rec.approval_id == aid:
-                        remote_rec = rec
-                        break
-                if remote_rec is None:
-                    for rec in snap.recent:
-                        if rec.approval_id == aid:
-                            remote_rec = rec
-                            break
-                for bucket_key in ("pending_approvals", "recent_approvals", "approvals"):
-                    items = list_result.get(bucket_key)
-                    if not isinstance(items, list):
-                        continue
-                    for item in items:
-                        if isinstance(item, dict) and str(item.get("approval_id") or item.get("id") or "").strip() == aid:
-                            remote_raw = item
-                            break
-                    if remote_raw is not None:
-                        break
-
-        if remote_rec is None:
-            detail_res = await session.request(
-                "GET",
-                f"/approvals/{encoded_id}",
-                timeout=12.0,
-                service="sentinel",
-            )
-            detail_status = int(detail_res.get("status", 0) or 0)
-            if detail_status == 410:
-                return {"ok": False, "outcome": "expired", "approval_id": aid, "http_status": detail_status}
-            if detail_status in (400, 403, 404):
-                return {"ok": False, "outcome": "rejected", "approval_id": aid, "http_status": detail_status}
-            if detail_status != 200:
-                return {"ok": False, "outcome": "unknown", "approval_id": aid, "code": f"preflight_http_{detail_status}"}
-
-            detail_body = detail_res.get("response") or {}
-            detail_result = (
-                detail_body.get("result")
-                if isinstance(detail_body, dict) and isinstance(detail_body.get("result"), dict)
-                else detail_body
-            )
-            remote_raw = (
-                detail_result.get("approval")
-                if isinstance(detail_result, dict) and isinstance(detail_result.get("approval"), dict)
-                else None
-            )
-            remote_rec = parse_approval_item(remote_raw) if remote_raw is not None else None
-
-        if remote_rec is None or remote_rec.approval_id != aid:
-            return {"ok": False, "outcome": "rejected", "approval_id": aid, "code": "preflight_invalid_approval"}
-        if not remote_rec.is_pending:
-            out_code = "expired" if remote_rec.status in ("expired", "cancelled") else "rejected"
-            return {
-                "ok": False,
-                "outcome": out_code,
-                "approval_id": aid,
-                "remote_status": remote_rec.status,
-                "code": f"already_{remote_rec.status}",
-            }
-        if remote_rec.is_sensitive_payment and decision == "allow_once":
-            return {"ok": False, "outcome": "rejected", "approval_id": aid, "code": "payment_allow_blocked"}
-        if expected_request_hash and remote_rec.request_hash != expected_request_hash:
-            return {"ok": False, "outcome": "rejected", "approval_id": aid, "code": "request_hash_mismatch"}
-
-        # Match Muse's advertised wire decision for deny (Muse advertises "deny"
-        # rather than "deny_once" in decision_options); never escalate allow_once.
-        wire_decision = decision
-        if decision == "deny_once":
-            advertised: set[str] = set()
-            if isinstance(remote_raw, dict) and isinstance(remote_raw.get("decision_options"), list):
-                for opt in remote_raw["decision_options"]:
-                    if isinstance(opt, dict) and isinstance(opt.get("kind"), str):
-                        advertised.add(opt["kind"].strip())
-            if "deny_once" in advertised:
-                wire_decision = "deny_once"
-            elif "deny" in advertised:
-                wire_decision = "deny"
-            elif "deny_for_this_task" in advertised:
-                wire_decision = "deny_for_this_task"
-
-        payload = json.dumps({"approval_id": aid, "decision": wire_decision}).encode("utf-8")
-        res = await session.request(
-            "POST",
-            f"/approvals/{encoded_id}/decide",
-            payload,
-            headers=[Header("Content-Type", "application/json")],
-            timeout=15.0,
-            service="sentinel",
-        )
-        status = int(res.get("status", 0) or 0)
-        body = res.get("response") or {}
-        return classify_decide_response(
-            approval_id=aid,
-            decision=decision,
-            http_status=status,
-            body=body,
+        return await _decide_approval_on_session(
+            session,
+            aid,
+            decision,
+            expected_request_hash=expected_request_hash,
         )
     except Exception as exc:
         return {"ok": False, "outcome": "unknown", "approval_id": aid, "code": type(exc).__name__}
@@ -777,6 +818,161 @@ async def _fetch_browser_task_lease(session: Any, task_id: str) -> dict[str, Any
         return {}
 
 
+async def _capture_browser_on_session(
+    session: Any,
+    vm_state: str,
+    *,
+    task_id: str | None = None,
+    action_id: str | None = None,
+    session_id: str | None = None,
+    if_none_match_sha256: str | None = None,
+    include_task_lease: bool = False,
+    allow_default_fallback: bool = False,
+) -> dict[str, Any]:
+    candidates: list[dict[str, Any]] = []
+    if action_id:
+        safe_aid = _validate_safe_path_id(action_id, "action_id")
+        candidates.append(
+            {
+                "path": f"/api/browser-activity/actions/{safe_aid}/snapshot",
+                "task_id": task_id or "",
+                "task_session_id": "",
+                "artifact_id": safe_aid,
+                "kind": "browser_activity_snapshot",
+            }
+        )
+    else:
+        ctx_res = await session.request("GET", "/api/computer/context", timeout=12.0, service="daemon")
+        ctx_status = int(ctx_res.get("status", 0) or 0)
+        if ctx_status != 200:
+            return {"ok": False, "code": f"context_http_{ctx_status}"}
+        body = ctx_res.get("response") or {}
+        result = body.get("result") if isinstance(body, dict) and isinstance(body.get("result"), dict) else body
+        all_candidates = extract_preview_candidates(result)
+        candidates, err_code, available_tasks = select_preview_candidates(
+            all_candidates,
+            task_id=task_id,
+            session_id=session_id,
+            allow_default_fallback=allow_default_fallback,
+        )
+        if err_code is not None:
+            has_tagged_sessions = any(
+                bool(str(c.get("task_session_id") or "").strip())
+                for c in all_candidates
+            )
+            allowed_task_ids = set(available_tasks[:10])
+            details_by_id: dict[str, dict[str, str]] = {}
+            for cand in all_candidates:
+                if not _candidate_in_scope(
+                    cand,
+                    session_id=session_id,
+                    allow_default_fallback=allow_default_fallback,
+                    has_tagged_sessions=has_tagged_sessions,
+                ):
+                    continue
+                tid = str(cand.get("task_id") or "")
+                if tid and tid in allowed_task_ids and tid not in details_by_id:
+                    details_by_id[tid] = {
+                        "task_id": tid,
+                        "domain": str(cand.get("domain") or "")[:120],
+                        "task_status": str(cand.get("task_status") or "")[:40],
+                    }
+            scoped_tasks = [tid for tid in available_tasks[:10] if tid in details_by_id]
+            return {
+                "ok": False,
+                "code": err_code,
+                "vm_state": vm_state,
+                "available_tasks": scoped_tasks,
+                "available_task_details": [details_by_id[tid] for tid in scoped_tasks],
+            }
+
+    if not candidates:
+        return {"ok": False, "code": "no_active_browser_task", "vm_state": vm_state}
+
+    want_skip_sha = str(if_none_match_sha256 or "").strip().lower()
+    if want_skip_sha and len(want_skip_sha) == 64:
+        first_cand = candidates[0]
+        first_expected = str(first_cand.get("expected_sha256") or "").strip().lower()
+        if first_expected == want_skip_sha:
+            lease_meta = (
+                await _fetch_browser_task_lease(session, str(first_cand.get("task_id") or ""))
+                if include_task_lease
+                else {}
+            )
+            return {
+                "ok": True,
+                "unchanged": True,
+                "artifact_id": first_cand["artifact_id"],
+                "task_id": first_cand["task_id"],
+                "task_session_id": first_cand.get("task_session_id", ""),
+                "source_kind": first_cand["kind"],
+                "domain": first_cand.get("domain", ""),
+                "page_title": first_cand.get("page_title", ""),
+                "task_status": first_cand.get("task_status", ""),
+                "control_owner": lease_meta.get("control_owner") or first_cand.get("control_owner", ""),
+                "step_count": int(first_cand.get("step_count") or 0),
+                "updated_at_ms": int(first_cand.get("updated_at_ms") or 0),
+                "sha256": first_expected,
+            }
+
+    last_status = 0
+    for cand in candidates[:4]:
+        st, raw = await _stream_binary_media(session, cand["path"])
+        last_status = st
+        if st != 200 or not raw:
+            continue
+        try:
+            meta = inspect_image_bytes(raw)
+        except ArtifactError:
+            continue
+        actual_sha = hashlib.sha256(raw).hexdigest()
+        expected_sha = str(cand.get("expected_sha256") or "").lower()
+        if expected_sha and len(expected_sha) == 64 and actual_sha != expected_sha:
+            continue
+        lease_meta = (
+            await _fetch_browser_task_lease(session, str(cand.get("task_id") or ""))
+            if include_task_lease
+            else {}
+        )
+        if want_skip_sha and actual_sha == want_skip_sha:
+            return {
+                "ok": True,
+                "unchanged": True,
+                "artifact_id": cand["artifact_id"],
+                "task_id": cand["task_id"],
+                "task_session_id": cand.get("task_session_id", ""),
+                "source_kind": cand["kind"],
+                "domain": cand.get("domain", ""),
+                "page_title": cand.get("page_title", ""),
+                "task_status": cand.get("task_status", ""),
+                "control_owner": lease_meta.get("control_owner") or cand.get("control_owner", ""),
+                "step_count": int(cand.get("step_count") or 0),
+                "updated_at_ms": int(cand.get("updated_at_ms") or 0),
+                "sha256": actual_sha,
+            }
+        return {
+            "ok": True,
+            "unchanged": False,
+            "artifact_id": cand["artifact_id"],
+            "task_id": cand["task_id"],
+            "task_session_id": cand.get("task_session_id", ""),
+            "source_kind": cand["kind"],
+            "domain": cand.get("domain", ""),
+            "page_title": cand.get("page_title", ""),
+            "task_status": cand.get("task_status", ""),
+            "control_owner": lease_meta.get("control_owner") or cand.get("control_owner", ""),
+            "step_count": int(cand.get("step_count") or 0),
+            "updated_at_ms": int(cand.get("updated_at_ms") or 0),
+            "mime": meta.mime,
+            "width": meta.width,
+            "height": meta.height,
+            "byte_size": len(raw),
+            "sha256": actual_sha,
+            "image_b64": base64.b64encode(raw).decode("ascii"),
+        }
+    return {"ok": False, "code": f"snapshot_unavailable_http_{last_status}"}
+
+
 async def cmd_capture_browser(
     expected_sha256: str,
     *,
@@ -800,149 +996,284 @@ async def cmd_capture_browser(
     except (ConnectionError, TimeoutError):
         return {"ok": False, "code": "vm_sleeping", "vm_state": sess_info["vm_state"]}
     try:
-        candidates: list[dict[str, Any]] = []
-        if action_id:
-            safe_aid = _validate_safe_path_id(action_id, "action_id")
-            candidates.append(
-                {
-                    "path": f"/api/browser-activity/actions/{safe_aid}/snapshot",
-                    "task_id": task_id or "",
-                    "task_session_id": "",
-                    "artifact_id": safe_aid,
-                    "kind": "browser_activity_snapshot",
-                }
-            )
-        else:
-            ctx_res = await session.request("GET", "/api/computer/context", timeout=12.0, service="daemon")
-            ctx_status = int(ctx_res.get("status", 0) or 0)
-            if ctx_status != 200:
-                return {"ok": False, "code": f"context_http_{ctx_status}"}
-            body = ctx_res.get("response") or {}
-            result = body.get("result") if isinstance(body, dict) and isinstance(body.get("result"), dict) else body
-            all_candidates = extract_preview_candidates(result)
-            candidates, err_code, available_tasks = select_preview_candidates(
-                all_candidates,
-                task_id=task_id,
-                session_id=session_id,
-                allow_default_fallback=allow_default_fallback,
-            )
-            if err_code is not None:
-                has_tagged_sessions = any(
-                    bool(str(c.get("task_session_id") or "").strip())
-                    for c in all_candidates
-                )
-                allowed_task_ids = set(available_tasks[:10])
-                details_by_id: dict[str, dict[str, str]] = {}
-                for cand in all_candidates:
-                    if not _candidate_in_scope(
-                        cand,
-                        session_id=session_id,
-                        allow_default_fallback=allow_default_fallback,
-                        has_tagged_sessions=has_tagged_sessions,
-                    ):
-                        continue
-                    tid = str(cand.get("task_id") or "")
-                    if tid and tid in allowed_task_ids and tid not in details_by_id:
-                        details_by_id[tid] = {
-                            "task_id": tid,
-                            "domain": str(cand.get("domain") or "")[:120],
-                            "task_status": str(cand.get("task_status") or "")[:40],
-                        }
-                scoped_tasks = [tid for tid in available_tasks[:10] if tid in details_by_id]
-                return {
-                    "ok": False,
-                    "code": err_code,
-                    "vm_state": sess_info["vm_state"],
-                    "available_tasks": scoped_tasks,
-                    "available_task_details": [details_by_id[tid] for tid in scoped_tasks],
-                }
-
-        if not candidates:
-            return {"ok": False, "code": "no_active_browser_task", "vm_state": sess_info["vm_state"]}
-
-        want_skip_sha = str(if_none_match_sha256 or "").strip().lower()
-        if want_skip_sha and len(want_skip_sha) == 64:
-            first_cand = candidates[0]
-            first_expected = str(first_cand.get("expected_sha256") or "").strip().lower()
-            if first_expected == want_skip_sha:
-                lease_meta = (
-                    await _fetch_browser_task_lease(session, str(first_cand.get("task_id") or ""))
-                    if include_task_lease
-                    else {}
-                )
-                return {
-                    "ok": True,
-                    "unchanged": True,
-                    "artifact_id": first_cand["artifact_id"],
-                    "task_id": first_cand["task_id"],
-                    "task_session_id": first_cand.get("task_session_id", ""),
-                    "source_kind": first_cand["kind"],
-                    "domain": first_cand.get("domain", ""),
-                    "page_title": first_cand.get("page_title", ""),
-                    "task_status": first_cand.get("task_status", ""),
-                    "control_owner": lease_meta.get("control_owner") or first_cand.get("control_owner", ""),
-                    "step_count": int(first_cand.get("step_count") or 0),
-                    "updated_at_ms": int(first_cand.get("updated_at_ms") or 0),
-                    "sha256": first_expected,
-                }
-
-        last_status = 0
-        for cand in candidates[:4]:
-            st, raw = await _stream_binary_media(session, cand["path"])
-            last_status = st
-            if st != 200 or not raw:
-                continue
-            try:
-                meta = inspect_image_bytes(raw)
-            except ArtifactError:
-                continue
-            actual_sha = hashlib.sha256(raw).hexdigest()
-            expected_sha = str(cand.get("expected_sha256") or "").lower()
-            if expected_sha and len(expected_sha) == 64 and actual_sha != expected_sha:
-                continue
-            lease_meta = (
-                await _fetch_browser_task_lease(session, str(cand.get("task_id") or ""))
-                if include_task_lease
-                else {}
-            )
-            if want_skip_sha and actual_sha == want_skip_sha:
-                return {
-                    "ok": True,
-                    "unchanged": True,
-                    "artifact_id": cand["artifact_id"],
-                    "task_id": cand["task_id"],
-                    "task_session_id": cand.get("task_session_id", ""),
-                    "source_kind": cand["kind"],
-                    "domain": cand.get("domain", ""),
-                    "page_title": cand.get("page_title", ""),
-                    "task_status": cand.get("task_status", ""),
-                    "control_owner": lease_meta.get("control_owner") or cand.get("control_owner", ""),
-                    "step_count": int(cand.get("step_count") or 0),
-                    "updated_at_ms": int(cand.get("updated_at_ms") or 0),
-                    "sha256": actual_sha,
-                }
-            return {
-                "ok": True,
-                "unchanged": False,
-                "artifact_id": cand["artifact_id"],
-                "task_id": cand["task_id"],
-                "task_session_id": cand.get("task_session_id", ""),
-                "source_kind": cand["kind"],
-                "domain": cand.get("domain", ""),
-                "page_title": cand.get("page_title", ""),
-                "task_status": cand.get("task_status", ""),
-                "control_owner": lease_meta.get("control_owner") or cand.get("control_owner", ""),
-                "step_count": int(cand.get("step_count") or 0),
-                "updated_at_ms": int(cand.get("updated_at_ms") or 0),
-                "mime": meta.mime,
-                "width": meta.width,
-                "height": meta.height,
-                "byte_size": len(raw),
-                "sha256": actual_sha,
-                "image_b64": base64.b64encode(raw).decode("ascii"),
-            }
-        return {"ok": False, "code": f"snapshot_unavailable_http_{last_status}"}
+        return await _capture_browser_on_session(
+            session,
+            sess_info["vm_state"],
+            task_id=task_id,
+            action_id=action_id,
+            session_id=session_id,
+            if_none_match_sha256=if_none_match_sha256,
+            include_task_lease=include_task_lease,
+            allow_default_fallback=allow_default_fallback,
+        )
     finally:
+        await _close_noise_session(stop, runner)
+
+
+async def cmd_watch_browser(
+    expected_sha256: str,
+    *,
+    max_duration_sec: float = 120.0,
+    idle_timeout_sec: float = 45.0,
+    stdin_readline: Callable[[], Awaitable[bytes]] | None = None,
+    emit: Callable[[dict[str, Any]], None] = _emit,
+) -> int:
+    """Interactive NDJSON stdio streaming loop reusing ONE Noise LinkSession.
+
+    Fetches the short-lived gateway token once (closing Playwright Chromium
+    before opening Noise), then handles ``capture`` / ``ping`` / ``stop``
+    commands over stdin until EOF, ``stop``, ``idle_timeout``, or
+    ``max_duration``.
+    """
+    max_dur = max(0.01, float(max_duration_sec))
+    idle_to = max(0.01, float(idle_timeout_sec))
+
+    sess_info = await _fetch_web_session(expected_sha256, need_token=True)
+    if not sess_info.get("ok"):
+        emit({"type": "error", "ok": False, "code": str(sess_info.get("code") or "session_error")})
+        return 1
+    vm_state = str(sess_info.get("vm_state") or "UNKNOWN")
+    if vm_state in _SLEEPING_STATES:
+        emit({"type": "error", "ok": False, "code": "vm_sleeping", "vm_state": vm_state})
+        return 1
+
+    vm_id = str(sess_info.get("vm_id") or "")
+    vm_name = str(sess_info.get("vm_name") or "")
+    token = str(sess_info.get("token") or "")
+
+    session: Any = None
+    stop: asyncio.Event | None = None
+    runner: asyncio.Task | None = None
+    try:
+        session, stop, runner = await _open_noise_session(vm_id, vm_name, token)
+    except Exception as exc:
+        if isinstance(exc, (ConnectionError, TimeoutError, OSError)) or type(exc).__name__.startswith("ConnectionClosed"):
+            emit({"type": "error", "ok": False, "code": "vm_sleeping", "vm_state": vm_state})
+            return 1
+        raise
+
+    loop = asyncio.get_running_loop()
+    stdin_transport: asyncio.BaseTransport | None = None
+    stdin_buf = bytearray()
+    stdin_eof = False
+
+    try:
+        if stdin_readline is None:
+            reader = asyncio.StreamReader(limit=_MAX_WATCH_CMD_BYTES)
+            protocol = asyncio.StreamReaderProtocol(reader)
+            try:
+                stdin_transport, _ = await loop.connect_read_pipe(lambda: protocol, sys.stdin.buffer)
+            except (PermissionError, OSError):
+                async def _read_line() -> bytes | object:
+                    return b""
+            else:
+                async def _read_line() -> bytes | object:
+                    nonlocal stdin_eof
+                    oversized = False
+                    while True:
+                        nl_idx = stdin_buf.find(b"\n")
+                        if nl_idx != -1:
+                            line = bytes(stdin_buf[: nl_idx + 1])
+                            del stdin_buf[: nl_idx + 1]
+                            if oversized or len(line) > _MAX_WATCH_CMD_BYTES:
+                                return _OVERSIZED_LINE
+                            return line
+                        if len(stdin_buf) > _MAX_WATCH_CMD_BYTES:
+                            oversized = True
+                            stdin_buf.clear()
+                        if stdin_eof:
+                            if oversized:
+                                return _OVERSIZED_LINE
+                            if stdin_buf:
+                                line = bytes(stdin_buf)
+                                stdin_buf.clear()
+                                return line
+                            return b""
+                        chunk = await reader.read(4096)
+                        if not chunk:
+                            stdin_eof = True
+                            continue
+                        if oversized:
+                            nl = chunk.find(b"\n")
+                            if nl != -1:
+                                stdin_buf.extend(chunk[nl + 1 :])
+                                return _OVERSIZED_LINE
+                            continue
+                        stdin_buf.extend(chunk)
+        else:
+            async def _read_line() -> bytes | object:
+                raw = await stdin_readline()
+                if len(raw) > _MAX_WATCH_CMD_BYTES:
+                    return _OVERSIZED_LINE
+                return raw
+
+        emit({"type": "ready", "ok": True, "vm_state": vm_state})
+
+        deadline = loop.time() + max_dur
+        malformed_count = 0
+
+        while True:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                emit({"type": "stopped", "ok": True, "reason": "max_duration"})
+                return 0
+
+            wait_timeout = min(idle_to, remaining)
+            timed_by_max = remaining <= idle_to
+            try:
+                raw_line = await asyncio.wait_for(_read_line(), timeout=wait_timeout)
+            except asyncio.TimeoutError:
+                reason = "max_duration" if (timed_by_max or (deadline - loop.time()) <= 0.0) else "idle_timeout"
+                emit({"type": "stopped", "ok": True, "reason": reason})
+                return 0
+
+            if raw_line is _OVERSIZED_LINE:
+                malformed_count += 1
+                emit({"type": "frame", "ok": False, "code": "invalid_command"})
+                if malformed_count >= 3:
+                    return 1
+                continue
+
+            assert isinstance(raw_line, (bytes, bytearray))
+            if not raw_line:
+                emit({"type": "stopped", "ok": True, "reason": "eof"})
+                return 0
+
+            try:
+                text = raw_line.decode("utf-8", "strict").strip()
+                req = json.loads(text)
+            except (UnicodeDecodeError, ValueError, json.JSONDecodeError):
+                malformed_count += 1
+                emit({"type": "frame", "ok": False, "code": "invalid_command"})
+                if malformed_count >= 3:
+                    return 1
+                continue
+
+            if not isinstance(req, dict):
+                malformed_count += 1
+                emit({"type": "frame", "ok": False, "code": "invalid_command"})
+                if malformed_count >= 3:
+                    return 1
+                continue
+
+            cmd = req.get("cmd")
+            if cmd == "stop":
+                emit({"type": "stopped", "ok": True, "reason": "stop_requested"})
+                return 0
+            if cmd == "ping":
+                malformed_count = 0
+                emit({"type": "pong", "ok": True})
+                continue
+            if cmd != "capture":
+                malformed_count += 1
+                emit({"type": "frame", "ok": False, "code": "invalid_command"})
+                if malformed_count >= 3:
+                    return 1
+                continue
+
+            malformed_count = 0
+            try:
+                raw_task_id = req.get("task_id")
+                if raw_task_id is not None and raw_task_id != "":
+                    if not isinstance(raw_task_id, str):
+                        raise ValueError("invalid task_id")
+                    task_id_val: str | None = _validate_safe_path_id(raw_task_id, "task_id")
+                else:
+                    task_id_val = None
+
+                raw_action_id = req.get("action_id")
+                if raw_action_id is not None and raw_action_id != "":
+                    if not isinstance(raw_action_id, str):
+                        raise ValueError("invalid action_id")
+                    action_id_val: str | None = _validate_safe_path_id(raw_action_id, "action_id")
+                else:
+                    action_id_val = None
+
+                raw_session_id = req.get("session_id")
+                if raw_session_id is not None and raw_session_id != "":
+                    if not isinstance(raw_session_id, str):
+                        raise ValueError("invalid session_id")
+                    session_id_val: str | None = _validate_safe_path_id(raw_session_id, "session_id")
+                else:
+                    session_id_val = None
+
+                raw_if_none_match = req.get("if_none_match_sha256")
+                if raw_if_none_match is not None and raw_if_none_match != "":
+                    if not isinstance(raw_if_none_match, str):
+                        raise ValueError("invalid if_none_match_sha256")
+                    digest = raw_if_none_match.strip().lower()
+                    if not _SHA256_RE.fullmatch(digest):
+                        raise ValueError("invalid if_none_match_sha256")
+                    if_none_match_val: str | None = digest
+                else:
+                    if_none_match_val = None
+            except ValueError:
+                emit({"type": "frame", "ok": False, "code": "invalid_request"})
+                continue
+
+            include_task_lease_val = bool(req.get("include_task_lease", False))
+            allow_default_fallback_val = bool(req.get("allow_default_fallback", False))
+
+            reconnected = False
+            if runner is not None and callable(getattr(runner, "done", None)) and runner.done():
+                await _close_noise_session(stop, runner)
+                stop = None
+                runner = None
+                try:
+                    session, stop, runner = await _open_noise_session(vm_id, vm_name, token)
+                    reconnected = True
+                except Exception:
+                    emit({"type": "frame", "ok": False, "code": "session_closed", "fatal": True})
+                    return 1
+
+            try:
+                res = await _capture_browser_on_session(
+                    session,
+                    vm_state,
+                    task_id=task_id_val,
+                    action_id=action_id_val,
+                    session_id=session_id_val,
+                    if_none_match_sha256=if_none_match_val,
+                    include_task_lease=include_task_lease_val,
+                    allow_default_fallback=allow_default_fallback_val,
+                )
+            except (ValueError, ArtifactError) as exc:
+                emit({"type": "frame", "ok": False, "code": type(exc).__name__})
+                continue
+            except Exception as exc:
+                if _is_transport_drop(exc, runner):
+                    if reconnected:
+                        emit({"type": "frame", "ok": False, "code": "session_closed", "fatal": True})
+                        return 1
+                    await _close_noise_session(stop, runner)
+                    stop = None
+                    runner = None
+                    try:
+                        session, stop, runner = await _open_noise_session(vm_id, vm_name, token)
+                        res = await _capture_browser_on_session(
+                            session,
+                            vm_state,
+                            task_id=task_id_val,
+                            action_id=action_id_val,
+                            session_id=session_id_val,
+                            if_none_match_sha256=if_none_match_val,
+                            include_task_lease=include_task_lease_val,
+                            allow_default_fallback=allow_default_fallback_val,
+                        )
+                    except Exception:
+                        emit({"type": "frame", "ok": False, "code": "session_closed", "fatal": True})
+                        return 1
+                else:
+                    emit({"type": "frame", "ok": False, "code": type(exc).__name__})
+                    continue
+
+            emit({"type": "frame", **res})
+    finally:
+        if stdin_transport is not None:
+            try:
+                stdin_transport.close()
+            except Exception:
+                pass
         await _close_noise_session(stop, runner)
 
 
@@ -967,6 +1298,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_cap.add_argument("--if-none-match-sha256", default=None)
     p_cap.add_argument("--include-task-lease", action="store_true")
     p_cap.add_argument("--allow-default-session-fallback", action="store_true")
+
+    p_watch = sub.add_parser("watch-browser")
+    p_watch.add_argument("expected_sha256")
+    p_watch.add_argument("--max-duration-sec", type=float, default=120.0)
+    p_watch.add_argument("--idle-timeout-sec", type=float, default=45.0)
     return p
 
 
@@ -981,6 +1317,43 @@ async def _dispatch(args: argparse.Namespace) -> int:
             asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, task.cancel)
         except NotImplementedError:
             pass
+
+    if args.cmd == "watch-browser":
+        proto_stdout = sys.stdout
+        sys.stdout = sys.stderr
+
+        def _proto_emit(payload: dict[str, Any]) -> None:
+            try:
+                proto_stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+                proto_stdout.flush()
+            except BrokenPipeError:
+                if proto_stdout is sys.__stdout__:
+                    try:
+                        devnull_fd = os.open(os.devnull, os.O_WRONLY)
+                        try:
+                            os.dup2(devnull_fd, proto_stdout.fileno())
+                        finally:
+                            os.close(devnull_fd)
+                    except OSError:
+                        pass
+
+        max_dur = max(5.0, min(180.0, float(args.max_duration_sec)))
+        idle_to = max(5.0, min(120.0, float(args.idle_timeout_sec)))
+        try:
+            return await cmd_watch_browser(
+                args.expected_sha256,
+                max_duration_sec=max_dur,
+                idle_timeout_sec=idle_to,
+                emit=_proto_emit,
+            )
+        except asyncio.CancelledError:
+            _proto_emit({"type": "stopped", "ok": True, "reason": "cancelled"})
+            return 130
+        except Exception as exc:
+            _proto_emit({"type": "error", "ok": False, "code": type(exc).__name__})
+            return 1
+        finally:
+            sys.stdout = proto_stdout
 
     try:
         if args.cmd == "list-approvals":

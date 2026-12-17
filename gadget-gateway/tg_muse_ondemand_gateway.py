@@ -70,6 +70,7 @@ from muse_turn_driver import TurnDriver
 from muse_web_bridge import (
     capture_browser_screenshot,
     list_native_approvals,
+    open_browser_watch_session,
     submit_native_approval,
 )
 from muse_web_wake import wake_vm, wake_profile
@@ -1764,6 +1765,7 @@ class Gateway:
         self._list_native_approvals = list_native_approvals
         self._submit_native_approval = submit_native_approval
         self._capture_browser_screenshot = capture_browser_screenshot
+        self._open_browser_watch_session = open_browser_watch_session
         self.session_locks: dict[str, asyncio.Lock] = {}
         self._callback_claims: dict[tuple[str, str], str] = {}
         self._handler_tasks: set[asyncio.Task] = set()
@@ -2114,6 +2116,15 @@ class Gateway:
         avail = meta.get("available_tasks") or []
         return "\n".join(f"• {cmd_prefix} {tid}" for tid in avail[:5])
 
+    _WATCH_PROTOCOL_MISMATCH_CODES = frozenset(
+        {"unknown_cmd", "malformed_json", "invalid_json_type"}
+    )
+
+    @classmethod
+    def _is_watch_protocol_mismatch(cls, code: str) -> bool:
+        c = str(code or "").strip()
+        return c in cls._WATCH_PROTOCOL_MISMATCH_CODES or c.startswith("empty_exit_")
+
     async def _run_live_watch(
         self,
         rt: AccountRuntime,
@@ -2138,6 +2149,10 @@ class Gateway:
         last_meta: dict[str, Any] = {}
         frame_num = 0
         end_reason = "已到达限时"
+        use_stream = (
+            (self._open_browser_watch_session is not open_browser_watch_session)
+            or (self._capture_browser_screenshot is capture_browser_screenshot)
+        )
 
         try:
             async with self.lease_store.hold_lease(
@@ -2150,174 +2165,299 @@ class Gateway:
                 conflict_kinds=SESSION_CONFLICTING_KINDS,
                 metadata={"op": "watch", "task_id": task_arg or "", "duration_sec": duration_sec},
             ):
-                # Frame 1: acquire initial screenshot & lock onto resolved task_id
-                turn_tag = f"watch-{int(time.time())}-1"
-                allow_default = chat_id > 0
-                artifact, meta = await self._capture_browser_screenshot(
-                    rt.cfg.name,
-                    rt.cfg.web_wake_profile,
-                    rt.cfg.web_wake_vm_sha256,
-                    artifact_store=self.artifact_store,
-                    channel="telegram",
-                    turn_id=turn_tag,
-                    session_id=rt.resolve_session_id(chat_id, thread_id) or "default",
-                    task_id=locked_task_id,
-                    include_task_lease=True,
-                    allow_default_fallback=allow_default,
-                    **extra_kw,
-                )
-                if artifact is None:
-                    code = str(meta.get("code") or "unavailable")
-                    if code == "vm_sleeping":
-                        err_msg = "💤 Muse VM 当前处于休眠状态（/watch 默认不唤醒休眠 VM）。"
-                    elif code == "no_active_browser_task":
-                        err_msg = "🌐 当前没有活跃的 Muse 云端浏览器任务可供实时预览。"
-                    elif code == "session_task_not_found":
-                        err_msg = "⚠️ 当前会话下未找到对应的云端浏览器任务，已拒绝跨会话回退。"
-                    elif code == "task_not_found":
-                        avail_text = self._format_browser_task_choices(meta, cmd_prefix=f"/watch {duration_sec}")
-                        err_msg = f"⚠️ 未找到指定的浏览器任务 `{task_arg}`，已拒绝回退。" + (f"\n当前可用任务：\n{avail_text}" if avail_text else "")
-                    elif code == "ambiguous_browser_tasks":
-                        avail_text = self._format_browser_task_choices(meta, cmd_prefix=f"/watch {duration_sec}")
-                        err_msg = f"🔀 当前存在多个云端浏览器任务，请显式指定任务 ID：\n{avail_text}"
-                    else:
-                        err_msg = f"⚠️ 无法启动实时预览（{code}）。"
-                    await rt.tg.send_message(
-                        chat_id, err_msg, reply_to_message_id=reply_to, thread_id=thread_id
-                    )
-                    return
-
-                locked_task_id = str(meta.get("task_id") or locked_task_id or "").strip() or None
-                last_sha = artifact.sha256
-                last_meta = dict(meta)
-                frame_num = 1
-                raw_bytes = self.artifact_store.read_verified_bytes(artifact.private_path, expected_sha256=artifact.sha256)
-                rem = max(0, int(deadline - loop.time()))
-                caption = self._format_watch_caption(
-                    rt.cfg.name, frame_num=frame_num, remaining_sec=rem, meta=last_meta
-                )
-                ext = ".jpg" if artifact.mime == "image/jpeg" else ".webp" if artifact.mime == "image/webp" else ".png"
-                sent = await rt.tg.send_photo(
-                    chat_id,
-                    raw_bytes,
-                    filename=f"watch-1{ext}",
-                    content_type=artifact.mime,
-                    caption=caption,
-                    reply_to_message_id=reply_to,
-                    thread_id=thread_id,
-                    reply_markup=self._watch_keyboard(token),
-                )
-                watch_msg_id = int(sent.get("message_id") or 0) or None
-                if self._active_watches.get(watch_key, {}).get("token") == token:
-                    self._active_watches[watch_key]["message_id"] = watch_msg_id
-
-                consecutive_errors = 0
-                while not stop_evt.is_set() and not self.stop_event.is_set():
-                    remaining = deadline - loop.time()
-                    if remaining <= 0:
-                        end_reason = "已到达限时"
-                        break
-                    refresh_evt.clear()
-                    wait_sec = min(interval_sec, remaining)
-                    stop_waiter = asyncio.create_task(stop_evt.wait())
-                    refresh_waiter = asyncio.create_task(refresh_evt.wait())
-                    gw_stop_waiter = asyncio.create_task(self.stop_event.wait())
-                    try:
-                        await asyncio.wait(
-                            {stop_waiter, refresh_waiter, gw_stop_waiter},
-                            timeout=wait_sec,
-                            return_when=asyncio.FIRST_COMPLETED,
+                watch_session = None
+                reopen_attempts = 0
+                try:
+                    if use_stream:
+                        watch_session, init_meta = await self._open_browser_watch_session(
+                            rt.cfg.name,
+                            rt.cfg.web_wake_profile,
+                            rt.cfg.web_wake_vm_sha256,
+                            max_duration_sec=duration_sec + 15,
+                            idle_timeout_sec=max(30.0, interval_sec * 3),
+                            **extra_kw,
                         )
-                    finally:
-                        for w in (stop_waiter, refresh_waiter, gw_stop_waiter):
-                            if not w.done():
-                                w.cancel()
-                        await asyncio.gather(
-                            stop_waiter, refresh_waiter, gw_stop_waiter, return_exceptions=True
-                        )
-                    if stop_evt.is_set() or self.stop_event.is_set():
-                        end_reason = "已手动停止" if stop_evt.is_set() else "网关关闭"
-                        break
-
-                    next_tag = f"watch-{int(time.time())}-{frame_num + 1}"
-                    artifact, meta = await self._capture_browser_screenshot(
-                        rt.cfg.name,
-                        rt.cfg.web_wake_profile,
-                        rt.cfg.web_wake_vm_sha256,
-                        artifact_store=self.artifact_store,
-                        channel="telegram",
-                        turn_id=next_tag,
-                        session_id=rt.resolve_session_id(chat_id, thread_id) or "default",
-                        task_id=locked_task_id,
-                        if_none_match_sha256=last_sha,
-                        include_task_lease=True,
-                        allow_default_fallback=allow_default,
-                        **extra_kw,
-                    )
-                    if meta.get("unchanged"):
-                        consecutive_errors = 0
-                        last_meta = dict(meta)
-                        if watch_msg_id is not None:
-                            rem = max(0, int(deadline - loop.time()))
-                            await rt.tg.edit_message_caption(
-                                chat_id,
-                                watch_msg_id,
-                                self._format_watch_caption(
+                        if watch_session is None:
+                            init_code = str(init_meta.get("code") or "unavailable")
+                            if self._is_watch_protocol_mismatch(init_code):
+                                log.warning(
+                                    "[%s] watch-browser worker protocol mismatch (%s); falling back to one-shot captures",
                                     rt.cfg.name,
-                                    frame_num=frame_num,
-                                    remaining_sec=rem,
-                                    meta=last_meta,
-                                ),
-                                reply_markup=self._watch_keyboard(token),
-                            )
-                        continue
+                                    init_code,
+                                )
+                                use_stream = False
+                            else:
+                                if init_code == "vm_sleeping":
+                                    err_msg = "💤 Muse VM 当前处于休眠状态（/watch 默认不唤醒休眠 VM）。"
+                                else:
+                                    err_msg = f"⚠️ 无法启动实时预览（{init_code}）。"
+                                await rt.tg.send_message(
+                                    chat_id, err_msg, reply_to_message_id=reply_to, thread_id=thread_id
+                                )
+                                return
+
+                    # Frame 1: acquire initial screenshot & lock onto resolved task_id
+                    turn_tag = f"watch-{int(time.time())}-1"
+                    allow_default = chat_id > 0
+                    session_id = rt.resolve_session_id(chat_id, thread_id) or "default"
+                    if use_stream and watch_session is not None:
+                        artifact, meta = await watch_session.capture(
+                            artifact_store=self.artifact_store,
+                            channel="telegram",
+                            turn_id=turn_tag,
+                            session_id=session_id,
+                            task_id=locked_task_id,
+                            include_task_lease=True,
+                            allow_default_fallback=allow_default,
+                        )
+                    else:
+                        artifact, meta = await self._capture_browser_screenshot(
+                            rt.cfg.name,
+                            rt.cfg.web_wake_profile,
+                            rt.cfg.web_wake_vm_sha256,
+                            artifact_store=self.artifact_store,
+                            channel="telegram",
+                            turn_id=turn_tag,
+                            session_id=session_id,
+                            task_id=locked_task_id,
+                            include_task_lease=True,
+                            allow_default_fallback=allow_default,
+                            **extra_kw,
+                        )
                     if artifact is None:
                         code = str(meta.get("code") or "unavailable")
-                        if code in ("vm_sleeping", "no_active_browser_task", "task_not_found"):
-                            end_reason = f"任务结束或休眠 ({code})"
-                            break
-                        consecutive_errors += 1
-                        if consecutive_errors >= 3:
-                            end_reason = f"连续拉取失败 ({code})"
-                            break
-                        continue
+                        if code == "vm_sleeping":
+                            err_msg = "💤 Muse VM 当前处于休眠状态（/watch 默认不唤醒休眠 VM）。"
+                        elif code == "no_active_browser_task":
+                            err_msg = "🌐 当前没有活跃的 Muse 云端浏览器任务可供实时预览。"
+                        elif code == "session_task_not_found":
+                            err_msg = "⚠️ 当前会话下未找到对应的云端浏览器任务，已拒绝跨会话回退。"
+                        elif code == "task_not_found":
+                            avail_text = self._format_browser_task_choices(meta, cmd_prefix=f"/watch {duration_sec}")
+                            err_msg = f"⚠️ 未找到指定的浏览器任务 `{task_arg}`，已拒绝回退。" + (f"\n当前可用任务：\n{avail_text}" if avail_text else "")
+                        elif code == "ambiguous_browser_tasks":
+                            avail_text = self._format_browser_task_choices(meta, cmd_prefix=f"/watch {duration_sec}")
+                            err_msg = f"🔀 当前存在多个云端浏览器任务，请显式指定任务 ID：\n{avail_text}"
+                        else:
+                            err_msg = f"⚠️ 无法启动实时预览（{code}）。"
+                        await rt.tg.send_message(
+                            chat_id, err_msg, reply_to_message_id=reply_to, thread_id=thread_id
+                        )
+                        return
 
-                    consecutive_errors = 0
-                    frame_num += 1
+                    locked_task_id = str(meta.get("task_id") or locked_task_id or "").strip() or None
                     last_sha = artifact.sha256
                     last_meta = dict(meta)
-                    if watch_msg_id is not None:
-                        raw_bytes = self.artifact_store.read_verified_bytes(artifact.private_path, expected_sha256=artifact.sha256)
-                        rem = max(0, int(deadline - loop.time()))
-                        caption = self._format_watch_caption(
-                            rt.cfg.name,
-                            frame_num=frame_num,
-                            remaining_sec=rem,
-                            meta=last_meta,
-                        )
-                        ext = (
-                            ".jpg"
-                            if artifact.mime == "image/jpeg"
-                            else ".webp"
-                            if artifact.mime == "image/webp"
-                            else ".png"
-                        )
+                    frame_num = 1
+                    raw_bytes = self.artifact_store.read_verified_bytes(artifact.private_path, expected_sha256=artifact.sha256)
+                    rem = max(0, int(deadline - loop.time()))
+                    caption = self._format_watch_caption(
+                        rt.cfg.name, frame_num=frame_num, remaining_sec=rem, meta=last_meta
+                    )
+                    ext = ".jpg" if artifact.mime == "image/jpeg" else ".webp" if artifact.mime == "image/webp" else ".png"
+                    sent = await rt.tg.send_photo(
+                        chat_id,
+                        raw_bytes,
+                        filename=f"watch-1{ext}",
+                        content_type=artifact.mime,
+                        caption=caption,
+                        reply_to_message_id=reply_to,
+                        thread_id=thread_id,
+                        reply_markup=self._watch_keyboard(token),
+                    )
+                    watch_msg_id = int(sent.get("message_id") or 0) or None
+                    if self._active_watches.get(watch_key, {}).get("token") == token:
+                        self._active_watches[watch_key]["message_id"] = watch_msg_id
+
+                    consecutive_errors = 0
+                    while not stop_evt.is_set() and not self.stop_event.is_set():
+                        remaining = deadline - loop.time()
+                        if remaining <= 0:
+                            end_reason = "已到达限时"
+                            break
+                        refresh_evt.clear()
+                        wait_sec = min(interval_sec, remaining)
+                        stop_waiter = asyncio.create_task(stop_evt.wait())
+                        refresh_waiter = asyncio.create_task(refresh_evt.wait())
+                        gw_stop_waiter = asyncio.create_task(self.stop_event.wait())
                         try:
-                            await rt.tg.edit_message_media(
-                                chat_id,
-                                watch_msg_id,
-                                raw_bytes,
-                                filename=f"watch-{frame_num}{ext}",
-                                content_type=artifact.mime,
-                                caption=caption,
-                                reply_markup=self._watch_keyboard(token),
+                            await asyncio.wait(
+                                {stop_waiter, refresh_waiter, gw_stop_waiter},
+                                timeout=wait_sec,
+                                return_when=asyncio.FIRST_COMPLETED,
                             )
-                        except Exception as exc:
-                            log.warning("[%s] watch editMessageMedia failed: %s", rt.cfg.name, exc)
+                        finally:
+                            for w in (stop_waiter, refresh_waiter, gw_stop_waiter):
+                                if not w.done():
+                                    w.cancel()
+                            await asyncio.gather(
+                                stop_waiter, refresh_waiter, gw_stop_waiter, return_exceptions=True
+                            )
+                        if stop_evt.is_set() or self.stop_event.is_set():
+                            end_reason = "已手动停止" if stop_evt.is_set() else "网关关闭"
+                            break
+
+                        next_tag = f"watch-{int(time.time())}-{frame_num + 1}"
+                        cur_session_id = rt.resolve_session_id(chat_id, thread_id) or "default"
+                        if use_stream and watch_session is not None:
+                            artifact, meta = await watch_session.capture(
+                                artifact_store=self.artifact_store,
+                                channel="telegram",
+                                turn_id=next_tag,
+                                session_id=cur_session_id,
+                                task_id=locked_task_id,
+                                if_none_match_sha256=last_sha,
+                                include_task_lease=True,
+                                allow_default_fallback=allow_default,
+                            )
+                            if (
+                                artifact is None
+                                and not meta.get("unchanged")
+                                and watch_session.closed
+                            ):
+                                drop_code = str(meta.get("code") or "session_closed")
+                                if (
+                                    (
+                                        drop_code in ("session_closed", "eof", "timeout")
+                                        or drop_code.startswith("empty_exit_")
+                                    )
+                                    and reopen_attempts < 1
+                                    and consecutive_errors < 3
+                                ):
+                                    reopen_attempts += 1
+                                    await watch_session.close()
+                                    watch_session = None
+                                    rem_dur = max(10.0, (deadline - loop.time()) + 15.0)
+                                    new_sess, new_meta = await self._open_browser_watch_session(
+                                        rt.cfg.name,
+                                        rt.cfg.web_wake_profile,
+                                        rt.cfg.web_wake_vm_sha256,
+                                        max_duration_sec=rem_dur,
+                                        idle_timeout_sec=max(30.0, interval_sec * 3),
+                                        **extra_kw,
+                                    )
+                                    if new_sess is not None:
+                                        watch_session = new_sess
+                                        artifact, meta = await watch_session.capture(
+                                            artifact_store=self.artifact_store,
+                                            channel="telegram",
+                                            turn_id=next_tag,
+                                            session_id=cur_session_id,
+                                            task_id=locked_task_id,
+                                            if_none_match_sha256=last_sha,
+                                            include_task_lease=True,
+                                            allow_default_fallback=allow_default,
+                                        )
+                                    else:
+                                        reopen_code = str(new_meta.get("code") or "unavailable")
+                                        if reopen_code == "vm_sleeping":
+                                            end_reason = f"任务结束或休眠 ({reopen_code})"
+                                            break
+                                        if self._is_watch_protocol_mismatch(reopen_code):
+                                            use_stream = False
+                                            artifact, meta = await self._capture_browser_screenshot(
+                                                rt.cfg.name,
+                                                rt.cfg.web_wake_profile,
+                                                rt.cfg.web_wake_vm_sha256,
+                                                artifact_store=self.artifact_store,
+                                                channel="telegram",
+                                                turn_id=next_tag,
+                                                session_id=cur_session_id,
+                                                task_id=locked_task_id,
+                                                if_none_match_sha256=last_sha,
+                                                include_task_lease=True,
+                                                allow_default_fallback=allow_default,
+                                                **extra_kw,
+                                            )
+                                        else:
+                                            end_reason = f"连续拉取失败 ({reopen_code})"
+                                            break
+                        else:
+                            artifact, meta = await self._capture_browser_screenshot(
+                                rt.cfg.name,
+                                rt.cfg.web_wake_profile,
+                                rt.cfg.web_wake_vm_sha256,
+                                artifact_store=self.artifact_store,
+                                channel="telegram",
+                                turn_id=next_tag,
+                                session_id=cur_session_id,
+                                task_id=locked_task_id,
+                                if_none_match_sha256=last_sha,
+                                include_task_lease=True,
+                                allow_default_fallback=allow_default,
+                                **extra_kw,
+                            )
+
+                        if meta.get("unchanged"):
+                            consecutive_errors = 0
+                            last_meta = dict(meta)
+                            if watch_msg_id is not None:
+                                rem = max(0, int(deadline - loop.time()))
+                                await rt.tg.edit_message_caption(
+                                    chat_id,
+                                    watch_msg_id,
+                                    self._format_watch_caption(
+                                        rt.cfg.name,
+                                        frame_num=frame_num,
+                                        remaining_sec=rem,
+                                        meta=last_meta,
+                                    ),
+                                    reply_markup=self._watch_keyboard(token),
+                                )
+                            continue
+                        if artifact is None:
+                            code = str(meta.get("code") or "unavailable")
+                            if code in ("vm_sleeping", "no_active_browser_task", "task_not_found"):
+                                end_reason = f"任务结束或休眠 ({code})"
+                                break
+                            if use_stream and (watch_session is None or watch_session.closed):
+                                end_reason = f"连续拉取失败 ({code})"
+                                break
                             consecutive_errors += 1
                             if consecutive_errors >= 3:
-                                end_reason = "Telegram 刷新失败"
+                                end_reason = f"连续拉取失败 ({code})"
                                 break
+                            continue
+
+                        consecutive_errors = 0
+                        frame_num += 1
+                        last_sha = artifact.sha256
+                        last_meta = dict(meta)
+                        if watch_msg_id is not None:
+                            raw_bytes = self.artifact_store.read_verified_bytes(artifact.private_path, expected_sha256=artifact.sha256)
+                            rem = max(0, int(deadline - loop.time()))
+                            caption = self._format_watch_caption(
+                                rt.cfg.name,
+                                frame_num=frame_num,
+                                remaining_sec=rem,
+                                meta=last_meta,
+                            )
+                            ext = (
+                                ".jpg"
+                                if artifact.mime == "image/jpeg"
+                                else ".webp"
+                                if artifact.mime == "image/webp"
+                                else ".png"
+                            )
+                            try:
+                                await rt.tg.edit_message_media(
+                                    chat_id,
+                                    watch_msg_id,
+                                    raw_bytes,
+                                    filename=f"watch-{frame_num}{ext}",
+                                    content_type=artifact.mime,
+                                    caption=caption,
+                                    reply_markup=self._watch_keyboard(token),
+                                )
+                            except Exception as exc:
+                                log.warning("[%s] watch editMessageMedia failed: %s", rt.cfg.name, exc)
+                                consecutive_errors += 1
+                                if consecutive_errors >= 3:
+                                    end_reason = "Telegram 刷新失败"
+                                    break
+                finally:
+                    if watch_session is not None:
+                        await watch_session.close()
         except asyncio.CancelledError:
             end_reason = "已取消"
             raise
