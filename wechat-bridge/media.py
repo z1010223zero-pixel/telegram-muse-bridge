@@ -20,7 +20,7 @@ from urllib.parse import urlencode, urlsplit, urlunsplit
 import httpx
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
-from .ilink_client import ILinkClient
+from .ilink_client import ILinkClient, parse_sendmessage_response
 from .models import ILinkError, MessageItem, SendResult, SendStatus
 from .security import (
     Resolver,
@@ -157,14 +157,6 @@ def _safe_basename(value: str) -> str:
         return "file.bin"
     encoded = name.encode("utf-8")[:240]
     return encoded.decode("utf-8", errors="ignore") or "file.bin"
-
-
-def _wire_int(value: Any) -> int | None:
-    if value is None or value == "":
-        return None
-    if isinstance(value, bool):
-        raise ValueError("boolean is not an integer")
-    return int(value)
 
 
 def _normalize_allowed_roots(
@@ -749,50 +741,7 @@ class WeChatMediaManager:
                 errcode=exc.errcode,
                 reason=exc.kind,
             )
-        try:
-            ret = _wire_int(value.get("ret"))
-            errcode = _wire_int(value.get("errcode"))
-        except (TypeError, ValueError):
-            return SendResult(
-                SendStatus.UNCERTAIN,
-                client_id,
-                reason="server omitted delivery status",
-            )
-        if ret is None and errcode is None:
-            # Proto3 JSON serialization omits default zero fields (ret=0, errcode=0),
-            # so Tencent iLink HTTP 200 `{}` confirms media delivery.
-            if value == {}:
-                return SendResult(
-                    SendStatus.DELIVERED,
-                    client_id,
-                    ret=0,
-                    errcode=0,
-                )
-            return SendResult(
-                SendStatus.UNCERTAIN,
-                client_id,
-                reason="server omitted delivery status",
-            )
-        if ret not in (None, 0) or errcode not in (None, 0):
-            code = errcode if errcode not in (None, 0) else ret
-            status = (
-                SendStatus.PENDING_REFRESH
-                if code == -2
-                else SendStatus.SESSION_EXPIRED
-                if code == -14
-                else SendStatus.REJECTED
-            )
-            return SendResult(status, client_id, ret=ret, errcode=errcode)
-        message_id = value.get("message_id")
-        if message_id is not None and not isinstance(message_id, str):
-            message_id = str(message_id)
-        return SendResult(
-            SendStatus.DELIVERED,
-            client_id,
-            message_id=message_id,
-            ret=ret,
-            errcode=errcode,
-        )
+        return parse_sendmessage_response(value, client_id)
 
     async def send_file(
         self,

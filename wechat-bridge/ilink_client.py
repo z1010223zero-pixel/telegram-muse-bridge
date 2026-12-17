@@ -60,6 +60,84 @@ def _lossless_json(payload: bytes) -> Any:
     return json.loads(payload.decode("utf-8"), parse_int=str)
 
 
+_PROTO3_SEND_OK_KEYS = frozenset({"message_id", "errmsg"})
+
+
+def _normalize_positive_message_id(raw: Any) -> str | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (str, int)):
+        text = str(raw).strip()
+        if text and text.isascii() and text.isdigit() and int(text) > 0:
+            return text
+    return None
+
+
+def parse_sendmessage_response(value: Mapping[str, Any], client_id: str) -> SendResult:
+    """Interpret an HTTP 200 JSON object from ``POST /ilink/bot/sendmessage``."""
+    try:
+        ret = _wire_int(value.get("ret"))
+        errcode = _wire_int(value.get("errcode"))
+    except (TypeError, ValueError):
+        return SendResult(
+            SendStatus.UNCERTAIN,
+            client_id,
+            reason="server omitted delivery status",
+        )
+    if ret is None and errcode is None:
+        # Proto3 JSON serialization omits default zero fields (ret=0, errcode=0,
+        # errmsg=""), so live Tencent iLink HTTP 200 confirmations arrive as `{}`
+        # or `{"message_id": <uint64>}` (parsed losslessly as a decimal string).
+        if value == {}:
+            return SendResult(
+                SendStatus.DELIVERED,
+                client_id,
+                ret=0,
+                errcode=0,
+            )
+        errmsg = value.get("errmsg")
+        errmsg_empty = errmsg is None or errmsg == ""
+        unknown_keys = set(value.keys()) - _PROTO3_SEND_OK_KEYS
+        message_id = _normalize_positive_message_id(value.get("message_id"))
+        if not unknown_keys and errmsg_empty and message_id is not None:
+            return SendResult(
+                SendStatus.DELIVERED,
+                client_id,
+                message_id=message_id,
+                ret=0,
+                errcode=0,
+            )
+        LOG.warning(
+            "iLink sendmessage omitted delivery status; response_keys=%s",
+            sorted(str(key) for key in value.keys())[:16],
+        )
+        return SendResult(
+            SendStatus.UNCERTAIN,
+            client_id,
+            reason="server omitted delivery status",
+        )
+    if (ret is not None and ret != 0) or (errcode is not None and errcode != 0):
+        code = errcode if errcode not in (None, 0) else ret
+        status = (
+            SendStatus.PENDING_REFRESH
+            if code == -2
+            else SendStatus.SESSION_EXPIRED
+            if code == -14
+            else SendStatus.REJECTED
+        )
+        return SendResult(status, client_id, ret=ret, errcode=errcode)
+    message_id = value.get("message_id")
+    if message_id is not None and not isinstance(message_id, str):
+        message_id = str(message_id)
+    return SendResult(
+        SendStatus.DELIVERED,
+        client_id,
+        message_id=message_id,
+        ret=ret,
+        errcode=errcode,
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class ILinkClientConfig:
     base_url: str = DEFAULT_BASE_URL
@@ -594,43 +672,7 @@ class ILinkClient:
                     },
                     abort_signal=abort_signal,
                 )
-                ret = _wire_int(value.get("ret"))
-                errcode = _wire_int(value.get("errcode"))
-                if ret is None and errcode is None:
-                    # Proto3 JSON serialization omits default zero fields (ret=0, errcode=0),
-                    # so Tencent iLink HTTP 200 `{}` is a normal delivery confirmation.
-                    if value == {}:
-                        return SendResult(
-                            SendStatus.DELIVERED,
-                            client_id,
-                            ret=0,
-                            errcode=0,
-                        )
-                    return SendResult(
-                        SendStatus.UNCERTAIN,
-                        client_id,
-                        reason="server omitted delivery status",
-                    )
-                if (ret is not None and ret != 0) or (errcode is not None and errcode != 0):
-                    code = errcode if errcode not in (None, 0) else ret
-                    status = (
-                        SendStatus.PENDING_REFRESH
-                        if code == -2
-                        else SendStatus.SESSION_EXPIRED
-                        if code == -14
-                        else SendStatus.REJECTED
-                    )
-                    return SendResult(status, client_id, ret=ret, errcode=errcode)
-                message_id = value.get("message_id")
-                if message_id is not None and not isinstance(message_id, str):
-                    message_id = str(message_id)
-                return SendResult(
-                    SendStatus.DELIVERED,
-                    client_id,
-                    message_id=message_id,
-                    ret=ret,
-                    errcode=errcode,
-                )
+                return parse_sendmessage_response(value, client_id)
             except ILinkError as exc:
                 code = exc.code
                 if code == -14:

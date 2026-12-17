@@ -309,6 +309,44 @@ class SendTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(items[0], {"type": 1, "text_item": {"text": "caption"}})
             self.assertEqual(items[1]["type"], 4)
 
+    async def test_media_send_proto3_message_id_without_ret_and_fail_closed_cases(self):
+        cases = [
+            ({"message_id": 7412345678901234567}, SendStatus.DELIVERED, "7412345678901234567"),
+            ({"message_id": "7412345678901234567", "errmsg": ""}, SendStatus.DELIVERED, "7412345678901234567"),
+            ({}, SendStatus.DELIVERED, None),
+            ({"message_id": "0"}, SendStatus.UNCERTAIN, None),
+            ({"message_id": "7412345678901234567", "errmsg": "blocked"}, SendStatus.UNCERTAIN, None),
+            ({"unexpected": "field"}, SendStatus.UNCERTAIN, None),
+        ]
+        for payload, expected_status, expected_mid in cases:
+            with self.subTest(payload=payload):
+                def handler(request: httpx.Request, body=payload) -> httpx.Response:
+                    if request.url.path.endswith("/getuploadurl"):
+                        return response({"upload_param": "upload-param"})
+                    if request.url.path == "/c2c/upload":
+                        return httpx.Response(200, headers={"x-encrypted-param": "download-param"})
+                    if request.url.path.endswith("/sendmessage"):
+                        return response(body)
+                    raise AssertionError("unexpected request")
+
+                with tempfile.TemporaryDirectory() as temp:
+                    path = Path(temp) / "report.bin"
+                    path.write_bytes(b"abc")
+                    async with manager_for(handler, allowed_upload_roots=(temp,)) as manager:
+                        result = await manager.send_file(
+                            "user-2",
+                            path,
+                            context_token="context-secret",
+                            client_id="client-1",
+                        )
+                self.assertEqual(result.status, expected_status)
+                self.assertEqual(result.message_id, expected_mid)
+                if expected_status == SendStatus.DELIVERED:
+                    self.assertEqual(result.ret, 0)
+                    self.assertEqual(result.errcode, 0)
+                else:
+                    self.assertEqual(result.reason, "server omitted delivery status")
+
 
 class DownloadTests(unittest.IsolatedAsyncioTestCase):
     async def test_encrypted_file_roundtrip_and_malicious_filename_containment(self):

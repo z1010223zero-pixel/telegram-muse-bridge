@@ -394,6 +394,43 @@ class SendTests(unittest.IsolatedAsyncioTestCase):
         result = await self._send(response({}))
         self.assertEqual(result.status, SendStatus.DELIVERED)
         self.assertEqual(result.ret, 0)
+        self.assertEqual(result.errcode, 0)
+        self.assertIsNone(result.message_id)
+
+    async def test_proto3_message_id_without_ret_is_delivered(self):
+        for payload, expected_id in (
+            ({"message_id": 18446744073709551615}, "18446744073709551615"),
+            ({"message_id": "7412345678901234567"}, "7412345678901234567"),
+            ({"message_id": "7412345678901234567", "errmsg": ""}, "7412345678901234567"),
+        ):
+            with self.subTest(payload=payload):
+                result = await self._send(response(payload))
+                self.assertEqual(result.status, SendStatus.DELIVERED)
+                self.assertEqual(result.message_id, expected_id)
+                self.assertEqual(result.ret, 0)
+                self.assertEqual(result.errcode, 0)
+
+    async def test_proto3_omitted_status_fails_closed_on_invalid_or_unexpected_payloads(self):
+        cases = (
+            {"message_id": 0},
+            {"message_id": "0"},
+            {"message_id": ""},
+            {"message_id": True},
+            {"message_id": "7412345678901234567", "errmsg": "secret-error-body"},
+            {"message_id": "7412345678901234567", "unexpected": "secret-val"},
+            {"errmsg": "denied"},
+            {"errmsg": ""},
+            {"unexpected": "field"},
+        )
+        for payload in cases:
+            with self.subTest(payload=payload):
+                with self.assertLogs("wechat_bridge.ilink_client", level="WARNING") as logs:
+                    result = await self._send(response(payload))
+                self.assertEqual(result.status, SendStatus.UNCERTAIN)
+                self.assertEqual(result.reason, "server omitted delivery status")
+                joined = "\n".join(logs.output)
+                self.assertNotIn("secret-error-body", joined)
+                self.assertNotIn("secret-val", joined)
 
     async def test_malformed_response_is_uncertain(self):
         transport = httpx.MockTransport(
