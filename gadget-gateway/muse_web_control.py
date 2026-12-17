@@ -570,34 +570,75 @@ async def cmd_decide_approval(
         encoded_id = urllib.parse.quote(aid, safe="")
 
         # Pre-submit integrity check: re-fetch the live approval from sentinel
-        # and verify it is still pending, matches expected_request_hash, and
-        # obeys the payment inline-Allow guardrail before submitting.
-        detail_res = await session.request(
+        # ``GET /approvals`` first (matching the exact schema and request_hash
+        # of ``approvals.snapshot`` / ``list-approvals``), falling back to
+        # ``GET /approvals/{id}`` only when the item is not in the list view.
+        remote_raw: dict[str, Any] | None = None
+        remote_rec = None
+        list_res = await session.request(
             "GET",
-            f"/approvals/{encoded_id}",
+            "/approvals",
             timeout=12.0,
             service="sentinel",
         )
-        detail_status = int(detail_res.get("status", 0) or 0)
-        if detail_status == 410:
-            return {"ok": False, "outcome": "expired", "approval_id": aid, "http_status": detail_status}
-        if detail_status in (400, 403, 404):
-            return {"ok": False, "outcome": "rejected", "approval_id": aid, "http_status": detail_status}
-        if detail_status != 200:
-            return {"ok": False, "outcome": "unknown", "approval_id": aid, "code": f"preflight_http_{detail_status}"}
+        list_status = int(list_res.get("status", 0) or 0)
+        if list_status == 200:
+            list_body = list_res.get("response") or {}
+            list_result = (
+                list_body.get("result")
+                if isinstance(list_body, dict) and isinstance(list_body.get("result"), dict)
+                else list_body
+            )
+            if isinstance(list_result, dict):
+                snap = parse_approvals_snapshot(list_result)
+                for rec in snap.pending:
+                    if rec.approval_id == aid:
+                        remote_rec = rec
+                        break
+                if remote_rec is None:
+                    for rec in snap.recent:
+                        if rec.approval_id == aid:
+                            remote_rec = rec
+                            break
+                for bucket_key in ("pending_approvals", "recent_approvals", "approvals"):
+                    items = list_result.get(bucket_key)
+                    if not isinstance(items, list):
+                        continue
+                    for item in items:
+                        if isinstance(item, dict) and str(item.get("approval_id") or item.get("id") or "").strip() == aid:
+                            remote_raw = item
+                            break
+                    if remote_raw is not None:
+                        break
 
-        detail_body = detail_res.get("response") or {}
-        detail_result = (
-            detail_body.get("result")
-            if isinstance(detail_body, dict) and isinstance(detail_body.get("result"), dict)
-            else detail_body
-        )
-        remote_raw = (
-            detail_result.get("approval")
-            if isinstance(detail_result, dict) and isinstance(detail_result.get("approval"), dict)
-            else None
-        )
-        remote_rec = parse_approval_item(remote_raw) if remote_raw is not None else None
+        if remote_rec is None:
+            detail_res = await session.request(
+                "GET",
+                f"/approvals/{encoded_id}",
+                timeout=12.0,
+                service="sentinel",
+            )
+            detail_status = int(detail_res.get("status", 0) or 0)
+            if detail_status == 410:
+                return {"ok": False, "outcome": "expired", "approval_id": aid, "http_status": detail_status}
+            if detail_status in (400, 403, 404):
+                return {"ok": False, "outcome": "rejected", "approval_id": aid, "http_status": detail_status}
+            if detail_status != 200:
+                return {"ok": False, "outcome": "unknown", "approval_id": aid, "code": f"preflight_http_{detail_status}"}
+
+            detail_body = detail_res.get("response") or {}
+            detail_result = (
+                detail_body.get("result")
+                if isinstance(detail_body, dict) and isinstance(detail_body.get("result"), dict)
+                else detail_body
+            )
+            remote_raw = (
+                detail_result.get("approval")
+                if isinstance(detail_result, dict) and isinstance(detail_result.get("approval"), dict)
+                else None
+            )
+            remote_rec = parse_approval_item(remote_raw) if remote_raw is not None else None
+
         if remote_rec is None or remote_rec.approval_id != aid:
             return {"ok": False, "outcome": "rejected", "approval_id": aid, "code": "preflight_invalid_approval"}
         if not remote_rec.is_pending:
@@ -614,7 +655,23 @@ async def cmd_decide_approval(
         if expected_request_hash and remote_rec.request_hash != expected_request_hash:
             return {"ok": False, "outcome": "rejected", "approval_id": aid, "code": "request_hash_mismatch"}
 
-        payload = json.dumps({"approval_id": aid, "decision": decision}).encode("utf-8")
+        # Match Muse's advertised wire decision for deny (Muse advertises "deny"
+        # rather than "deny_once" in decision_options); never escalate allow_once.
+        wire_decision = decision
+        if decision == "deny_once":
+            advertised: set[str] = set()
+            if isinstance(remote_raw, dict) and isinstance(remote_raw.get("decision_options"), list):
+                for opt in remote_raw["decision_options"]:
+                    if isinstance(opt, dict) and isinstance(opt.get("kind"), str):
+                        advertised.add(opt["kind"].strip())
+            if "deny_once" in advertised:
+                wire_decision = "deny_once"
+            elif "deny" in advertised:
+                wire_decision = "deny"
+            elif "deny_for_this_task" in advertised:
+                wire_decision = "deny_for_this_task"
+
+        payload = json.dumps({"approval_id": aid, "decision": wire_decision}).encode("utf-8")
         res = await session.request(
             "POST",
             f"/approvals/{encoded_id}/decide",
