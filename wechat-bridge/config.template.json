@@ -22,7 +22,9 @@
       "web_wake_cookie_file": null,
       "web_wake_profile": null,
       "web_wake_vm_sha256": "",
-      "web_wake_after_sec": 15
+      "web_wake_after_sec": 15,
+      "notify_native_approvals": false,
+      "enable_native_approvals": false
     }
   ]
 }

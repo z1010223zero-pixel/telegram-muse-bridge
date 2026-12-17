@@ -4281,6 +4281,88 @@ class Gateway:
         notices = self.store.pending_callback_notices(accounts=by_name)
         await asyncio.gather(*(notify(row) for row in notices))
 
+    async def _dispatch_cross_channel_native_approvals(self) -> int:
+        """Auto-push interactive Telegram approval cards for approvals originated on WeChat."""
+        dispatched = 0
+        for rt in self.runtimes:
+            if not self._native_approvals_enabled(rt):
+                continue
+            admins = sorted(rt.cfg.allowed_users or self.cfg.allowed_user_ids)
+            if not admins:
+                continue
+            admin_chat_id = int(admins[0])
+            rows = self.store.list_undispatched_native_approvals(
+                rt.cfg.name, exclude_channel="telegram"
+            )
+            for row in rows:
+                aid = str(row.get("native_approval_id") or "").strip()
+                rhash = str(row.get("request_hash") or "").strip()
+                if not aid or not rhash:
+                    continue
+                _refreshed, created, raw_token = self.store.upsert_native_approval(
+                    account=rt.cfg.name,
+                    native_approval_id=aid,
+                    request_hash=rhash,
+                    sanitized_summary=str(row.get("sanitized_summary") or ""),
+                    channel=str(row.get("channel") or "wechat"),
+                    turn_id=row.get("turn_id"),
+                    session_id=row.get("session_id"),
+                    expires_at=row.get("expires_at"),
+                    is_sensitive_payment=bool(row.get("is_sensitive_payment")),
+                )
+                if not created or not raw_token:
+                    continue
+                sensitive = bool(row.get("is_sensitive_payment"))
+                src_channel = str(row.get("channel") or "other")
+                src_label = "微信" if src_channel == "wechat" else src_channel
+                summary = str(row.get("sanitized_summary") or "").strip()
+                card_text = f"{summary}\n来源渠道：{src_label}（跨通道联动审批卡）"
+                if sensitive:
+                    buttons = [[{"text": "❌ 拒绝", "callback_data": f"ma:{raw_token}:d"}]]
+                else:
+                    buttons = [
+                        [
+                            {"text": "✅ 仅此次允许", "callback_data": f"ma:{raw_token}:a"},
+                            {"text": "❌ 拒绝", "callback_data": f"ma:{raw_token}:d"},
+                        ]
+                    ]
+                try:
+                    sent = await rt.tg.send_message(
+                        admin_chat_id,
+                        card_text,
+                        reply_markup={"inline_keyboard": buttons},
+                    )
+                except Exception as exc:
+                    self.store.record_native_approval_card_failure(
+                        rt.cfg.name, aid, f"{type(exc).__name__}: {exc}"
+                    )
+                    log.warning("[%s] cross-channel approval card send failed for %s: %s", rt.cfg.name, aid[:16], exc)
+                    continue
+                msg_id = sent.get("message_id") if isinstance(sent, dict) else None
+                if isinstance(msg_id, int):
+                    self.store.bind_native_approval_card(
+                        rt.cfg.name,
+                        aid,
+                        chat_id=admin_chat_id,
+                        thread_id=None,
+                        message_id=msg_id,
+                    )
+                    dispatched += 1
+        return dispatched
+
+    async def _native_approval_card_loop(self) -> None:
+        """Poll shared SQLite ledger for cross-channel native approvals and push TG cards."""
+        while not self.stop_event.is_set():
+            try:
+                await asyncio.wait_for(self.stop_event.wait(), timeout=5.0)
+                break
+            except asyncio.TimeoutError:
+                pass
+            try:
+                await self._dispatch_cross_channel_native_approvals()
+            except Exception:
+                log.exception("Cross-channel native approval card dispatch failed")
+
     async def _callback_claim_renewal_loop(self) -> None:
         """Renew live callback leases even while redelivery blocks for minutes."""
         while not self.stop_event.is_set():
@@ -4403,6 +4485,7 @@ class Gateway:
         tasks.append(asyncio.create_task(self._idle_watchdog()))
         tasks.append(asyncio.create_task(self._callback_claim_renewal_loop()))
         tasks.append(asyncio.create_task(self._redelivery_loop()))
+        tasks.append(asyncio.create_task(self._native_approval_card_loop()))
 
         # Optional host-local voice entry module (explicitly opt-in via enable_voice_entry=true).
         if self.cfg.enable_voice_entry:
