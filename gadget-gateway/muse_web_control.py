@@ -415,7 +415,7 @@ async def _fetch_web_session(expected_sha256: str, *, need_token: bool = True) -
                 headless=True,
                 service_workers="block",
                 timeout=25000,
-                args=["--window-size=1280,800"],
+                args=["--window-size=1280,800", "--disable-dev-shm-usage", "--disable-gpu"],
                 no_viewport=True,
             )
             try:
