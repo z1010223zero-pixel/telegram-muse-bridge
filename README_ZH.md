@@ -2,9 +2,9 @@
 
 ![Telegram & 微信 Muse 远程控制桥](docs/assets/social-preview.png)
 
-# Telegram & 微信 Muse 远程控制桥 (`v3.3.0`)
+# Telegram & 微信 Muse 远程控制桥 (`v3.4.1`)
 
-**Meta Muse AI 助手的 7×24 自托管远程控制网关 —— 同时支持 Telegram 与微信（iLink）、云端 VM 按需唤醒/自动休眠、原生审批交互卡片与云端浏览器真实截图（`/screen`）**
+**Meta Muse AI 助手的 7×24 自托管远程控制网关 —— 同时支持 Telegram 与微信（iLink）、云端 VM 按需唤醒/跨通道协同休眠、原生审批交互卡片、云端浏览器截图（`/screen`）与低帧率实时预览（`/watch`）**
 
 [![CI](https://github.com/z1010223zero-pixel/telegram-muse-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/z1010223zero-pixel/telegram-muse-bridge/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/z1010223zero-pixel/telegram-muse-bridge?color=blueviolet)](https://github.com/z1010223zero-pixel/telegram-muse-bridge/releases)
@@ -19,7 +19,7 @@
 ---
 
 > **不开公网端口、无需 Webhook、平时零挂机开销 —— 直接用自己的 Telegram Bot 和微信 7×24 掌控 Meta Muse。**
-> 基于官方 [Meta Muse Gadget SDK](https://github.com/facebookincubator/muse-gadget-sdk) 构建，内置 SQLite WAL 持久账本、跨进程唤醒/休眠租约、Muse 原生审批卡片与实机验证的云端浏览器截图（`/screen`）。
+> 基于官方 [Meta Muse Gadget SDK](https://github.com/facebookincubator/muse-gadget-sdk) 构建，内置 SQLite WAL（Schema v4）持久账本、跨进程唤醒/休眠租约、Muse 原生审批卡片与实机验证的云端浏览器截图及实时预览（`/screen`、`/watch`）。
 
 ## 为什么做这个项目？
 
@@ -48,7 +48,7 @@ flowchart LR
     SDK <-->|Noise XX 加密通道| VM["Meta Muse 云端 VM\n对话 · 侧会话 · 设备文件读写"]
     WEB <-->|短期 Web Noise 会话| VM
     WEB -->|sentinel /approvals| APPR["原生审批闭环\n仅此次允许 / 拒绝"]
-    WEB -->|daemon /computer/context| SCR["云端浏览器截图\n/screen 真机实测"]
+    WEB -->|daemon /computer/context| SCR["云端浏览器预览\n/screen · /watch 实时刷新"]
 ```
 
 ---
@@ -57,25 +57,25 @@ flowchart LR
 
 | 模块 | 能力说明 |
 | :--- | :--- |
-| **Telegram + 微信双渠道** | **Telegram** 支持多账号、超群/话题（Forum Topics）、Markdown→HTML 富文本渲染、代码块防劈断、群聊 0 唤醒上下文缓冲；**微信（iLink）** 支持无头扫码/PIN 登录、默认仅 owner 私聊、隔离侧会话、AES 加密 CDN 图片/视频/文件传输与 context token 失效补发。 |
-| **按需唤醒 + 空闲自动休眠** | 平时零 Muse 连接占用（空闲达到 `idle_timeout_sec` 自动停止 `musegadget@<account>`）；支持可选 **SDK 优先 Web Wake**，休眠云端 VM 实测 ~25 秒恢复就绪，每账号独立隔离 Linux 用户与 Chrome Profile，严格校验 `sha256(vm_id)` 绑定。 |
-| **Muse 原生审批卡片（可选开启）** | 实时解析 `approvals.snapshot` 与 `needs_approval`，严格白名单脱敏（屏蔽支付/结账敏感元数据），等待期间自动持有 `LEASE_APPROVAL_PENDING` 阻止误休眠；Telegram 支持不透明回调令牌卡片（`ma:<token>:a\|d`）与 SQLite `BEGIN IMMEDIATE` 原子单次消费 CAS（支付类禁止 Telegram 一键允许，仅允许拒绝）。 |
-| **云端浏览器真实截图（`/screen`）** | 通过无特权隔离 Web Worker 拉取 Muse 云端 VM 真实浏览器截图（真机实测 **1920×959 JPEG / SHA-256 逐字节吻合**），经纯标准库 magic bytes / 尺寸 / 像素炸弹校验后 `0600` 私有落盘，再通过 RFC 7578 multipart `sendPhoto` 投递至 Telegram。默认绝不唤醒休眠 VM，绝不用本地浏览器冒充。 |
-| **崩溃恢复与防重发账本** | 基于长连接 `subscribe_chat` 流式接收（彻底摆脱 300s/600s 截断），SQLite WAL 持久账本 + 跨进程租约（`wake`/`sleep`/`session`/`turn_submit`/`approval_pending`），支持 `kill -9` 重启续传与 `UNCERTAIN` 不确定态防盲目重发。 |
-| **默认安全加固** | 不开任何公网监听端口、per-account Fail-Closed ACL、强制 HTTPS + 禁用 3xx 重定向 + 日志 Token 自动脱敏、`0600` 配置与凭据、`O_NOFOLLOW` 防符号链接穿越、单账号与全局附件磁盘配额。 |
+| **Telegram + 微信双渠道** | **Telegram** 支持多账号、超群/话题（Forum Topics）、Markdown→HTML 富文本渲染、代码块防劈断、群聊 0 唤醒上下文缓冲；**微信（iLink）** 支持无头扫码自动刷新、默认仅 owner 私聊、分用户隔离引用缓存、AES 加密断点续传图片/视频/文件、`-14` 退避冷却与按账号公平出站补发。 |
+| **按需唤醒 + 跨通道协同休眠** | Telegram 与微信通过共享 SQLite 活跃时间协同休眠（绝不互相休眠活跃 VM，空闲达到 `idle_timeout_sec` 自动停止 `musegadget@<account>`）；支持可选 **SDK 优先 Web Wake**，休眠云端 VM 实测 ~25 秒恢复就绪，每账号独立隔离 Linux 用户与 Chrome Profile，严格校验 `sha256(vm_id)` 绑定。 |
+| **Muse 原生审批卡片（可选开启）** | 实时解析 `approvals.snapshot` 与 `needs_approval`，严格白名单与 JSON/Cookie 脱敏，等待期间自动持有 `LEASE_APPROVAL_PENDING` 阻止误休眠，启动期自动恢复卡死审批；Telegram 支持不透明回调令牌卡片（`ma:<token>:a\|d`）与 SQLite `BEGIN IMMEDIATE` 原子单次消费 CAS（支付类含驼峰/复合词禁止 Telegram 一键允许，仅允许拒绝）。 |
+| **云端浏览器 `/screen` & `/watch`** | 通过无特权隔离 Web Worker 拉取 Muse 云端 VM 真实浏览器截图（真机实测 **1920×959 JPEG / SHA-256 逐字节吻合**），严格隔离主对话与侧会话防跨会话泄露；`/watch` 支持 `editMessageMedia` 原地低帧率刷新、`sha256` 无变化跳过、停止/刷新按钮与 `LEASE_BROWSER_SESSION` 全程护航。默认绝不唤醒休眠 VM，绝不用本地浏览器冒充。 |
+| **崩溃恢复与防重发账本** | 基于长连接 `subscribe_chat` 流式接收（唤醒秒级打断退避 + 空闲侧会话自动回收），真 SQLite WAL（Schema v4）持久账本 + 跨进程租约（`wake`/`sleep`/`session`/`turn_submit`/`approval_pending`/`browser_session`），支持 `kill -9` 重启续传、>64 KiB 安全截断与 `UNCERTAIN` 不确定态防盲目重发。 |
+| **默认安全加固** | 不开任何公网监听端口、特权命令强制用户级白名单（`/sleep`/`/approvals`/`/screen`/`/watch`/`/main`/`/use`/`/new`/`/rename`）、强制 HTTPS + 禁用 3xx 重定向 + Handler 级 Token 脱敏、`0600` 配置与凭据、`O_NOFOLLOW` 防符号链接穿越、固定非 root Docker UID `10001`、严格只读 `muse_doctor.py` 与 `--check`。 |
 
 ---
 
 ## 两种部署模式对比
 
-| 维度 | **Mode 1：VM 内免服务器版（`v2.1.0`）** | **Mode 2：VPS 多账号按需唤醒网关（`v3.3.0`）** |
+| 维度 | **Mode 1：VM 内免服务器版（`v2.1.0`）** | **Mode 2：VPS 多账号按需唤醒网关（`v3.4.1`）** |
 | :--- | :--- | :--- |
 | **硬件 / VPS 需求** | **零服务器**（直接运行在 Muse VM 内） | 任意 Linux VPS / 家服 + 一次性配对 [muse-gadget-sdk](https://github.com/facebookincubator/muse-gadget-sdk/tree/main/linux) |
 | **支持渠道** | Telegram | **Telegram + 微信（iLink）** |
 | **7×24 随时唤醒** | 受限于云端 VM 空闲休眠 | **网关常驻监听** + 按需拉起 SDK 与可选 Web Wake |
 | **多账号托管** | 一账号一 VM | **单台主机 1 个网关进程**统一托管本机所有账号 |
 | **跨小时长任务** | Hook 轮询 | **事件驱动 `subscribe_chat` + SQLite 断电/崩溃续传** |
-| **原生审批 & `/screen`** | 旧桥接审批 | **原生 `sentinel` 审批按钮闭环 + 云端浏览器真实截图** |
+| **原生审批 & 浏览器预览** | 旧桥接审批 | **原生 `sentinel` 审批按钮闭环 + `/screen` 与 `/watch` 实时预览** |
 
 ---
 
@@ -172,19 +172,21 @@ python3 gadget-gateway/muse_doctor.py smoke-test --tg-config /etc/tg-muse-gatewa
 - **微信机器人暂无法发出语音条（腾讯通道限制）**：可以**收**用户发来的语音（利用微信自带 `voice_item.text` 语音转写），但腾讯 iLink 通道侧会静默丢弃机器人发出的语音消息；如需发送音频，建议作为文件或视频发送。
 - **微信 iLink 仅限机器人会话范围**：走官方 iLink 机器人通道，不读取个人主号聊天记录、通讯录或朋友圈，无逆向封号风险。
 - **Muse VM Gadget SDK 与 Web 用户态权限边界**：Gadget SDK 设备令牌（`vm_auth_token`）仅支持聊天与文件接口，访问 `sentinel /approvals*` 和 `daemon /api/computer/context` 会返回 `403`；因此原生审批与 `/screen` 通过按账号隔离的无特权 Web Noise Worker（`muse_web_control.py`）实现，且绝不向主进程导出任何 Cookie 或令牌。
-- **支付类审批强制阻断**：涉及支付/扣款的 Muse 原生审批默认拒绝在 Telegram 内联按钮里一键放行，必须回到 Meta Muse 官方页面确认。
+- **支付类审批强制阻断**：涉及支付/扣款（含驼峰与复合金融词）的 Muse 原生审批默认拒绝在 Telegram 内联按钮里一键放行，必须回到 Meta Muse 官方页面确认。
+- **独占式接管（`/takeover`）保持门禁关闭**：实机探测确认云端浏览器运行于 X11 `:98` 且调试租约端点返回 `403`，在官方开放安全写锁输入接口前 `/takeover` 默认 fail-closed。
 
 ---
 
 ## 自动化测试与验证
 
-每次提交与 PR 均通过 GitHub Actions 全量 **326+ 项离线自动化测试**（涵盖状态机、并发 CAS、权限安全、故障注入与 Unix Socket 流式传输）：
+每次提交与 PR 均通过 GitHub Actions 全量 **370+ 项离线自动化测试**与 **CodeQL** 安全扫描（涵盖状态机、并发 CAS、权限安全、故障注入与 Unix Socket 流式传输）：
 
 ```bash
 python3 -m pip install -r wechat-bridge/requirements.txt
 python3 -m compileall -q telegram-bridge gadget-gateway custom-connectors tests wechat-bridge
-PYTHONPATH=gadget-gateway python3 -m unittest discover -s gadget-gateway/tests -v   # 168 项网关/安全/审批/工件测试
-PYTHONPATH=gadget-gateway python3 -m unittest discover -s wechat-bridge/tests -v    # 119 项微信渠道测试
+bash -n hooks/telegram-bridge.template.sh
+PYTHONPATH=gadget-gateway python3 -m unittest discover -s gadget-gateway/tests -v   # 209 项网关/安全/审批/预览/体检测试
+PYTHONPATH=gadget-gateway python3 -m unittest discover -s wechat-bridge/tests -v    # 122 项微信渠道测试
 PYTHONPATH=gadget-gateway python3 -m unittest discover -s tests -v                  # 39 项旧桥接测试
 PYTHONPATH=gadget-gateway python3 gadget-gateway/tests/test_turn_driver.py          # 生命周期与恢复校验
 PYTHONPATH=gadget-gateway python3 gadget-gateway/tests/test_socket_io.py            # NDJSON 流式与断连校验
@@ -197,28 +199,29 @@ PYTHONPATH=gadget-gateway python3 gadget-gateway/tests/test_socket_io.py        
 .
 ├── README.md                                  # 英文主页
 ├── README_ZH.md                               # 简体中文主页（本文件）
-├── AGENTS.md                                  # v3.3 自动部署指南（Mode 1 + Mode 2/3）
-├── Dockerfile & docker-compose.yml            # 容器化一键部署（Telegram + WeChat）
+├── AGENTS.md                                  # v3.4 自动部署指南（Mode 1 + Mode 2/3）
+├── Dockerfile & docker-compose.yml            # 容器化一键部署（Telegram + WeChat，固定非 root UID 10001）
 ├── CHANGELOG.md                               # 中英双语更新日志
 ├── SECURITY.md                                # 安全模型与漏洞反馈策略
 ├── CONTRIBUTING.md                            # 贡献指南
 ├── gadget-gateway/                            # Mode 2：7×24 VPS 多账号按需唤醒网关
-│   ├── tg_muse_ondemand_gateway.py            # Telegram 多账号网关 + /approvals + /screen
-│   ├── muse_delivery.py                       # subscribe_chat 订阅、TurnView、SQLite WAL 账本
+│   ├── tg_muse_ondemand_gateway.py            # Telegram 多账号网关 + /approvals + /screen + /watch
+│   ├── muse_delivery.py                       # subscribe_chat 订阅、TurnView、SQLite WAL (v4) 账本
 │   ├── muse_turn_driver.py                    # 单回合编排：submit → stream → deliver → tail
-│   ├── runtime_lease.py                       # 跨进程 SQLite WAL 租约（wake/sleep/session/approval）
+│   ├── runtime_lease.py                       # 跨进程 SQLite WAL 租约（wake/sleep/session/approval/browser）
 │   ├── muse_native_approvals.py               # 原生审批白名单脱敏与状态机
 │   ├── muse_artifacts.py                      # 纯标准库图像校验、私有存储与幂等投递
 │   ├── muse_web_control.py                    # 无特权隔离 Web Noise Worker（零 Cookie 外泄）
 │   ├── muse_web_bridge.py                     # 网关到隔离 Worker 的纯标准库异步网桥
+│   ├── muse_doctor.py                         # 统一只读运维诊断 CLI（preflight / health / stats / smoke-test）
 │   ├── muse_profile.py / muse_web_wake.py     # 可选 SDK 优先 Web Wake
-│   └── tests/                                 # 168 项测试与 A–E 故障注入
+│   └── tests/                                 # 209 项测试与 A–E 故障注入
 ├── wechat-bridge/                             # Mode 2：无头微信 iLink 渠道
 │   ├── service.py / login.py / ilink_client.py / media.py / notifier.py / quote_cache.py / security.py
-│   └── tests/                                 # 119 项测试
+│   └── tests/                                 # 122 项测试
 ├── custom-connectors/custom.telegram-bot/     # 共享 Markdown→HTML 渲染与代码块防劈断
 ├── telegram-bridge/ & hooks/                  # Mode 1：VM 内队列、三路零 Token 路由、Hindsight 同步
-└── docs/                                      # Mode 1 指南、研究报告、安全评审、微信集成与 Phase 2/3 文档
+└── docs/                                      # Mode 1 指南、研究报告、安全评审、微信集成与 Phase 2–4 文档
 ```
 
 </details>
