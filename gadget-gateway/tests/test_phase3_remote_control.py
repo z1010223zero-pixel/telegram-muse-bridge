@@ -27,7 +27,13 @@ from muse_native_approvals import (
     format_native_approval_card,
     parse_native_callback_data,
 )
-from muse_web_control import extract_preview_candidates
+from muse_web_bridge import _discover_extra_pythonpath, _resolve_worker_python
+from muse_web_control import (
+    classify_decide_response,
+    extract_preview_candidates,
+    select_preview_candidates,
+)
+from runtime_lease import LEASE_APPROVAL_PENDING, LEASE_BROWSER_SESSION
 from tg_muse_ondemand_gateway import AccountConfig, AccountRuntime, Gateway, GatewayConfig
 
 
@@ -66,7 +72,13 @@ class NativeApprovalStateMachineTest(unittest.TestCase):
                 self.assertNotIn("apr_real_01", raw_token)
                 self.assertNotEqual(row["callback_token_hash"], raw_token)
 
-                # Duplicate upsert is idempotent and does not rotate token
+                self.assertTrue(
+                    store.bind_native_approval_card(
+                        "duoji", "apr_real_01", chat_id=100, thread_id=5, message_id=55
+                    )
+                )
+
+                # Once card is bound, duplicate upsert is idempotent and does not rotate token
                 _, created2, tok2 = store.upsert_native_approval(
                     account="duoji",
                     native_approval_id="apr_real_01",
@@ -76,12 +88,6 @@ class NativeApprovalStateMachineTest(unittest.TestCase):
                 )
                 self.assertFalse(created2)
                 self.assertIsNone(tok2)
-
-                self.assertTrue(
-                    store.bind_native_approval_card(
-                        "duoji", "apr_real_01", chat_id=100, thread_id=5, message_id=55
-                    )
-                )
 
                 # Cross-account / wrong chat / wrong thread / wrong message / invalid decision rejected
                 _, st = store.claim_native_approval_decision(
@@ -250,6 +256,83 @@ class PreviewCandidateAllowlistTest(unittest.TestCase):
             ],
         )
 
+    def test_strict_task_and_session_selection_never_falls_back(self) -> None:
+        cands = [
+            {"task_id": "task-A", "task_session_id": "sess-1", "path": "/fs/raw/workspace/.hatch-browser/a.jpg"},
+            {"task_id": "task-B", "task_session_id": "sess-2", "path": "/fs/raw/workspace/.hatch-browser/b.jpg"},
+        ]
+        # Explicit unknown task_id MUST fail with task_not_found (never fall back!)
+        matched, err, avail = select_preview_candidates(cands, task_id="task-Z")
+        self.assertEqual(matched, [])
+        self.assertEqual(err, "task_not_found")
+        self.assertEqual(avail, ["task-A", "task-B"])
+
+        # Multiple tasks without task_id or matching session -> ambiguous_browser_tasks
+        matched2, err2, avail2 = select_preview_candidates(cands)
+        self.assertEqual(matched2, [])
+        self.assertEqual(err2, "ambiguous_browser_tasks")
+        self.assertEqual(avail2, ["task-A", "task-B"])
+
+        # Session ID uniquely disambiguates task-B
+        matched3, err3, _ = select_preview_candidates(cands, session_id="sess-2")
+        self.assertIsNone(err3)
+        self.assertEqual([c["task_id"] for c in matched3], ["task-B"])
+
+    def test_strict_decide_response_and_finalize_confirmation(self) -> None:
+        # Missing approval object on HTTP 200 -> unknown
+        r1 = classify_decide_response(approval_id="a1", decision="allow_once", http_status=200, body={"ok": True})
+        self.assertEqual(r1["outcome"], "unknown")
+        # Pending/empty status on HTTP 200 -> unknown
+        r2 = classify_decide_response(
+            approval_id="a1", decision="allow_once", http_status=200,
+            body={"result": {"approval": {"approval_id": "a1", "status": "pending"}}},
+        )
+        self.assertEqual(r2["outcome"], "unknown")
+        # Mismatched approval_id -> unknown
+        r3 = classify_decide_response(
+            approval_id="a1", decision="allow_once", http_status=200,
+            body={"result": {"approval": {"approval_id": "a2", "status": "approved"}}},
+        )
+        self.assertEqual(r3["outcome"], "unknown")
+        # Contradictory direction (allow_once -> denied) -> unknown
+        r4 = classify_decide_response(
+            approval_id="a1", decision="allow_once", http_status=200,
+            body={"result": {"approval": {"approval_id": "a1", "status": "denied"}}},
+        )
+        self.assertEqual(r4["outcome"], "unknown")
+        # Explicit matching confirmation -> accepted
+        r5 = classify_decide_response(
+            approval_id="a1", decision="allow_once", http_status=200,
+            body={"result": {"approval": {"approval_id": "a1", "status": "approved"}}},
+        )
+        self.assertTrue(r5["ok"])
+        self.assertEqual(r5["outcome"], "accepted")
+
+        # Ledger finalize also refuses empty remote_status even if outcome=='accepted'
+        with tempfile.TemporaryDirectory() as tmp:
+            store = TaskStore(str(Path(tmp) / "turns.sqlite3"))
+            try:
+                _, _, tok = store.upsert_native_approval(
+                    account="duoji", native_approval_id="a_empty", request_hash="h_e", sanitized_summary="s"
+                )
+                assert tok is not None
+                store.claim_native_approval_decision(
+                    account="duoji", callback_token=tok, chat_id=1, thread_id=None,
+                    message_id=None, decision="allow_once", actor_id=7,
+                )
+                fin = store.finalize_native_approval_decision(
+                    "duoji", "a_empty", outcome="accepted", remote_status=""
+                )
+                assert fin is not None
+                self.assertEqual(fin["state"], STATE_APPROVAL_UNKNOWN)
+            finally:
+                store.close()
+
+    def test_web_bridge_never_depends_on_wechat_venv(self) -> None:
+        py_path = _discover_extra_pythonpath()
+        self.assertNotIn("wechat-muse-bridge", py_path)
+        self.assertEqual(_resolve_worker_python("/custom/venv/bin/python"), "/custom/venv/bin/python")
+
 
 class GatewayPhase3IntegrationTest(unittest.IsolatedAsyncioTestCase):
     def _build_gateway(
@@ -322,8 +405,14 @@ class GatewayPhase3IntegrationTest(unittest.IsolatedAsyncioTestCase):
             try:
                 calls: list[tuple] = []
 
-                async def fake_submit(account, user, sha, aid, decision):
-                    calls.append((account, aid, decision))
+                async def fake_submit(account, user, sha, aid, decision, *, expected_request_hash=None, **_kw):
+                    # Verify LEASE_APPROVAL_PENDING is held during remote submission!
+                    sleep_lease, reason = gw.lease_store.try_acquire_sleep_gate(
+                        account, channel="wechat", ttl_sec=30.0
+                    )
+                    self.assertIsNone(sleep_lease)
+                    self.assertIn(LEASE_APPROVAL_PENDING, reason or "")
+                    calls.append((account, aid, decision, expected_request_hash))
                     return {"ok": True, "outcome": "accepted", "remote_status": "approved"}
 
                 gw._submit_native_approval = fake_submit
@@ -365,7 +454,7 @@ class GatewayPhase3IntegrationTest(unittest.IsolatedAsyncioTestCase):
                     },
                 }
                 await gw._process_callback(rt, cq, upd_id=1)
-                self.assertEqual(calls, [("duoji", "apr_live_7", "allow_once")])
+                self.assertEqual(calls, [("duoji", "apr_live_7", "allow_once", "rh_7")])
                 self.assertIn((1001, card["message_id"]), fake_tg.cleared)
                 self.assertEqual(
                     gw.store.get_native_approval("duoji", "apr_live_7")["state"],
@@ -433,7 +522,13 @@ class GatewayPhase3IntegrationTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("休眠", fake_tg.messages[-1]["text"])
                 self.assertEqual(len(fake_tg.photos), 0)
 
-                async def fake_capture(account, user, sha, *, artifact_store, channel, turn_id, session_id=None, task_id=None):
+                async def fake_capture(account, user, sha, *, artifact_store, channel, turn_id, session_id=None, task_id=None, **_kw):
+                    # Verify LEASE_BROWSER_SESSION blocks sleep while /screen runs!
+                    sleep_lease, reason = gw.lease_store.try_acquire_sleep_gate(
+                        account, channel="wechat", ttl_sec=30.0
+                    )
+                    self.assertIsNone(sleep_lease)
+                    self.assertIn(LEASE_BROWSER_SESSION, reason or "")
                     rec = artifact_store.ingest_image_bytes(
                         _make_png(640, 480),
                         account=account,
@@ -450,6 +545,56 @@ class GatewayPhase3IntegrationTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(fake_tg.photos[0]["chat_id"], 20)
                 self.assertEqual(fake_tg.photos[0]["thread_id"], 3)
                 self.assertIn("640×480", fake_tg.photos[0]["caption"])
+
+                # Lease is cleanly released after /screen completes!
+                sleep_after, reason_after = gw.lease_store.try_acquire_sleep_gate(
+                    "duoji", channel="wechat", ttl_sec=30.0
+                )
+                self.assertIsNotNone(sleep_after)
+                self.assertIsNone(reason_after)
+            finally:
+                gw.lease_store.close()
+                gw.store.close()
+
+    async def test_failed_card_send_recovers_with_rotated_token(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            gw, rt, fake_tg = self._build_gateway(tmp, enable_native=True)
+            try:
+                orig_send = fake_tg.send_message
+                fail_once = {"flag": True}
+
+                async def flaky_send(*args, **kwargs):
+                    if fail_once["flag"]:
+                        fail_once["flag"] = False
+                        raise RuntimeError("transient telegram timeout")
+                    return await orig_send(*args, **kwargs)
+
+                fake_tg.send_message = flaky_send
+                rec_payload = {
+                    "approval_id": "apr_retry_card",
+                    "request_hash": "rh_retry",
+                    "kind": "egress",
+                    "display_name": "Retry card",
+                }
+                with self.assertRaises(RuntimeError):
+                    await gw._send_native_approval_card_or_notice(
+                        rt, rec_payload, chat_id=50, thread_id=None, reply_to=None
+                    )
+                failed_row = gw.store.get_native_approval("duoji", "apr_retry_card")
+                assert failed_row is not None
+                self.assertEqual(failed_row["dispatch_state"], "card_failed")
+                self.assertIsNone(failed_row["card_message_id"])
+                old_hash = failed_row["callback_token_hash"]
+
+                # Second attempt MUST recover, rotate token, and bind the sent card!
+                await gw._send_native_approval_card_or_notice(
+                    rt, rec_payload, chat_id=50, thread_id=None, reply_to=None
+                )
+                recovered = gw.store.get_native_approval("duoji", "apr_retry_card")
+                assert recovered is not None
+                self.assertEqual(recovered["dispatch_state"], "card_sent")
+                self.assertIsNotNone(recovered["card_message_id"])
+                self.assertNotEqual(recovered["callback_token_hash"], old_hash)
             finally:
                 gw.lease_store.close()
                 gw.store.close()
