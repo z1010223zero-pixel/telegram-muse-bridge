@@ -118,6 +118,10 @@ def extract_preview_candidates(context_result: Any) -> list[dict[str, str]]:
         expected_sha256: str = "",
         page_title: str = "",
         domain: str = "",
+        task_status: str = "",
+        control_owner: str = "",
+        step_count: int = 0,
+        updated_at_ms: int = 0,
     ) -> None:
         if not isinstance(path, str):
             return
@@ -138,6 +142,10 @@ def extract_preview_candidates(context_result: Any) -> list[dict[str, str]]:
                             "expected_sha256": expected_sha256,
                             "page_title": page_title,
                             "domain": domain,
+                            "task_status": task_status,
+                            "control_owner": control_owner,
+                            "step_count": step_count,
+                            "updated_at_ms": updated_at_ms,
                         }
                     )
             return
@@ -155,6 +163,10 @@ def extract_preview_candidates(context_result: Any) -> list[dict[str, str]]:
                     "expected_sha256": expected_sha256,
                     "page_title": page_title,
                     "domain": domain,
+                    "task_status": task_status,
+                    "control_owner": control_owner,
+                    "step_count": step_count,
+                    "updated_at_ms": updated_at_ms,
                 }
             )
         elif re.fullmatch(r"/api/computer/previews/[A-Za-z0-9._:-]{1,128}/[0-9a-fA-F]{16,128}", clean):
@@ -170,6 +182,10 @@ def extract_preview_candidates(context_result: Any) -> list[dict[str, str]]:
                     "expected_sha256": expected_sha256,
                     "page_title": page_title,
                     "domain": domain,
+                    "task_status": task_status,
+                    "control_owner": control_owner,
+                    "step_count": step_count,
+                    "updated_at_ms": updated_at_ms,
                 }
             )
 
@@ -185,6 +201,26 @@ def extract_preview_candidates(context_result: Any) -> list[dict[str, str]]:
             site = item.get("current_site") if isinstance(item.get("current_site"), dict) else {}
             domain = str(site.get("domain") or "").strip()[:120]
             page_title = str(site.get("page_title") or "").strip()[:120]
+            task_status = str(item.get("display_status") or item.get("status") or "").strip()[:64]
+            control_owner = str(item.get("control_owner") or "").strip()[:64]
+            try:
+                step_count = int(item.get("step_count") or 0)
+            except (TypeError, ValueError):
+                step_count = 0
+            try:
+                updated_at_ms = int(item.get("updated_at_ms") or 0)
+            except (TypeError, ValueError):
+                updated_at_ms = 0
+            meta_kw = dict(
+                task_id=tid,
+                task_session_id=tsid,
+                page_title=page_title,
+                domain=domain,
+                task_status=task_status,
+                control_owner=control_owner,
+                step_count=step_count,
+                updated_at_ms=updated_at_ms,
+            )
 
             # Highest priority: official latest_screenshot object from /api/computer/context
             latest_shot = item.get("latest_screenshot")
@@ -195,39 +231,30 @@ def extract_preview_candidates(context_result: Any) -> list[dict[str, str]]:
                 if isinstance(shot_url, str):
                     _consider(
                         shot_url,
-                        task_id=tid,
-                        task_session_id=tsid,
                         artifact_id=shot_aid,
                         kind="browser_latest_screenshot",
                         expected_sha256=shot_sha,
-                        page_title=page_title,
-                        domain=domain,
+                        **meta_kw,
                     )
 
             for key in ("preview_url", "snapshot_url", "screenshot_url", "url"):
                 val = item.get(key)
                 if isinstance(val, str):
-                    _consider(val, task_id=tid, task_session_id=tsid, page_title=page_title, domain=domain)
+                    _consider(val, **meta_kw)
             sha = str(item.get("preview_sha256") or item.get("sha256") or "").strip()
             if tid and sha and re.fullmatch(r"[0-9a-fA-F]{16,128}", sha):
                 _consider(
                     f"/api/computer/previews/{tid}/{sha}",
-                    task_id=tid,
-                    task_session_id=tsid,
                     artifact_id=sha[:32],
                     expected_sha256=sha.lower(),
-                    page_title=page_title,
-                    domain=domain,
+                    **meta_kw,
                 )
             aid = str(item.get("latest_action_id") or item.get("action_id") or "").strip()
             if aid and _SAFE_ID_RE.fullmatch(aid):
                 _consider(
                     f"/api/browser-activity/actions/{aid}/snapshot",
-                    task_id=tid,
-                    task_session_id=tsid,
                     artifact_id=aid,
-                    page_title=page_title,
-                    domain=domain,
+                    **meta_kw,
                 )
 
     return candidates
@@ -573,12 +600,39 @@ async def cmd_decide_approval(
         await _close_noise_session(stop, runner)
 
 
+async def _fetch_browser_task_lease(session: Any, task_id: str) -> dict[str, Any]:
+    """Read-only fetch of official ``GET /api/browser-task/{task_id}`` metadata."""
+    if not task_id or not _SAFE_ID_RE.fullmatch(task_id):
+        return {}
+    try:
+        res = await session.request(
+            "GET", f"/api/browser-task/{task_id}", timeout=8.0, service="daemon"
+        )
+        if int(res.get("status", 0) or 0) != 200:
+            return {}
+        body = res.get("response") or {}
+        result = body.get("result") if isinstance(body, dict) and isinstance(body.get("result"), dict) else body
+        if not isinstance(result, dict):
+            return {}
+        lease = result.get("lease") if isinstance(result.get("lease"), dict) else {}
+        return {
+            "control_owner": str(lease.get("control_owner") or "").strip()[:64],
+            "display": str(result.get("display") or "").strip()[:32],
+            "display_width": int(result.get("width") or 0),
+            "display_height": int(result.get("height") or 0),
+        }
+    except Exception:
+        return {}
+
+
 async def cmd_capture_browser(
     expected_sha256: str,
     *,
     task_id: str | None = None,
     action_id: str | None = None,
     session_id: str | None = None,
+    if_none_match_sha256: str | None = None,
+    include_task_lease: bool = False,
 ) -> dict[str, Any]:
     sess_info = await _fetch_web_session(expected_sha256, need_token=True)
     if not sess_info.get("ok"):
@@ -593,7 +647,7 @@ async def cmd_capture_browser(
     except (ConnectionError, TimeoutError):
         return {"ok": False, "code": "vm_sleeping", "vm_state": sess_info["vm_state"]}
     try:
-        candidates: list[dict[str, str]] = []
+        candidates: list[dict[str, Any]] = []
         if action_id:
             safe_aid = _validate_safe_path_id(action_id, "action_id")
             candidates.append(
@@ -627,6 +681,32 @@ async def cmd_capture_browser(
         if not candidates:
             return {"ok": False, "code": "no_active_browser_task", "vm_state": sess_info["vm_state"]}
 
+        want_skip_sha = str(if_none_match_sha256 or "").strip().lower()
+        if want_skip_sha and len(want_skip_sha) == 64:
+            first_cand = candidates[0]
+            first_expected = str(first_cand.get("expected_sha256") or "").strip().lower()
+            if first_expected == want_skip_sha:
+                lease_meta = (
+                    await _fetch_browser_task_lease(session, str(first_cand.get("task_id") or ""))
+                    if include_task_lease
+                    else {}
+                )
+                return {
+                    "ok": True,
+                    "unchanged": True,
+                    "artifact_id": first_cand["artifact_id"],
+                    "task_id": first_cand["task_id"],
+                    "task_session_id": first_cand.get("task_session_id", ""),
+                    "source_kind": first_cand["kind"],
+                    "domain": first_cand.get("domain", ""),
+                    "page_title": first_cand.get("page_title", ""),
+                    "task_status": first_cand.get("task_status", ""),
+                    "control_owner": lease_meta.get("control_owner") or first_cand.get("control_owner", ""),
+                    "step_count": int(first_cand.get("step_count") or 0),
+                    "updated_at_ms": int(first_cand.get("updated_at_ms") or 0),
+                    "sha256": first_expected,
+                }
+
         last_status = 0
         for cand in candidates[:4]:
             st, raw = await _stream_binary_media(session, cand["path"])
@@ -638,14 +718,40 @@ async def cmd_capture_browser(
             expected_sha = str(cand.get("expected_sha256") or "").lower()
             if expected_sha and len(expected_sha) == 64 and actual_sha != expected_sha:
                 continue
+            lease_meta = (
+                await _fetch_browser_task_lease(session, str(cand.get("task_id") or ""))
+                if include_task_lease
+                else {}
+            )
+            if want_skip_sha and actual_sha == want_skip_sha:
+                return {
+                    "ok": True,
+                    "unchanged": True,
+                    "artifact_id": cand["artifact_id"],
+                    "task_id": cand["task_id"],
+                    "task_session_id": cand.get("task_session_id", ""),
+                    "source_kind": cand["kind"],
+                    "domain": cand.get("domain", ""),
+                    "page_title": cand.get("page_title", ""),
+                    "task_status": cand.get("task_status", ""),
+                    "control_owner": lease_meta.get("control_owner") or cand.get("control_owner", ""),
+                    "step_count": int(cand.get("step_count") or 0),
+                    "updated_at_ms": int(cand.get("updated_at_ms") or 0),
+                    "sha256": actual_sha,
+                }
             return {
                 "ok": True,
+                "unchanged": False,
                 "artifact_id": cand["artifact_id"],
                 "task_id": cand["task_id"],
                 "task_session_id": cand.get("task_session_id", ""),
                 "source_kind": cand["kind"],
                 "domain": cand.get("domain", ""),
                 "page_title": cand.get("page_title", ""),
+                "task_status": cand.get("task_status", ""),
+                "control_owner": lease_meta.get("control_owner") or cand.get("control_owner", ""),
+                "step_count": int(cand.get("step_count") or 0),
+                "updated_at_ms": int(cand.get("updated_at_ms") or 0),
                 "mime": meta.mime,
                 "width": meta.width,
                 "height": meta.height,
@@ -676,6 +782,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_cap.add_argument("--task-id", default=None)
     p_cap.add_argument("--action-id", default=None)
     p_cap.add_argument("--session-id", default=None)
+    p_cap.add_argument("--if-none-match-sha256", default=None)
+    p_cap.add_argument("--include-task-lease", action="store_true")
     return p
 
 
@@ -707,6 +815,8 @@ async def _dispatch(args: argparse.Namespace) -> int:
                 task_id=args.task_id,
                 action_id=args.action_id,
                 session_id=args.session_id,
+                if_none_match_sha256=args.if_none_match_sha256,
+                include_task_lease=bool(args.include_task_lease),
             )
         else:
             res = {"ok": False, "code": "unknown_cmd"}

@@ -188,7 +188,9 @@ def run_preflight(
                         CheckItem("tg.turn_db_dir", "warn", f"not writable or missing: {db_parent}")
                     )
                 needs_web_worker = any(
-                    a.enable_native_approvals or a.enable_browser_screenshots
+                    a.enable_native_approvals
+                    or a.enable_browser_screenshots
+                    or a.enable_live_browser_preview
                     for a in cfg.accounts
                 )
                 if needs_web_worker:
@@ -514,6 +516,7 @@ def collect_stats(
                     "name": a.name,
                     "enable_native_approvals": a.enable_native_approvals,
                     "enable_browser_screenshots": a.enable_browser_screenshots,
+                    "enable_live_browser_preview": a.enable_live_browser_preview,
                     "notify_native_approvals": a.notify_native_approvals,
                 }
                 for a in cfg.accounts

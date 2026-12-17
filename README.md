@@ -153,6 +153,7 @@ See [`docs/MODE1_IN_VM_GUIDE.md`](docs/MODE1_IN_VM_GUIDE.md) for the complete Mo
 | `/sessions` | No | List tracked side chats (`/use <n>` to switch, `/rename <n> <name>` to label) |
 | `/approvals` | No | Query pending Muse native approvals and issue interactive cards *(opt-in)* |
 | `/screen` | No | Capture and send the active Muse cloud browser screenshot via `sendPhoto` *(opt-in)* |
+| `/watch [sec]` | No | Bounded low-FPS in-place cloud browser live preview with Stop/Refresh buttons & `LEASE_BROWSER_SESSION` *(opt-in)* |
 
 ### Ops Diagnostics CLI (`muse_doctor.py`)
 
@@ -229,8 +230,9 @@ PYTHONPATH=gadget-gateway python3 gadget-gateway/tests/test_socket_io.py        
 ## Roadmap
 
 - [x] **v3.0 – v3.2**: Multi-account on-demand Gadget SDK gateway, event-driven `subscribe_chat`, SQLite crash recovery, file inbox, SDK-first Web Wake
-- [x] **v3.3**: Headless WeChat iLink channel, cross-process SQLite WAL leases, native Muse approval observer & interactive Telegram cards, verified `/screen` cloud browser screenshots
-- [ ] **Phase 4 (Gated)**: Bounded low-FPS live browser preview & exclusive human takeover (gated on verified pause write-lock evidence)
+- [x] **v3.3 – v3.4**: Headless WeChat iLink channel (QR auto-refresh, voice transcription, `ref_msg` quote cache, typing, Range resume, image/video), cross-process SQLite WAL leases, native Muse approvals, `/screen`, Docker Compose, and `muse_doctor.py` ops CLI
+- [x] **Phase 4A**: Bounded low-FPS in-place live cloud browser preview (`/watch` via `editMessageMedia`, `sha256` change skip, Stop/Refresh inline buttons, `control_owner` telemetry, and `LEASE_BROWSER_SESSION`)
+- [ ] **Phase 4B (Gated)**: Exclusive human takeover (`browser_task.takeover`) — intentionally fail-closed until Muse exposes a third-party pause-write-lock API (X11 `:98` / `403` debug lease evidence documented in `docs/MUSE_REMOTE_CONTROL_PHASE4_NOTES.md`)
 
 ## Star & Support
 
