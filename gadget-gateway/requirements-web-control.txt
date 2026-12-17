@@ -3,4 +3,4 @@
 # completely independent from Telegram gateway (stdlib-only) and WeChat bridge.
 playwright>=1.50.0
 cryptography>=42.0.0
-websockets>=12.0
+websockets>=17.4
