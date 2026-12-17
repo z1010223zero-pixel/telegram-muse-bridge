@@ -154,6 +154,17 @@ See [`docs/MODE1_IN_VM_GUIDE.md`](docs/MODE1_IN_VM_GUIDE.md) for the complete Mo
 | `/approvals` | No | Query pending Muse native approvals and issue interactive cards *(opt-in)* |
 | `/screen` | No | Capture and send the active Muse cloud browser screenshot via `sendPhoto` *(opt-in)* |
 
+### Ops Diagnostics CLI (`muse_doctor.py`)
+
+Standard monitoring exit codes (`0=OK`, `1=WARN`, `2=CRIT`), zero secret output:
+
+```bash
+python3 gadget-gateway/muse_doctor.py preflight  --tg-config /etc/tg-muse-gateway/config.json --wechat-config /etc/wechat-muse-bridge/config.json
+python3 gadget-gateway/muse_doctor.py health     --tg-config /etc/tg-muse-gateway/config.json --wechat-config /etc/wechat-muse-bridge/config.json
+python3 gadget-gateway/muse_doctor.py stats      --tg-config /etc/tg-muse-gateway/config.json --wechat-config /etc/wechat-muse-bridge/config.json
+python3 gadget-gateway/muse_doctor.py smoke-test --tg-config /etc/tg-muse-gateway/config.json --no-send
+```
+
 ---
 
 ## Known Limitations & Protocol Boundaries

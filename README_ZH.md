@@ -153,6 +153,17 @@ Mode 1 完整文档见 [`docs/MODE1_IN_VM_GUIDE.md`](docs/MODE1_IN_VM_GUIDE.md)�
 | `/approvals` | 否 | 查询当前待处理原生审批并下发交互卡片*（需开启配置开关）* |
 | `/screen` | 否 | 抓取并发送当前 Muse 云端浏览器真实截图*（需开启配置开关）* |
 
+### 一键运维诊断 CLI（`muse_doctor.py`）
+
+遵循标准监控退出码（`0=OK`、`1=WARN`、`2=CRIT`），支持 `--json`，绝不输出任何密钥：
+
+```bash
+python3 gadget-gateway/muse_doctor.py preflight  --tg-config /etc/tg-muse-gateway/config.json --wechat-config /etc/wechat-muse-bridge/config.json
+python3 gadget-gateway/muse_doctor.py health     --tg-config /etc/tg-muse-gateway/config.json --wechat-config /etc/wechat-muse-bridge/config.json
+python3 gadget-gateway/muse_doctor.py stats      --tg-config /etc/tg-muse-gateway/config.json --wechat-config /etc/wechat-muse-bridge/config.json
+python3 gadget-gateway/muse_doctor.py smoke-test --tg-config /etc/tg-muse-gateway/config.json --no-send
+```
+
 ---
 
 ## 已知限制与协议边界（透明说明）
