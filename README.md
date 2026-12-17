@@ -104,18 +104,33 @@ flowchart LR
 
 ### Option B — Add WeChat (iLink) Channel to Mode 2
 
-Shares the same SQLite ledger (`/var/lib/tg-muse-gateway/turns.sqlite3`) and cross-process wake/sleep leases with Telegram:
+Shares the same SQLite ledger (`/var/lib/tg-muse-gateway/turns.sqlite3`) and cross-process wake/sleep leases with Telegram — now supporting **QR auto-refresh**, **WeChat voice transcription**, **`ref_msg` quote restoration**, **live typing indicators**, **HTTP Range (206) resumable CDN downloads**, **outbound image/video/file**, **idle-reset burst merging**, and **`-14` stale grace tracking**:
 
 ```bash
 python3 -m venv /opt/wechat-muse-bridge/venv
 /opt/wechat-muse-bridge/venv/bin/pip install -r /opt/telegram-muse-bridge/wechat-bridge/requirements.txt
 # Configure /etc/wechat-muse-bridge/config.json (see wechat-bridge/config.template.json)
 /opt/wechat-muse-bridge/venv/bin/python /opt/telegram-muse-bridge/wechat-bridge/login.py \
-  --config /etc/wechat-muse-bridge/config.json --account <name>
+  --config /etc/wechat-muse-bridge/config.json --account <name> \
+  --show-qr-url --max-qr-refreshes 3
 ```
 Full guide: **[`docs/wechat-integration/DEPLOYMENT.md`](docs/wechat-integration/DEPLOYMENT.md)**.
 
-### Option C — Mode 1: One-Sentence Auto-Deploy inside Meta Muse (Zero VPS)
+### Option C — Docker Compose (Self-Hosted VPS / NAS)
+
+```bash
+mkdir -p config data
+cp gadget-gateway/config.template.json config/tg-gateway.json
+cp wechat-bridge/config.template.json  config/wechat.json
+# Edit configs and mount host musegadget sockets in docker-compose.yml, then:
+docker compose up -d tg-gateway
+# Optional WeChat channel:
+docker compose run --rm wechat-bridge python3 /app/wechat-bridge/login.py \
+  --config /config/wechat.json --account <name> --show-qr-url --max-qr-refreshes 3
+docker compose --profile wechat up -d wechat-bridge
+```
+
+### Option D — Mode 1: One-Sentence Auto-Deploy inside Meta Muse (Zero VPS)
 
 Send this message directly to your Meta Muse:
 
@@ -123,7 +138,7 @@ Send this message directly to your Meta Muse:
 Help me connect Telegram using https://github.com/z1010223zero-pixel/telegram-muse-bridge — follow AGENTS.md.
 ```
 
-See [`README_EN.md`](README_EN.md) for the complete Mode 1 reference.
+See [`docs/MODE1_IN_VM_GUIDE.md`](docs/MODE1_IN_VM_GUIDE.md) for the complete Mode 1 reference.
 
 ---
 
@@ -141,15 +156,24 @@ See [`README_EN.md`](README_EN.md) for the complete Mode 1 reference.
 
 ---
 
+## Known Limitations & Protocol Boundaries
+
+- **WeChat outbound voice bubbles are dropped by Tencent's iLink channel**: Inbound voice messages work via WeChat's server-side transcription (`voice_item.text`), but Tencent's iLink server silently drops outbound bot voice items. Send audio as files/videos instead.
+- **WeChat iLink bot scope**: iLink is an official bot identity; it only receives messages sent directly to the bot and cannot read personal chat history, contacts, or Moments.
+- **Muse VM Gadget SDK vs. Web User Token**: The Gadget SDK device token (`vm_auth_token`) can chat over `musegadget`, but Muse's VM returns `403` for `sentinel /approvals*` and `daemon /api/computer/context`. Native approvals and `/screen` therefore use an isolated, unprivileged per-account Web Noise worker (`muse_web_control.py`) with zero cookie/token export.
+- **Payment approvals fail closed**: Payment-related Muse approvals are never allowed via Telegram inline buttons and must be confirmed directly inside the official Meta Muse Web/App UI.
+
+---
+
 ## Verification & Quality
 
-Every push and PR runs **312+ automated offline tests** across 5 suites on GitHub Actions CI:
+Every push and PR runs **326+ automated offline tests** across 5 suites on GitHub Actions CI:
 
 ```bash
 python3 -m pip install -r wechat-bridge/requirements.txt
 python3 -m compileall -q telegram-bridge gadget-gateway custom-connectors tests wechat-bridge
-PYTHONPATH=gadget-gateway python3 -m unittest discover -s gadget-gateway/tests -v   # 163 tests
-PYTHONPATH=gadget-gateway python3 -m unittest discover -s wechat-bridge/tests -v    # 110 tests
+PYTHONPATH=gadget-gateway python3 -m unittest discover -s gadget-gateway/tests -v   # 168 tests
+PYTHONPATH=gadget-gateway python3 -m unittest discover -s wechat-bridge/tests -v    # 119 tests
 PYTHONPATH=gadget-gateway python3 -m unittest discover -s tests -v                  # 39 tests
 PYTHONPATH=gadget-gateway python3 gadget-gateway/tests/test_turn_driver.py          # lifecycle & recovery
 PYTHONPATH=gadget-gateway python3 gadget-gateway/tests/test_socket_io.py            # NDJSON streaming & gaps
@@ -162,8 +186,8 @@ PYTHONPATH=gadget-gateway python3 gadget-gateway/tests/test_socket_io.py        
 .
 ├── README.md                                  # English overview (this file)
 ├── README_ZH.md                               # 简体中文完整文档
-├── README_EN.md                               # Mode 1 (In-VM) detailed reference
-├── AGENTS.md                                  # One-sentence auto-deploy runbook for Meta Muse (Mode 1)
+├── AGENTS.md                                  # v3.3 automated deployment runbook for Meta Muse
+├── Dockerfile & docker-compose.yml            # Containerized Telegram + WeChat deployment
 ├── CHANGELOG.md                               # Bilingual release notes
 ├── SECURITY.md                                # Security model & vulnerability reporting
 ├── CONTRIBUTING.md                            # Contribution guidelines
@@ -178,13 +202,13 @@ PYTHONPATH=gadget-gateway python3 gadget-gateway/tests/test_socket_io.py        
 │   ├── muse_web_bridge.py                     # Stdlib async bridge to isolated Web control worker
 │   ├── muse_profile.py / muse_web_wake.py     # Optional SDK-first Web Wake
 │   ├── DEPLOY.md / ARCHITECTURE.md            # Deployment & state-machine runbooks
-│   └── tests/                                 # 163 gateway, security, lease, approval & artifact tests
+│   └── tests/                                 # 168 gateway, security, lease, approval & artifact tests
 ├── wechat-bridge/                             # Mode 2: Headless WeChat iLink Channel
-│   ├── service.py / login.py / ilink_client.py / media.py / notifier.py / security.py
-│   └── tests/                                 # 110 WeChat offline tests
+│   ├── service.py / login.py / ilink_client.py / media.py / notifier.py / quote_cache.py / security.py
+│   └── tests/                                 # 119 WeChat offline tests
 ├── custom-connectors/custom.telegram-bot/     # Shared Markdown→HTML renderer & code-fence splitter
 ├── telegram-bridge/ & hooks/                  # Mode 1: In-VM queue, 3-way router, Hindsight sync plugin
-└── docs/                                      # Research, security reviews, WeChat & Phase 2/3 specs
+└── docs/                                      # Mode 1 guide, research, security reviews, WeChat & Phase 2/3 specs
 ```
 
 </details>

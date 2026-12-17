@@ -1,0 +1,13 @@
+.git
+.github
+__pycache__
+*.pyc
+*.pyo
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+.venv
+venv
+data/
+config/
+docs/assets/

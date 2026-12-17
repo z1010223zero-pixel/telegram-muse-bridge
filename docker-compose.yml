@@ -1,0 +1,47 @@
+# Self-hosted Telegram + WeChat iLink Muse Bridge (Docker Compose)
+#
+# Quickstart:
+#   1. Copy templates into ./config/ (chmod 600):
+#        mkdir -p config data
+#        cp gadget-gateway/config.template.json config/tg-gateway.json
+#        cp wechat-bridge/config.template.json  config/wechat.json
+#      Mount your host musegadget Unix socket(s) into /run/musegadget (or edit paths).
+#   2. Start Telegram gateway:
+#        docker compose up -d tg-gateway
+#   3. Optional — scan QR once and start WeChat iLink channel:
+#        docker compose run --rm wechat-bridge \
+#          python3 /app/wechat-bridge/login.py \
+#            --config /config/wechat.json --account <name> \
+#            --show-qr-url --max-qr-refreshes 3
+#        docker compose --profile wechat up -d wechat-bridge
+
+services:
+  tg-gateway:
+    build: .
+    container_name: tg-muse-gateway
+    restart: unless-stopped
+    volumes:
+      - ./config:/config:ro
+      - ./data:/data
+      # Mount host musegadget Unix sockets when connecting to host-managed musegadget daemons:
+      # - /run/musegadget:/run/musegadget
+    command:
+      - python3
+      - /app/gadget-gateway/tg_muse_ondemand_gateway.py
+      - --config
+      - /config/tg-gateway.json
+
+  wechat-bridge:
+    build: .
+    container_name: wechat-muse-bridge
+    profiles: ["wechat"]
+    restart: unless-stopped
+    volumes:
+      - ./config:/config:ro
+      - ./data:/data
+      # - /run/musegadget:/run/musegadget
+    command:
+      - python3
+      - /app/wechat-bridge/service.py
+      - --config
+      - /config/wechat.json

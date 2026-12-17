@@ -1,84 +1,113 @@
-# AGENTS.md — Automated Deployment Guide for Meta Muse
+# AGENTS.md — Automated Deployment Guide for Meta Muse (v3.3)
 
-> **For Meta Muse Agents**: When the user asks you to connect Telegram using this repository (e.g. *"Set up Telegram using https://github.com/z1010223zero-pixel/telegram-muse-bridge"*), follow these steps in order. Ask the user ONLY for the pieces that require human action (creating the bot with `@BotFather` and entering the Bot Token into the secure connector UI).
-
-## Hard Security Rules
-1. **NEVER** ask the user to paste their Telegram Bot Token into chat, scripts, config files, skills, or logs. The token MUST only be stored in the `custom.telegram-bot` dynamic credential connector.
-2. **NEVER** share one Bot Token between two Muse instances or between Muse and OpenClaw (Telegram allows only one `getUpdates` poller per token).
-3. **NEVER** auto-approve strangers into `allowlist` from inside a Telegram chat; only add user IDs confirmed by the owner in the main Muse session.
-4. Keep `~/workspace/telegram-bridge/config.json`, `queue/*`, `state/*`, and `ambient/*` at permission `0600` (directories `0700`).
+> **For Meta Muse Agents & Coding Assistants**: When the user asks you to connect Telegram and/or WeChat to Meta Muse using this repository (e.g., *"Connect Telegram/WeChat using https://github.com/z1010223zero-pixel/telegram-muse-bridge"*), pick the deployment mode that matches their environment and ask the user **only** for steps requiring human action (creating a `@BotFather` bot, scanning a WeChat QR code, or approving credentials).
 
 ---
 
-## Step 1 — Preflight Check
-Verify required binaries exist in the Muse workspace:
+## Hard Security Rules (All Modes)
+
+1. **NEVER** print, log, commit, or paste Telegram Bot Tokens, WeChat iLink credentials (`credentials.json`), cookies, PINs, or `vm_auth_token` into chat, scripts, git history, or world-readable files.
+2. **NEVER** share one Telegram Bot Token or WeChat iLink credential across two running pollers.
+3. **NEVER** auto-approve strangers into allowlists from inside a Telegram or WeChat chat; only add user IDs confirmed by the owner out-of-band.
+4. Keep all config, credential, queue, state, and SQLite files at `0600` (directories `0700`; optional shared inbox dir `0750` only when cross-user group read is explicitly configured).
+5. Keep `enable_native_approvals`, `enable_browser_screenshots`, and `allow_legacy_text_approvals` **disabled by default** unless the user explicitly opts in per account. Payment approvals MUST stay blocked from inline Telegram approval.
+
+---
+
+## Choose Deployment Mode
+
+- **Mode 1 — In-VM (Zero VPS)**: You are running *inside* Meta Muse's cloud VM with `~/hooks/` and `custom.telegram-bot` dynamic credential connector available. Follow **Part A**.
+- **Mode 2 — Host/VPS 24/7 On-Demand Gateway (Recommended, v3.3)**: You are deploying on a Linux host/VPS/Docker server connecting to Meta Muse via the official `musegadget` SDK, with Telegram + optional WeChat iLink, cross-process SQLite WAL leases, native Muse approvals, and `/screen` cloud browser screenshots. Follow **Part B**.
+
+---
+
+## Part A — Mode 1: In-VM Telegram Hook (Zero VPS)
+
+### Step A1 — Preflight
 ```bash
 command -v python3 jq flock bash
-```
-Ensure directories exist with `0700` permissions:
-```bash
 mkdir -p ~/workspace/custom-connectors/custom.telegram-bot/bin \
          ~/workspace/telegram-bridge/bin \
-         ~/workspace/telegram-bridge/queue \
-         ~/workspace/telegram-bridge/state \
-         ~/workspace/telegram-bridge/ambient \
+         ~/workspace/telegram-bridge/{queue,state,ambient} \
          ~/hooks/scripts
 chmod 700 ~/workspace/telegram-bridge ~/workspace/telegram-bridge/{queue,state,ambient}
 ```
 
-## Step 2 — Bot Creation & Custom Connector (`custom.telegram-bot`)
-1. Ask the user to message `@BotFather` on Telegram, run `/newbot`, and note the bot's `@username` and token.
-   - Tip: If the user plans to put multiple bots in one group, advise keeping `/setprivacy` set to `Enabled` for Muse bots.
-2. Guide the user to create/bind the `custom.telegram-bot` connector in Muse:
-   - Provider: `telegram-bot`
-   - Auth: `api_key`
-   - Allowed host: `api.telegram.org`
-   - **Critical**: Put the raw surrogate directly in `/bot{}/` (do NOT percent-encode the colon, or Telegram returns 404).
-3. Copy `custom-connectors/custom.telegram-bot/` from this repo into `~/workspace/custom-connectors/custom.telegram-bot/` and `chmod +x bin/telegram_bot.py`.
-4. Smoke-test the connector:
+### Step A2 — Create Bot & Bind `custom.telegram-bot`
+1. Ask the user to create a bot with `@BotFather` (`/newbot`) and bind it in Muse's dynamic connector UI (`provider: telegram-bot`, `auth: api_key`, `allowed host: api.telegram.org`, raw surrogate in `/bot{}/` without percent-encoding `:`).
+2. Copy `custom-connectors/custom.telegram-bot/` to `~/workspace/custom-connectors/custom.telegram-bot/` (`chmod +x bin/telegram_bot.py`) and verify:
 ```bash
 python3 ~/workspace/custom-connectors/custom.telegram-bot/bin/telegram_bot.py get-me
 ```
-Confirm `ok: true` and capture the bot's `username`.
 
-## Step 3 — Install Scripts & Configuration
-1. Copy helper scripts and set executable permissions:
-```bash
-cp hooks/telegram-bridge.template.sh ~/hooks/scripts/telegram-bridge.sh
-cp telegram-bridge/bin/{queue_store.py,router.py,typing_keeper.py,stuck_watchdog.py,approval-store.py,warm-wait.sh,ack-batch.sh,release-batch.sh,record-state.py,progress-draft.py,doctor.sh,prune-media.sh,notify.py,metrics.py,media-fetch.py,watchdog.sh} ~/workspace/telegram-bridge/bin/
-chmod +x ~/hooks/scripts/telegram-bridge.sh ~/workspace/telegram-bridge/bin/*
-```
-2. Create `~/workspace/telegram-bridge/config.json` from `telegram-bridge/config.template.json` (`chmod 600`):
-   - Set `"bot_username"` to the bot's username (without `@`).
-   - Optionally set `"agent_name"` (e.g., `"muse-main"`) and `"response_prefix"` (leave `""` if not needed).
-   - Keep `features.activation_toggle`, `features.auto_reset`, `features.mention_patterns`, and `features.per_group_policy` as `false` initially.
-3. Replace `YOUR_BOT_USERNAME` in `~/hooks/scripts/telegram-bridge.sh` (and in the hook prompt) with the bot's username.
-
-## Step 4 — Register Hook & Pair Owner
-1. Register the hook using `hooks/telegram-bridge.template.json`:
-   - Keep `poll_interval_secs: 5` and **`script_timeout_secs: 600`** (required for `warm-wait`).
-   - If the user has a multi-bot group, replace `__MULTI_BOT_GROUP_CHAT_ID__`; otherwise remove that group clause.
-2. Ask the user for their numeric Telegram user ID (or ask them to send `/start` to the bot once so you can read `from.id`), then write it into the hook state's `allowlist`.
-3. Register the slash command menu:
-```bash
-python3 ~/workspace/custom-connectors/custom.telegram-bot/bin/telegram_bot.py set-commands
-```
-4. Send a test message to confirm end-to-end delivery:
-```bash
-python3 ~/workspace/custom-connectors/custom.telegram-bot/bin/telegram_bot.py send-message \
-  --chat-id <OWNER_CHAT_ID> --markdown --text "✅ **Telegram Muse Bridge Plus v2.0.0** is ready!"
-```
-
-5. Run the built-in health check to verify everything is green:
+### Step A3 — Install Scripts, Register Hook & Verify
+1. Copy `hooks/telegram-bridge.template.sh` → `~/hooks/scripts/telegram-bridge.sh` and helper scripts from `telegram-bridge/bin/` → `~/workspace/telegram-bridge/bin/`.
+2. Create `~/workspace/telegram-bridge/config.json` (`chmod 600`) from `telegram-bridge/config.template.json` and set `bot_username`.
+3. Register the hook from `hooks/telegram-bridge.template.json` (`poll_interval_secs: 5`, `script_timeout_secs: 600`).
+4. Ask the user to send `/start` or provide their numeric Telegram ID, add it to the allowlist, register commands (`set-commands`), and run:
 ```bash
 bash ~/workspace/telegram-bridge/bin/doctor.sh
 ```
+See [`docs/MODE1_IN_VM_GUIDE.md`](docs/MODE1_IN_VM_GUIDE.md) for multi-bot supergroup and external memory sync details.
 
-## Step 5 — Optional Multi-Bot Group & Plugins
-- **Multi-bot supergroup**: Add each Muse bot to a Telegram supergroup with Topics enabled. Keep `group_prefilter.require_mention_default: true` and `ambient_buffer_enabled: true` so unmentioned group messages cost **0 tokens** while still preserving recent context.
-- **External memory sync**: To sync turns to Hindsight, Notion, or a webhook, point `hooks.on_record_script` in `config.json` to an executable script; `record-state.py` invokes it asynchronously via stdin JSON.
+---
+
+## Part B — Mode 2: 24/7 VPS On-Demand Multi-Account Gateway (v3.3)
+
+### Step B1 — Telegram On-Demand Gateway (`gadget-gateway/`)
+1. Ensure official `musegadget` daemon(s) are paired and stopped (managed on demand by the gateway via `systemd` or custom `start_cmd`/`stop_cmd`).
+2. Create `/etc/tg-muse-gateway/config.json` (`chmod 600`) from `gadget-gateway/config.template.json`:
+   - Configure each account (`name`, `bot_token`, `allowed_chat_ids`, `socket_path`, `systemd_unit`, `idle_timeout_sec`).
+   - Startup automatically syncs Telegram's native `/` command menu (`setMyCommands`) per account based on enabled flags.
+3. Validate configuration before starting:
+```bash
+python3 gadget-gateway/tg_muse_ondemand_gateway.py --config /etc/tg-muse-gateway/config.json --check
+```
+4. Install `gadget-gateway/tg-muse-gateway.service.template` as `/etc/systemd/system/tg-muse-gateway.service` and start it (or use `docker compose up -d tg-gateway`).
+   Full guide: [`gadget-gateway/DEPLOY.md`](gadget-gateway/DEPLOY.md).
+
+### Step B2 — Optional WeChat iLink Channel (`wechat-bridge/`)
+Shares the same SQLite ledger (`/var/lib/tg-muse-gateway/turns.sqlite3`) and cross-process wake/sleep leases with Telegram:
+1. Install dependencies in an isolated venv:
+```bash
+python3 -m venv /opt/wechat-muse-bridge/venv
+/opt/wechat-muse-bridge/venv/bin/pip install -r wechat-bridge/requirements.txt
+```
+2. Create `/etc/wechat-muse-bridge/config.json` (`chmod 600`) from `wechat-bridge/config.template.json`.
+   - Set `turn_db` to the **same** SQLite path as `tg-muse-gateway`.
+   - Set `allow_fake_ip_dns: true` only if the host runs behind a transparent proxy/fake-IP DNS (e.g., Clash/Mihomo `198.18.0.0/15`).
+3. Run QR login (human scans once in WeChat):
+```bash
+/opt/wechat-muse-bridge/venv/bin/python wechat-bridge/login.py \
+  --config /etc/wechat-muse-bridge/config.json \
+  --account <account-name> \
+  --show-qr-url --max-qr-refreshes 3
+```
+   - Use `--qr-ascii` if `qrcode` is installed for inline terminal rendering, or `--qr-out /tmp/qr.png` to save a `0600` file.
+4. Validate & start `wechat-muse-bridge.service` (from `wechat-bridge/wechat-muse-bridge.service.template`):
+```bash
+/opt/wechat-muse-bridge/venv/bin/python wechat-bridge/service.py --config /etc/wechat-muse-bridge/config.json --check
+```
+   - Supported out of the box: text, WeChat auto-transcribed voice messages (`voice_item.text`), quoted messages (`ref_msg` local cache), typing indicator, resumable Range CDN downloads, outbound image/video/file, idle-reset burst merging, and `-14` stale grace window.
+   - Note: WeChat iLink channel currently drops bot outbound voice bubbles on Tencent's server side; send audio as file/video instead.
+
+### Step B3 — Optional Remote Control (Native Approvals & `/screen`)
+Only enable per account if the user explicitly wants Telegram remote control over Muse's cloud VM:
+1. Install the dedicated unprivileged Web Control venv (`gadget-gateway/requirements-web-control.txt`):
+```bash
+python3 -m venv /opt/muse-web-wake/venv
+/opt/muse-web-wake/venv/bin/pip install -r gadget-gateway/requirements-web-control.txt
+```
+2. Pair an isolated per-account Chromium profile (`muse-wake-<account>`) with `web_wake_vm_sha256` bound to `sha256(vm_id)`.
+3. Enable opt-in flags on the chosen account in `/etc/tg-muse-gateway/config.json`:
+   - `notify_native_approvals: true` (read-only observer)
+   - `enable_native_approvals: true` (interactive `/approvals` & inline Allow/Deny cards; payment approvals remain blocked)
+   - `enable_browser_screenshots: true` (`/screen` real cloud browser screenshot via `sendPhoto`)
+   See [`docs/MUSE_REMOTE_CONTROL_PHASE3_NOTES.md`](docs/MUSE_REMOTE_CONTROL_PHASE3_NOTES.md).
+
+---
 
 ## Reply Style Guidelines
-- Be concise, natural, and direct; avoid robotic boilerplate.
-- Always pass `--markdown` and `--message-thread-id <tid>` (when in a forum topic) on `send-message`.
-- For multi-step long tasks, use `progress-draft.py` (`start` / `update` / `finish`) to maintain a single editable checklist instead of spamming status messages.
+- Be concise, natural, and direct; lead with the conclusion.
+- On Telegram, use `--markdown` / HTML formatting cleanly and keep long tasks readable.
+- On WeChat, native Markdown renders headings, bold, code blocks, lists, and tables; avoid Markdown image syntax (use media upload instead) and LaTeX `$...$` formulas.
