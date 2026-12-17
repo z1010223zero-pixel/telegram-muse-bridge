@@ -662,6 +662,109 @@ class SessionAlertAndServiceIntegrationTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await service.shutdown()
 
+    async def test_wechat_native_approval_commands_approve_deny_and_payment_block(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cred_dir = root / "creds"
+            CredentialStore(cred_dir / "alice").save(
+                Credentials("bot-secret", "bot-1", "owner-1", BASE)
+            )
+            cfg = WeChatGatewayConfig(
+                turn_db=str(root / "turns.sqlite3"),
+                state_file=str(root / "state.json"),
+                credential_dir=str(cred_dir),
+                inbox_dir=str(root / "inbox"),
+                notify_native_approvals=True,
+                enable_native_approvals=True,
+                accounts=(
+                    WeChatAccountConfig(
+                        name="alice",
+                        muse_account="muse-alice",
+                        socket_path=str(root / "muse.sock"),
+                        systemd_unit="muse.service",
+                        web_wake_profile="muse-wake-demo",
+                        web_wake_vm_sha256="a" * 64,
+                    ),
+                ),
+            )
+            transport = httpx.MockTransport(lambda req: httpx.Response(200, json={"ret": 0}))
+            service = WeChatService(cfg, transports={"alice": transport})
+            service.initialize()
+            try:
+                runtime = service.runtimes["muse-alice"]
+                fake_pending = [
+                    {
+                        "approval_id": "connector-attempt-c591af8791d8742b",
+                        "status": "pending",
+                        "kind": "egress",
+                        "reason": "Upload approval-test.txt and create public link",
+                        "request_hash": "reqhash-1",
+                        "is_sensitive_payment": False,
+                    },
+                    {
+                        "approval_id": "connector-attempt-deadbeef12345678",
+                        "status": "pending",
+                        "kind": "purchase_preapproval",
+                        "reason": "Stripe checkout $99",
+                        "request_hash": "reqhash-2",
+                        "is_sensitive_payment": True,
+                    },
+                ]
+                submit_calls: list[tuple] = []
+
+                async def _fake_list(*args, **kwargs):
+                    return {"ok": True, "pending": fake_pending}
+
+                async def _fake_submit(account, profile, sha, aid, decision, **kwargs):
+                    submit_calls.append((account, aid, decision, kwargs.get("expected_request_hash")))
+                    rstat = "approved" if decision == "allow_once" else "denied"
+                    return {"ok": True, "outcome": "accepted", "remote_status": rstat}
+
+                with (
+                    patch("wechat_bridge.service.list_native_approvals", new=_fake_list),
+                    patch("wechat_bridge.service.submit_native_approval", new=_fake_submit),
+                ):
+                    listed = await service._handle_command(
+                        runtime, {"from_user_id": "owner-1", "text": "/approvals", "event_id": "e1"}
+                    )
+                    self.assertIn("/approve c591af87", listed)
+                    self.assertIn("/deny deadbeef", listed)
+
+                    # Ambiguous bare /approve with 2 pending items must fail closed
+                    ambig = await service._handle_command(
+                        runtime, {"from_user_id": "owner-1", "text": "/approve", "event_id": "e2"}
+                    )
+                    self.assertIn("请指定短码", ambig)
+
+                    # Payment approval /approve MUST be blocked
+                    pay_block = await service._handle_command(
+                        runtime, {"from_user_id": "owner-1", "text": "/approve deadbeef", "event_id": "e3"}
+                    )
+                    self.assertIn("禁止远程一键允许", pay_block)
+                    self.assertEqual(len(submit_calls), 0)
+
+                    # Normal approval /approve c591af87 succeeds with expected_request_hash
+                    ok_msg = await service._handle_command(
+                        runtime, {"from_user_id": "owner-1", "text": "/approve c591af87", "event_id": "e4"}
+                    )
+                    self.assertIn("已确认允许", ok_msg)
+                    self.assertEqual(
+                        submit_calls[-1],
+                        ("muse-alice", "connector-attempt-c591af8791d8742b", "allow_once", "reqhash-1"),
+                    )
+
+                    # Now only 1 pending (the payment one) remains -> bare /deny works!
+                    deny_msg = await service._handle_command(
+                        runtime, {"from_user_id": "owner-1", "text": "/deny", "event_id": "e5"}
+                    )
+                    self.assertIn("已确认拒绝", deny_msg)
+                    self.assertEqual(
+                        submit_calls[-1],
+                        ("muse-alice", "connector-attempt-deadbeef12345678", "deny_once", "reqhash-2"),
+                    )
+            finally:
+                await service.shutdown()
+
     async def test_service_voice_transcription_quote_context_and_typing_lifecycle(self):
         with tempfile.TemporaryDirectory() as temp:
             cred_dir = Path(temp) / "creds"

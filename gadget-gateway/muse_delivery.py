@@ -1091,6 +1091,109 @@ class TaskStore:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def list_undispatched_native_approvals(
+        self,
+        account: str,
+        *,
+        exclude_channel: str | None = None,
+        retry_cooldown_sec: float = 30.0,
+        now: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """List WAITING_APPROVAL rows that have not yet been bound to a Telegram inline card."""
+        ts = time.time() if now is None else float(now)
+        retry_before = ts - max(0.0, float(retry_cooldown_sec))
+        sql = (
+            "SELECT * FROM approval_requests WHERE account=? AND state=?"
+            " AND card_message_id IS NULL"
+            " AND (dispatch_state = 'card_pending' OR (dispatch_state = 'card_failed' AND updated_at <= ?))"
+            " AND (expires_at IS NULL OR expires_at > ?)"
+        )
+        args: list[Any] = [account, STATE_WAITING_APPROVAL, retry_before, ts]
+        if exclude_channel is not None:
+            sql += " AND channel != ?"
+            args.append(exclude_channel)
+        sql += " ORDER BY created_at ASC LIMIT 20"
+        with self._lock:
+            rows = self._db.execute(sql, args).fetchall()
+        return [dict(r) for r in rows]
+
+    def claim_native_approval_decision_by_id(
+        self,
+        *,
+        account: str,
+        native_approval_id: str,
+        decision: str,
+        actor_id: int | str,
+        now: float | None = None,
+    ) -> tuple[dict[str, Any] | None, str]:
+        """Atomically claim a pending approval by (account, native_approval_id) for non-card channels (e.g. WeChat)."""
+        if decision not in ALLOWED_NATIVE_DECISIONS:
+            return None, "invalid_decision"
+        if not native_approval_id:
+            return None, "not_found"
+        ts = time.time() if now is None else float(now)
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._db.execute(
+                    "SELECT * FROM approval_requests WHERE account=? AND native_approval_id=?",
+                    (account, native_approval_id),
+                ).fetchone()
+                if row is None:
+                    self._db.commit()
+                    return None, "not_found"
+                rec = dict(row)
+                if rec.get("is_sensitive_payment") and decision == "allow_once":
+                    self._db.commit()
+                    return rec, "payment_allow_blocked"
+                state = rec.get("state")
+                if state != STATE_WAITING_APPROVAL:
+                    self._db.commit()
+                    return rec, f"already_{str(state).lower()}"
+                expires_at = rec.get("expires_at")
+                if expires_at is not None and ts >= float(expires_at):
+                    self._db.execute(
+                        "UPDATE approval_requests SET state=?, updated_at=?"
+                        " WHERE account=? AND native_approval_id=? AND state=?",
+                        (
+                            STATE_APPROVAL_EXPIRED,
+                            ts,
+                            account,
+                            native_approval_id,
+                            STATE_WAITING_APPROVAL,
+                        ),
+                    )
+                    rec["state"] = STATE_APPROVAL_EXPIRED
+                    self._db.commit()
+                    return rec, "expired"
+                cur = self._db.execute(
+                    "UPDATE approval_requests SET state=?, decision=?, decided_by=?,"
+                    " decided_at=?, dispatch_state='submitting', attempts=attempts+1, updated_at=?"
+                    " WHERE account=? AND native_approval_id=? AND state=?",
+                    (
+                        STATE_APPROVAL_SUBMITTING,
+                        decision,
+                        str(actor_id),
+                        ts,
+                        ts,
+                        account,
+                        native_approval_id,
+                        STATE_WAITING_APPROVAL,
+                    ),
+                )
+                if cur.rowcount != 1:
+                    self._db.commit()
+                    return rec, "conflict"
+                updated = self._db.execute(
+                    "SELECT * FROM approval_requests WHERE account=? AND native_approval_id=?",
+                    (account, native_approval_id),
+                ).fetchone()
+                self._db.commit()
+                return dict(updated), "claimed"
+            except Exception:
+                self._db.rollback()
+                raise
+
     def claim_native_approval_decision(
         self,
         *,

@@ -38,6 +38,8 @@ class WeChatAccountConfig:
     start_cmd: list[str] | None = None
     stop_cmd: list[str] | None = None
     is_active_cmd: list[str] | None = None
+    notify_native_approvals: bool | None = None
+    enable_native_approvals: bool | None = None
 
     def get_start_cmd(self) -> list[str]:
         return self.start_cmd or ["systemctl", "start", self.systemd_unit]
@@ -71,6 +73,8 @@ class WeChatGatewayConfig:
     inbox_retention_sec: int = DEFAULT_INBOX_RETENTION_SEC
     inbox_group: str | None = None
     notify_native_approvals: bool = False
+    enable_native_approvals: bool = False
+    web_control_python: str | None = None
     accounts: tuple[WeChatAccountConfig, ...] = ()
 
 
@@ -215,6 +219,13 @@ def load_wechat_config(path: str | Path) -> WeChatGatewayConfig:
         if not use_side_chat:
             raise ValueError(f"accounts[{index}] must use an isolated side chat")
 
+        item_notify_native = item.get("notify_native_approvals")
+        if item_notify_native is not None and not isinstance(item_notify_native, bool):
+            raise ValueError(f"accounts[{index}].notify_native_approvals must be a boolean")
+        item_enable_native = item.get("enable_native_approvals")
+        if item_enable_native is not None and not isinstance(item_enable_native, bool):
+            raise ValueError(f"accounts[{index}].enable_native_approvals must be a boolean")
+
         accounts.append(
             WeChatAccountConfig(
                 name=name,
@@ -233,6 +244,8 @@ def load_wechat_config(path: str | Path) -> WeChatGatewayConfig:
                 start_cmd=_optional_command(item.get("start_cmd"), f"accounts[{index}].start_cmd"),
                 stop_cmd=_optional_command(item.get("stop_cmd"), f"accounts[{index}].stop_cmd"),
                 is_active_cmd=_optional_command(item.get("is_active_cmd"), f"accounts[{index}].is_active_cmd"),
+                notify_native_approvals=item_notify_native,
+                enable_native_approvals=item_enable_native,
             )
         )
 
@@ -251,6 +264,10 @@ def load_wechat_config(path: str | Path) -> WeChatGatewayConfig:
     notify_native_approvals = raw.get("notify_native_approvals", False)
     if not isinstance(notify_native_approvals, bool):
         raise ValueError("notify_native_approvals must be a boolean")
+    enable_native_approvals = raw.get("enable_native_approvals", False)
+    if not isinstance(enable_native_approvals, bool):
+        raise ValueError("enable_native_approvals must be a boolean")
+    web_control_python = str(raw.get("web_control_python") or "").strip() or None
     burst_idle_reset = raw.get("burst_idle_reset", True)
     if not isinstance(burst_idle_reset, bool):
         raise ValueError("burst_idle_reset must be a boolean")
@@ -314,5 +331,7 @@ def load_wechat_config(path: str | Path) -> WeChatGatewayConfig:
         inbox_retention_sec=_bounded_int(raw.get("inbox_retention_sec"), DEFAULT_INBOX_RETENTION_SEC, 60, 30 * 86400, "inbox_retention_sec"),
         inbox_group=_optional_group_name(raw.get("inbox_group")),
         notify_native_approvals=notify_native_approvals,
+        enable_native_approvals=enable_native_approvals,
+        web_control_python=web_control_python,
         accounts=tuple(accounts),
     )

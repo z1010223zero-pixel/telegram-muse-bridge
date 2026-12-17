@@ -29,12 +29,22 @@ if __package__ in (None, ""):
 import httpx
 
 from channel_models import InboundEventStatus
-from muse_delivery import SubscriptionHub, TaskStore, TurnView, submit_outcome
+from muse_delivery import (
+    STATE_APPROVAL_CONFIRMED,
+    STATE_APPROVAL_DENIED,
+    STATE_APPROVAL_EXPIRED,
+    SubscriptionHub,
+    TaskStore,
+    TurnView,
+    submit_outcome,
+)
 from muse_native_approvals import format_approval_notice
 from muse_turn_driver import TurnDriver
+from muse_web_bridge import list_native_approvals, submit_native_approval
 from runtime_lease import (
     DEFAULT_SESSION_LEASE_TTL_SEC,
     DEFAULT_TURN_SUBMIT_LEASE_TTL_SEC,
+    LEASE_APPROVAL_PENDING,
     LEASE_SESSION,
     LEASE_TURN_SUBMIT,
     RuntimeLeaseStore,
@@ -176,6 +186,32 @@ class SessionAlertTracker:
             self._save()
             return "poll_failing_repeat"
         return None
+
+
+def _short_approval_code(approval_id: str) -> str:
+    aid = str(approval_id or "").strip()
+    if not aid:
+        return ""
+    if "-" in aid:
+        tail = aid.rsplit("-", 1)[-1]
+        if len(tail) >= 8:
+            return tail[:8]
+    return aid[:8]
+
+
+def _match_approval_rows(
+    rows: list[dict[str, Any]], query: str
+) -> list[dict[str, Any]]:
+    q = str(query or "").strip().lower()
+    if not q:
+        return list(rows)
+    matches: list[dict[str, Any]] = []
+    for row in rows:
+        aid = str(row.get("native_approval_id") or "").strip().lower()
+        short = _short_approval_code(aid).lower()
+        if aid == q or aid.startswith(q) or short == q or short.startswith(q) or aid.endswith(q):
+            matches.append(row)
+    return matches
 
 
 def _extract_image_payload(paths: list[str]) -> dict[str, str] | None:
@@ -895,7 +931,248 @@ class WeChatService:
                 account_name, user_id, epoch, parts[1], event_id=str(payload["event_id"])
             )
             return "会话名称已更新。" if renamed else "会话编号不存在。"
-        return "可用命令：/status、/new、/sessions、/use <n>、/rename <n> <名称>、/sleep、/main"
+        if command == "/approvals":
+            return await self._cmd_approvals(runtime)
+        if command in ("/approve", "/deny"):
+            decision = "allow_once" if command == "/approve" else "deny_once"
+            return await self._cmd_decide_approval(
+                runtime, user_id=user_id, decision=decision, query=args.strip()
+            )
+        return (
+            "可用命令：/status、/new、/sessions、/use <n>、/rename <n> <名称>、"
+            "/approvals、/approve [短码]、/deny [短码]、/sleep、/main"
+        )
+
+    def _notify_approvals_enabled(self, runtime: WeChatRuntime) -> bool:
+        if runtime.cfg.notify_native_approvals is not None:
+            return bool(runtime.cfg.notify_native_approvals)
+        return bool(self.cfg.notify_native_approvals)
+
+    def _native_approvals_enabled(self, runtime: WeChatRuntime) -> bool:
+        if runtime.cfg.enable_native_approvals is not None:
+            return bool(runtime.cfg.enable_native_approvals)
+        return bool(self.cfg.enable_native_approvals)
+
+    def _format_wechat_approval_prompt(
+        self, runtime: WeChatRuntime, rec: Mapping[str, Any]
+    ) -> str:
+        account = runtime.cfg.muse_account
+        aid = str(rec.get("approval_id") or rec.get("native_approval_id") or "").strip()
+        short = _short_approval_code(aid)
+        sensitive = bool(rec.get("is_sensitive_payment"))
+        base = (
+            str(rec.get("sanitized_summary") or "").strip()
+            if "sanitized_summary" in rec
+            else format_approval_notice(rec, account=account)
+        )
+        lines = [base]
+        if self._native_approvals_enabled(runtime) and short:
+            if sensitive:
+                lines.append(
+                    f"支付/敏感类审批禁止远程一键允许；可发送 /deny {short} 拒绝，或前往 Muse App/Web 核对确认。"
+                )
+            else:
+                lines.append(
+                    f"回复 /approve {short} 允许（仅此次），或 /deny {short} 拒绝（单条待批也可直接发 /approve 或 /deny）。"
+                )
+        return "\n".join(lines)
+
+    async def _fetch_and_sync_native_approvals(
+        self, runtime: WeChatRuntime
+    ) -> tuple[list[dict[str, Any]] | None, str]:
+        assert self.store is not None
+        if not runtime.cfg.web_wake_profile or not runtime.cfg.web_wake_vm_sha256:
+            return None, "当前账号未配置隔离 Web Profile（web_wake_profile / web_wake_vm_sha256）。"
+        account = runtime.cfg.muse_account
+        extra_kw = (
+            {"worker_python": self.cfg.web_control_python}
+            if self.cfg.web_control_python
+            else {}
+        )
+        lease_store = runtime.rt.lease_store or self.lease_store
+        async with AsyncExitStack() as stack:
+            if lease_store is not None:
+                await stack.enter_async_context(
+                    lease_store.hold_lease(
+                        f"{account}:approvals",
+                        LEASE_APPROVAL_PENDING,
+                        account=account,
+                        channel="wechat",
+                        ttl_sec=60.0,
+                        wait_timeout_sec=15.0,
+                        conflict_kinds=SESSION_CONFLICTING_KINDS,
+                        metadata={"op": "list_approvals"},
+                    )
+                )
+            res = await list_native_approvals(
+                account,
+                runtime.cfg.web_wake_profile,
+                runtime.cfg.web_wake_vm_sha256,
+                **extra_kw,
+            )
+        if not res.get("ok"):
+            code = str(res.get("code") or "unavailable")
+            if code == "vm_sleeping":
+                return None, "💤 Muse VM 当前处于休眠状态，无待处理审批。"
+            return None, f"⚠️ 无法查询 Muse 原生审批（{code}）。"
+        pending = res.get("pending") if isinstance(res.get("pending"), list) else []
+        pending_ids = {
+            str(item.get("approval_id") or "")
+            for item in pending
+            if isinstance(item, dict) and item.get("approval_id")
+        }
+        self.store.sync_native_approval_snapshot(account=account, pending_ids=pending_ids)
+        stored_rows: list[dict[str, Any]] = []
+        for item in pending:
+            if not isinstance(item, dict):
+                continue
+            aid = str(item.get("approval_id") or "").strip()
+            rhash = str(item.get("request_hash") or "").strip()
+            if not aid or not rhash:
+                continue
+            exp_ms = item.get("expires_at_ms")
+            exp_sec = (
+                (float(exp_ms) / 1000.0)
+                if isinstance(exp_ms, (int, float)) and exp_ms > 0
+                else None
+            )
+            summary = format_approval_notice(item, account=account)
+            row, _created, _tok = self.store.upsert_native_approval(
+                account=account,
+                native_approval_id=aid,
+                request_hash=rhash,
+                sanitized_summary=summary,
+                channel="wechat",
+                session_id=str(item.get("session_id") or "") or None,
+                expires_at=exp_sec,
+                is_sensitive_payment=bool(item.get("is_sensitive_payment")),
+            )
+            stored_rows.append(row)
+        return stored_rows, ""
+
+    async def _cmd_approvals(self, runtime: WeChatRuntime) -> str:
+        if not self._native_approvals_enabled(runtime):
+            return "当前未启用微信原生审批（enable_native_approvals=false）。"
+        rows, err = await self._fetch_and_sync_native_approvals(runtime)
+        if rows is None:
+            return err
+        if not rows:
+            return "✅ 当前没有待处理的 Muse 原生审批。"
+        blocks = [self._format_wechat_approval_prompt(runtime, row) for row in rows[:5]]
+        return "\n\n".join(blocks)
+
+    async def _cmd_decide_approval(
+        self,
+        runtime: WeChatRuntime,
+        *,
+        user_id: str,
+        decision: str,
+        query: str,
+    ) -> str:
+        assert self.store is not None
+        if not self._native_approvals_enabled(runtime):
+            return "当前未启用微信原生审批（enable_native_approvals=false）。"
+        if not runtime.cfg.web_wake_profile or not runtime.cfg.web_wake_vm_sha256:
+            return "当前账号未配置隔离 Web Profile，无法提交原生审批。"
+        account = runtime.cfg.muse_account
+        pending = self.store.list_pending_native_approvals(account)
+        if not pending:
+            refreshed, err = await self._fetch_and_sync_native_approvals(runtime)
+            if refreshed is None:
+                return err
+            pending = refreshed
+        if not pending:
+            return "✅ 当前没有待处理的 Muse 原生审批。"
+        if not query:
+            if len(pending) > 1:
+                codes = "、".join(_short_approval_code(str(r["native_approval_id"])) for r in pending[:5])
+                return f"当前有 {len(pending)} 条待处理审批，请指定短码（如 /approve <短码>）：{codes}"
+            target = pending[0]
+        else:
+            matches = _match_approval_rows(pending, query)
+            if not matches:
+                return f"⚠️ 未找到匹配短码 `{query}` 的待处理审批，请先发 /approvals 查看。"
+            if len(matches) > 1:
+                codes = "、".join(_short_approval_code(str(r["native_approval_id"])) for r in matches[:5])
+                return f"⚠️ 短码 `{query}` 匹配到多条审批，请提供更长前缀：{codes}"
+            target = matches[0]
+
+        aid = str(target["native_approval_id"])
+        claimed, claim_status = self.store.claim_native_approval_decision_by_id(
+            account=account,
+            native_approval_id=aid,
+            decision=decision,
+            actor_id=f"wechat:{user_id}",
+        )
+        if claim_status == "payment_allow_blocked":
+            return "🚫 支付/敏感类审批禁止远程一键允许，请前往 Muse App/Web 核对，或发送 /deny 拒绝。"
+        if claim_status == "expired":
+            return "⌛ 该审批已过期。"
+        if claim_status != "claimed" or claimed is None:
+            return f"ℹ️ 该审批状态已变更（{claim_status}），未重复提交。"
+
+        extra_kw = (
+            {"worker_python": self.cfg.web_control_python}
+            if self.cfg.web_control_python
+            else {}
+        )
+        lease_store = runtime.rt.lease_store or self.lease_store
+        try:
+            async with AsyncExitStack() as stack:
+                if lease_store is not None:
+                    await stack.enter_async_context(
+                        lease_store.hold_lease(
+                            f"{account}:approvals",
+                            LEASE_APPROVAL_PENDING,
+                            account=account,
+                            channel="wechat",
+                            ttl_sec=60.0,
+                            wait_timeout_sec=15.0,
+                            conflict_kinds=SESSION_CONFLICTING_KINDS,
+                            metadata={"op": "decide_approval", "approval_id": aid},
+                        )
+                    )
+                res = await submit_native_approval(
+                    account,
+                    runtime.cfg.web_wake_profile,
+                    runtime.cfg.web_wake_vm_sha256,
+                    aid,
+                    decision,
+                    expected_request_hash=str(claimed.get("request_hash") or "") or None,
+                    **extra_kw,
+                )
+        except Exception as exc:
+            self.store.finalize_native_approval_decision(
+                account=account,
+                native_approval_id=aid,
+                outcome="unknown",
+                remote_status="",
+                error=f"{type(exc).__name__}: {exc}",
+            )
+            return f"⚠️ 提交审批结果未知（{type(exc).__name__}），请到 Muse App/Web 核对。"
+
+        outcome = str(res.get("outcome") or "unknown")
+        remote_status = str(res.get("remote_status") or "")
+        code = str(res.get("code") or "")
+        final_row = self.store.finalize_native_approval_decision(
+            account=account,
+            native_approval_id=aid,
+            outcome=outcome,
+            remote_status=remote_status,
+            error=code if outcome != "accepted" else "",
+        )
+        final_state = (final_row or {}).get("state", "APPROVAL_UNKNOWN")
+        if final_state == STATE_APPROVAL_CONFIRMED:
+            return "✅ 已确认允许（仅此次），Muse 将继续执行。"
+        if final_state == STATE_APPROVAL_DENIED:
+            return "🚫 已确认拒绝。"
+        if final_state == STATE_APPROVAL_EXPIRED:
+            return "⌛ 该审批已在 Muse 端过期。"
+        if outcome == "already_resolved":
+            return "ℹ️ 该审批已在其他端处理完毕。"
+        if outcome == "rejected":
+            return f"⚠️ Muse 端拒绝了该审批提交（{code or 'rejected'}），请先发 /approvals 刷新。"
+        return f"⚠️ 提交审批结果未知（{code or outcome}），请到 Muse App/Web 核对。"
 
     async def _process_batch(
         self, runtime: WeChatRuntime, items: list[dict[str, Any]]
@@ -1068,17 +1345,48 @@ class WeChatService:
                         emit_status_messages=self.cfg.emit_status_messages,
                     )
                     on_approval = None
-                    if self.cfg.notify_native_approvals:
+                    if self._notify_approvals_enabled(runtime) or self._native_approvals_enabled(runtime):
                         async def _notify_approval(
                             rec: dict[str, Any],
                             *,
                             _notifier: WeChatNotifier = notifier,
+                            _runtime: WeChatRuntime = runtime,
                             _account: str = account,
+                            _turn_id: str = turn_id,
+                            _session_id: str = session_id,
                         ) -> None:
+                            assert self.store is not None
+                            aid = str(rec.get("approval_id") or "").strip()
+                            rhash = str(rec.get("request_hash") or "").strip()
+                            summary = format_approval_notice(rec, account=_account)
+                            if aid and rhash:
+                                exp_ms = rec.get("expires_at_ms")
+                                exp_sec = (
+                                    (float(exp_ms) / 1000.0)
+                                    if isinstance(exp_ms, (int, float)) and exp_ms > 0
+                                    else None
+                                )
+                                try:
+                                    # Persist to shared SQLite ledger so Telegram can auto-push
+                                    # a cross-channel inline card AND WeChat /approve can CAS-claim it.
+                                    self.store.upsert_native_approval(
+                                        account=_account,
+                                        native_approval_id=aid,
+                                        request_hash=rhash,
+                                        sanitized_summary=summary,
+                                        channel="wechat",
+                                        turn_id=_turn_id,
+                                        session_id=_session_id,
+                                        expires_at=exp_sec,
+                                        is_sensitive_payment=bool(rec.get("is_sensitive_payment")),
+                                    )
+                                except Exception:
+                                    log.warning("[%s] could not persist WeChat native approval %s", _account, aid[:16], exc_info=True)
+                            notice_text = self._format_wechat_approval_prompt(_runtime, rec)
                             await _notifier.publish(
-                                format_approval_notice(rec, account=_account),
+                                notice_text,
                                 first=False,
-                                message_id=f"approval:{rec.get('approval_id', '')}",
+                                message_id=f"approval:{aid}",
                             )
                         on_approval = _notify_approval
                     driver = TurnDriver(
