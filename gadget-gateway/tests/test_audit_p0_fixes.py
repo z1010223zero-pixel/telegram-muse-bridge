@@ -144,7 +144,8 @@ class AuditP0Tests(unittest.IsolatedAsyncioTestCase):
         matched, err, avail = select_preview_candidates(cands, session_id="sess-other-sidechat")
         self.assertEqual(matched, [])
         self.assertEqual(err, "session_task_not_found")
-        self.assertEqual(avail, ["task-A"])
+        # Out-of-scope tasks from other sessions MUST NOT leak in available_tasks.
+        self.assertEqual(avail, [])
 
     def test_task_store_enables_wal_migrates_legacy_v3_and_preserves_group_perms(self):
         with tempfile.TemporaryDirectory() as temp:

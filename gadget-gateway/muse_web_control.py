@@ -267,6 +267,25 @@ def _session_matches(task_session_id: str, caller_session_id: str) -> bool:
     return bool(task_session_id) and task_session_id == caller_session_id
 
 
+def _candidate_in_scope(
+    candidate: dict[str, Any],
+    *,
+    session_id: str | None,
+    allow_default_fallback: bool,
+    has_tagged_sessions: bool,
+) -> bool:
+    if session_id is None:
+        return True
+    tsid = str(candidate.get("task_session_id") or "").strip()
+    if _session_matches(tsid, session_id):
+        return True
+    if allow_default_fallback and tsid == "default":
+        return True
+    if not tsid and not has_tagged_sessions:
+        return True
+    return False
+
+
 def select_preview_candidates(
     candidates: list[dict[str, str]],
     *,
@@ -282,26 +301,41 @@ def select_preview_candidates(
     with ``session_id="default"``), while still refusing to cross between distinct
     side-chat UUIDs.
     """
-    available_tasks = list(
-        dict.fromkeys(str(c.get("task_id") or "") for c in candidates if c.get("task_id"))
+    has_tagged_sessions = any(
+        bool(str(c.get("task_session_id") or "").strip()) for c in candidates
+    )
+    scoped_candidates = [
+        c
+        for c in candidates
+        if _candidate_in_scope(
+            c,
+            session_id=session_id,
+            allow_default_fallback=allow_default_fallback,
+            has_tagged_sessions=has_tagged_sessions,
+        )
+    ]
+    scoped_available_tasks = list(
+        dict.fromkeys(
+            str(c.get("task_id") or "") for c in scoped_candidates if c.get("task_id")
+        )
     )
     if task_id:
         matched = [c for c in candidates if c.get("task_id") == task_id]
         if not matched:
-            return [], "task_not_found", available_tasks
+            return [], "task_not_found", scoped_available_tasks
         if session_id is not None:
             scoped = [
                 c
                 for c in matched
-                if not c.get("task_session_id")
-                or _session_matches(str(c.get("task_session_id") or ""), session_id)
-                or (
-                    allow_default_fallback
-                    and str(c.get("task_session_id") or "").strip() == "default"
+                if _candidate_in_scope(
+                    c,
+                    session_id=session_id,
+                    allow_default_fallback=allow_default_fallback,
+                    has_tagged_sessions=has_tagged_sessions,
                 )
             ]
             if not scoped:
-                return [], "session_task_not_found", available_tasks
+                return [], "session_task_not_found", scoped_available_tasks
             return scoped, None, [task_id]
         return matched, None, [task_id]
 
@@ -313,7 +347,7 @@ def select_preview_candidates(
         sess_matched = [
             c
             for c in candidates
-            if _session_matches(str(c.get("task_session_id") or ""), session_id)
+            if _session_matches(str(c.get("task_session_id") or "").strip(), session_id)
         ]
         if sess_matched:
             filtered = sess_matched
@@ -332,12 +366,12 @@ def select_preview_candidates(
             else:
                 # Never silently fall back across sessions (neither side->side nor main->side).
                 other_sessions = {
-                    str(c.get("task_session_id") or "")
+                    str(c.get("task_session_id") or "").strip()
                     for c in candidates
-                    if c.get("task_session_id")
+                    if str(c.get("task_session_id") or "").strip()
                 }
                 if other_sessions:
-                    return [], "session_task_not_found", available_tasks
+                    return [], "session_task_not_found", scoped_available_tasks
 
     distinct_tasks = list(
         dict.fromkeys(str(c.get("task_id") or "") for c in filtered if c.get("task_id"))
@@ -793,23 +827,34 @@ async def cmd_capture_browser(
                 allow_default_fallback=allow_default_fallback,
             )
             if err_code is not None:
+                has_tagged_sessions = any(
+                    bool(str(c.get("task_session_id") or "").strip())
+                    for c in all_candidates
+                )
+                allowed_task_ids = set(available_tasks[:10])
                 details_by_id: dict[str, dict[str, str]] = {}
                 for cand in all_candidates:
+                    if not _candidate_in_scope(
+                        cand,
+                        session_id=session_id,
+                        allow_default_fallback=allow_default_fallback,
+                        has_tagged_sessions=has_tagged_sessions,
+                    ):
+                        continue
                     tid = str(cand.get("task_id") or "")
-                    if tid and tid not in details_by_id:
+                    if tid and tid in allowed_task_ids and tid not in details_by_id:
                         details_by_id[tid] = {
                             "task_id": tid,
                             "domain": str(cand.get("domain") or "")[:120],
                             "task_status": str(cand.get("task_status") or "")[:40],
                         }
+                scoped_tasks = [tid for tid in available_tasks[:10] if tid in details_by_id]
                 return {
                     "ok": False,
                     "code": err_code,
                     "vm_state": sess_info["vm_state"],
-                    "available_tasks": available_tasks[:10],
-                    "available_task_details": [
-                        details_by_id[tid] for tid in available_tasks[:10] if tid in details_by_id
-                    ],
+                    "available_tasks": scoped_tasks,
+                    "available_task_details": [details_by_id[tid] for tid in scoped_tasks],
                 }
 
         if not candidates:

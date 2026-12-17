@@ -47,7 +47,7 @@ class AuditPR36ApprovalCardSyncTests(unittest.IsolatedAsyncioTestCase):
             gw.store = TaskStore(db_path)
             fake_tg = SimpleNamespace(
                 send_message=AsyncMock(side_effect=[{"message_id": 201}, {"message_id": 202}]),
-                edit_message=AsyncMock(),
+                edit_message=AsyncMock(return_value=True),
                 clear_inline_keyboard=AsyncMock(),
             )
             gw.runtimes = [SimpleNamespace(cfg=acc, tg=fake_tg)]
@@ -102,11 +102,13 @@ class AuditPR36ApprovalCardSyncTests(unittest.IsolatedAsyncioTestCase):
                 # Resolve ap-ext-2 externally (e.g. Muse App/Web)
                 gw.store.sync_native_approval_snapshot("demo", pending_ids=[], now=now)
 
-                # Sync loop edits both Telegram cards in-place and clears their buttons
+                # Sync loop edits both Telegram cards in-place and clears their buttons in one call
                 synced = await gw._sync_resolved_native_approval_cards()
                 self.assertEqual(synced, 2)
                 self.assertEqual(fake_tg.edit_message.await_count, 2)
-                self.assertEqual(fake_tg.clear_inline_keyboard.await_count, 2)
+                self.assertEqual(fake_tg.clear_inline_keyboard.await_count, 0)
+                for call in fake_tg.edit_message.await_args_list:
+                    self.assertEqual(call.kwargs.get("reply_markup"), {"inline_keyboard": []})
 
                 texts_by_msg = {
                     call.args[1]: call.args[2] for call in fake_tg.edit_message.await_args_list
@@ -118,6 +120,70 @@ class AuditPR36ApprovalCardSyncTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await gw._sync_resolved_native_approval_cards(), 0)
             finally:
                 gw.store.close()
+                gw.lease_store.close()
+
+    async def test_sync_retries_when_edit_message_returns_false_and_closes_on_permanent_error(self) -> None:
+        from tg_muse_ondemand_gateway import TelegramClient
+
+        with tempfile.TemporaryDirectory() as td:
+            db_path = os.path.join(td, "turns.sqlite3")
+            state_path = os.path.join(td, "state.json")
+            acc = AccountConfig(
+                name="demo",
+                bot_token="123456:TESTTOKEN",
+                socket_path=os.path.join(td, "muse.sock"),
+                systemd_unit="muse-demo.service",
+                allowed_users=frozenset({777}),
+                enable_native_approvals=True,
+                web_wake_profile="muse-wake-demo",
+                web_wake_vm_sha256="a" * 64,
+            )
+            cfg = GatewayConfig(
+                allowed_user_ids=frozenset({777}),
+                allowed_chat_ids=frozenset(),
+                state_file=state_path,
+                turn_db=db_path,
+                accounts=[acc],
+            )
+            gw = Gateway(cfg)
+            tg = TelegramClient("123456:TESTTOKEN")
+            tg.send_message = AsyncMock(return_value={"message_id": 301})  # type: ignore[method-assign]
+            tg.clear_inline_keyboard = AsyncMock()  # type: ignore[method-assign]
+            tg.call = AsyncMock(  # type: ignore[method-assign]
+                side_effect=[
+                    RuntimeError("Telegram HTTP 502 on editMessageText"),
+                    RuntimeError("Telegram API error: Bad Request: message to edit not found"),
+                ]
+            )
+            gw.runtimes = [SimpleNamespace(cfg=acc, tg=tg)]
+            try:
+                now = time.time()
+                gw.store.upsert_native_approval(
+                    account="demo",
+                    native_approval_id="ap-retry-1",
+                    request_hash="h-retry-1",
+                    sanitized_summary="Allow upload",
+                    channel="wechat",
+                    now=now,
+                )
+                self.assertEqual(await gw._dispatch_cross_channel_native_approvals(), 1)
+                gw.store.sync_native_approval_snapshot("demo", pending_ids=[], now=now)
+
+                # First tick: transient 502 -> edit_message returns False -> card stays open
+                self.assertEqual(await gw._sync_resolved_native_approval_cards(), 0)
+                row_mid = gw.store.get_native_approval("demo", "ap-retry-1")
+                assert row_mid is not None
+                self.assertNotEqual(row_mid["dispatch_state"], "card_closed")
+
+                # Second tick: permanent Telegram error -> edit_message returns True -> card closed
+                self.assertEqual(await gw._sync_resolved_native_approval_cards(), 1)
+                row_end = gw.store.get_native_approval("demo", "ap-retry-1")
+                assert row_end is not None
+                self.assertEqual(row_end["dispatch_state"], "card_closed")
+                self.assertEqual(tg.clear_inline_keyboard.await_count, 0)
+            finally:
+                gw.store.close()
+                gw.lease_store.close()
 
     def test_delta_presentation_external_link_rendered_and_browser_task_ignored(self) -> None:
         view = TurnView(session_id="sess-1", channel="wechat")
