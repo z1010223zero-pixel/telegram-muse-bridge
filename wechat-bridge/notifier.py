@@ -369,10 +369,12 @@ class OutboundDeliveryManager:
                 attempts=attempts, last_error="context token refresh required",
             )
         elif result.status == SendStatus.SESSION_EXPIRED:
+            # Preserve the reply across the -14 grace window / QR re-login instead of
+            # permanently discarding it as REJECTED.
             self.store.update_outbound_delivery(
                 "wechat", account, destination, str(current["idempotency_key"]),
-                int(current["chunk_index"]), status=DeliveryStatus.REJECTED,
-                attempts=attempts, last_error="session expired",
+                int(current["chunk_index"]), status=DeliveryStatus.PENDING_REFRESH,
+                attempts=attempts, last_error="session expired (-14); awaiting recovery",
             )
         elif result.status == SendStatus.REJECTED:
             self.store.update_outbound_delivery(
@@ -390,12 +392,34 @@ class OutboundDeliveryManager:
     async def run(self) -> None:
         while not self._closed.is_set():
             try:
-                rows = self.store.pending_outbound_deliveries(
-                    limit=100, channel="wechat", statuses=("pending",)
-                )
-                rows.extend(self.store.pending_outbound_deliveries(
-                    limit=100, channel="wechat", statuses=("pending_refresh",)
-                ))
+                rows: list[dict[str, Any]] = []
+                # Sweep per account so a single offline/expired account cannot
+                # fill a global LIMIT 100 and starve other accounts.
+                accounts = sorted(self.clients)
+                if accounts:
+                    for acct in accounts:
+                        rows.extend(
+                            self.store.pending_outbound_deliveries(
+                                limit=50, channel="wechat", account=acct, statuses=("pending",)
+                            )
+                        )
+                        rows.extend(
+                            self.store.pending_outbound_deliveries(
+                                limit=50,
+                                channel="wechat",
+                                account=acct,
+                                statuses=("pending_refresh",),
+                            )
+                        )
+                else:
+                    rows = self.store.pending_outbound_deliveries(
+                        limit=100, channel="wechat", statuses=("pending",)
+                    )
+                    rows.extend(
+                        self.store.pending_outbound_deliveries(
+                            limit=100, channel="wechat", statuses=("pending_refresh",)
+                        )
+                    )
                 blocked: set[tuple[str, str, str]] = set()
                 for row in rows:
                     sequence = (

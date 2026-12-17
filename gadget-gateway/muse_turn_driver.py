@@ -688,18 +688,29 @@ class TurnDriver:
         except asyncio.CancelledError:
             pass
         finally:
-            if self._has_undelivered():
-                self.store.event(
-                    self.turn_id, "deliver_abandoned", {"window_sec": int(self.tail_sec)}
-                )
-                log.warning("[%s] turn %s closed with undelivered text",
-                            self.account, self.turn_id[:8])
+            try:
+                if self._has_undelivered():
+                    self.store.event(
+                        self.turn_id, "deliver_abandoned", {"window_sec": int(self.tail_sec)}
+                    )
+                    log.warning("[%s] turn %s closed with undelivered text",
+                                self.account, self.turn_id[:8])
+            except Exception:
+                pass
             try:
                 self.store.event(self.turn_id, "tail_closed", {})
             except Exception:
                 pass
             try:
-                self.hub.get(self.session_id).detach(self.turn_id)
+                # Never call hub.get() during teardown: that can resurrect a new
+                # ChatSubscription after hub.shutdown() has started.
+                sub = (
+                    self.hub.get_existing(self.session_id)
+                    if hasattr(self.hub, "get_existing")
+                    else self._sub
+                )
+                if sub is not None:
+                    sub.detach(self.turn_id)
             except Exception:
                 pass
 
@@ -942,4 +953,6 @@ class TurnDriver:
         )
         if self.tail_sec > 0:
             self._tail_task = asyncio.create_task(self._tail())
+            if hasattr(self.hub, "register_tail"):
+                self.hub.register_tail(self._tail_task)
         return status

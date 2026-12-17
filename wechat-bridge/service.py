@@ -216,6 +216,7 @@ class WeChatService:
         self._outbox_task: asyncio.Task | None = None
         self._inbox_task: asyncio.Task | None = None
         self._pending_task: asyncio.Task | None = None
+        self._idle_task: asyncio.Task | None = None
         self._scheduled_events: set[tuple[str, str]] = set()
         self._recovery_queue: deque[tuple[WeChatRuntime, dict[str, Any]]] = deque()
         self._initialized = False
@@ -621,13 +622,16 @@ class WeChatService:
                 result = await runtime.client.get_updates(
                     cursor, abort_signal=self.stop_event, retries=2, backoff_seconds=1.0
                 )
-                recovered = runtime.alert_tracker.note_poll_ok()
-                if recovered == "recovered":
-                    await self._emit_alert(
-                        runtime.cfg.name,
-                        "recovered",
-                        "iLink polling recovered and session is healthy again",
-                    )
+                # Only clear stale/error alert state on a real HTTP 200 response — never
+                # when a read timeout was converted into an empty long-poll result.
+                if not result.timed_out:
+                    recovered = runtime.alert_tracker.note_poll_ok()
+                    if recovered == "recovered":
+                        await self._emit_alert(
+                            runtime.cfg.name,
+                            "recovered",
+                            "iLink polling recovered and session is healthy again",
+                        )
                 for message in result.msgs:
                     if message.message_type == 2:
                         peer_uid = message.to_user_id or message.from_user_id
@@ -972,6 +976,7 @@ class WeChatService:
                         )
                     try:
                         await runtime.rt.ensure_awake()
+                        runtime.hub.notify_awake()
                     except TimeoutError:
                         await self._send_notice(
                             runtime,
@@ -1034,10 +1039,21 @@ class WeChatService:
                         on_approval=on_approval,
                         lease_store=lease_store,
                     )
-                    ok, detail = await driver.submit(text)
+                    try:
+                        ok, detail = await driver.submit(text)
+                    except BaseException:
+                        if hasattr(driver, "close_tracking"):
+                            await driver.close_tracking()
+                        raise
                 if ok:
-                    await driver.run()
+                    try:
+                        await driver.run()
+                    finally:
+                        if hasattr(driver, "close_tracking"):
+                            await driver.close_tracking()
                 else:
+                    if hasattr(driver, "close_tracking"):
+                        await driver.close_tracking()
                     await notifier.publish(
                         f"❌ 消息未能提交到 Muse：{detail}", first=True
                     )
@@ -1199,12 +1215,47 @@ class WeChatService:
                     row["account"], row["muse_msg_id"], full, channel="wechat"
                 )
 
+    async def _idle_watchdog(self) -> None:
+        """Auto-sleep WeChat-woken Muse units after idle_timeout_sec via shared lease gate."""
+        while not self.stop_event.is_set():
+            try:
+                await asyncio.wait_for(self.stop_event.wait(), timeout=60.0)
+                return
+            except TimeoutError:
+                pass
+            now = time.monotonic()
+            assert self.store is not None
+            for runtime in self.runtimes.values():
+                try:
+                    rt = runtime.rt
+                    if not rt.awake or rt.in_flight > 0:
+                        continue
+                    if self.store.count_open(rt.cfg.name) > 0:
+                        continue
+                    idle = now - rt.last_active_at
+                    if idle >= rt.cfg.idle_timeout_sec:
+                        await rt.sleep_now(
+                            reason=f"wechat idle {int(idle)}s >= {rt.cfg.idle_timeout_sec}s"
+                        )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    log.exception("[%s] WeChat idle watchdog iteration failed", runtime.cfg.name)
+
     async def run(self) -> None:
         self.initialize()
         assert self.outbox is not None
+        for runtime in self.runtimes.values():
+            try:
+                if await runtime.rt.is_service_active():
+                    runtime.rt.awake = True
+                    runtime.rt.last_active_at = time.monotonic()
+            except Exception:
+                pass
         self._outbox_task = asyncio.create_task(self.outbox.run())
         self._pending_task = asyncio.create_task(self._sweep_pending())
         self._inbox_task = asyncio.create_task(self._cleanup_inbox())
+        self._idle_task = asyncio.create_task(self._idle_watchdog())
         await self._recover()
         for runtime in self.runtimes.values():
             runtime.poll_task = asyncio.create_task(self._poll(runtime))
@@ -1227,7 +1278,7 @@ class WeChatService:
             self.outbox.close()
         if self._outbox_task is not None:
             self._outbox_task.cancel()
-        for task in (self._pending_task, self._inbox_task):
+        for task in (self._pending_task, self._inbox_task, self._idle_task):
             if task is not None:
                 task.cancel()
         tasks = [task for task in self._tasks if not task.done()]
@@ -1242,7 +1293,7 @@ class WeChatService:
             await asyncio.gather(*poll_tasks, return_exceptions=True)
         if self._outbox_task is not None:
             await asyncio.gather(self._outbox_task, return_exceptions=True)
-        for task in (self._pending_task, self._inbox_task):
+        for task in (self._pending_task, self._inbox_task, self._idle_task):
             if task is not None:
                 await asyncio.gather(task, return_exceptions=True)
         if self.store is not None:

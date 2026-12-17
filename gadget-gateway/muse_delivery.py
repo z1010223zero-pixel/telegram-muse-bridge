@@ -115,6 +115,15 @@ def strip_controls(text: str) -> str:
     return _CONTROL_CHARACTERS.sub("", text)
 
 
+def _cap_utf8_bytes(text: str, max_bytes: int, suffix: str = "\n…[truncated]") -> str:
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    suffix_bytes = suffix.encode("utf-8")
+    budget = max(0, max_bytes - len(suffix_bytes))
+    return raw[:budget].decode("utf-8", errors="ignore") + suffix
+
+
 # ---------------------------------------------------------------------------
 # Turn state: the part that mirrors MuseTurn
 # ---------------------------------------------------------------------------
@@ -383,7 +392,12 @@ class TurnView:
             if parent is None and not self.only_turn_on_session:
                 return []
             if len(self.replies) >= MAX_REPLIES_PER_TURN:
-                raise ValueError("Muse returned too many messages for one request")
+                log.warning(
+                    "Muse returned >%d messages for one turn; ignoring overflow message %s",
+                    MAX_REPLIES_PER_TURN,
+                    message_id,
+                )
+                return []
             reply = Reply(message_id)
         bound = reply.bound or (parent in self.user_ids) if parent else True
         if parent and parent in self.replies:
@@ -405,8 +419,10 @@ class TurnView:
                 text = strip_controls(completed)
             if name == "delta.message_done" or payload.get("display_text_ready") is not False:
                 done = True
-        if len(text.encode("utf-8")) > MAX_REPLY_BYTES or len(streamed.encode("utf-8")) > MAX_REPLY_BYTES:
-            raise ValueError("Muse returned more than 64 KiB of reply text")
+        if len(text.encode("utf-8")) > MAX_REPLY_BYTES:
+            text = _cap_utf8_bytes(text, MAX_REPLY_BYTES)
+        if len(streamed.encode("utf-8")) > MAX_REPLY_BYTES:
+            streamed = _cap_utf8_bytes(streamed, MAX_REPLY_BYTES)
 
         reply = Reply(message_id, text, streamed, done, bound)
         self.replies[message_id] = reply
@@ -2442,6 +2458,7 @@ class TaskStore:
                 " t.chat_id, t.thread_id, t.meta, t.session_id"
                 " FROM turn_replies r JOIN turns t ON t.turn_id = r.turn_id"
                 f" WHERE t.channel = 'telegram' AND r.text <> '' AND t.status IN ({marks})"
+                " AND (r.done = 1 OR r.text <> r.sent_prefix)"
                 " AND NOT EXISTS (SELECT 1 FROM delivered_messages d"
                 "  WHERE d.account = r.account AND d.muse_msg_id = r.muse_msg_id)"
                 " ORDER BY r.updated_at ASC LIMIT ?",
@@ -2475,6 +2492,7 @@ class TaskStore:
                 " r.sent_chars, r.sent_prefix, t.channel, t.external_chat_id, t.meta"
                 " FROM channel_turn_replies r JOIN turns t ON t.turn_id = r.turn_id"
                 f" WHERE t.channel=? AND t.status IN ({marks})"
+                " AND (r.done = 1 OR r.text <> r.sent_prefix)"
                 " AND NOT EXISTS (SELECT 1 FROM channel_delivered_messages d"
                 "  WHERE d.channel=r.channel AND d.account=r.account"
                 "  AND d.muse_msg_id=r.muse_msg_id)"
@@ -2583,9 +2601,11 @@ class ChatSubscription:
         self.ready = asyncio.Event()
         self.connected = False
         self._stop = asyncio.Event()
+        self._wake = asyncio.Event()
         self._task: asyncio.Task | None = None
         self._gap_id: int | None = None
         self._backoff = 2.0
+        self.last_used_at = time.monotonic()
         self.last_seq = 0
         self.last_row_seq = 0
         self._held: dict[str, list[dict]] = {}
@@ -2600,12 +2620,19 @@ class ChatSubscription:
 
     async def stop(self) -> None:
         self._stop.set()
+        self._wake.set()
         if self._task is not None:
             self._task.cancel()
             await asyncio.gather(self._task, return_exceptions=True)
 
+    def notify_awake(self) -> None:
+        """Interrupt any reconnect backoff immediately after the Muse VM wakes."""
+        self._backoff = 2.0
+        self._wake.set()
+
     def attach(self, turn_id: str, view: TurnView) -> None:
         self.views[turn_id] = view
+        self.last_used_at = time.monotonic()
         self._assign_unbound_owner()
 
     def detach(self, turn_id: str) -> None:
@@ -2613,6 +2640,7 @@ class ChatSubscription:
         self._held.pop(turn_id, None)
         self._held_bytes.pop(turn_id, None)
         self.held_overflow.discard(turn_id)
+        self.last_used_at = time.monotonic()
         self._assign_unbound_owner()
 
     def _assign_unbound_owner(self) -> None:
@@ -2651,8 +2679,12 @@ class ChatSubscription:
                 self.ready.clear()
             if self._stop.is_set():
                 break
-            await asyncio.sleep(self._backoff)
-            self._backoff = min(self._backoff * 2, DEFAULT_RECONNECT_MAX_SEC)
+            self._wake.clear()
+            try:
+                await asyncio.wait_for(self._wake.wait(), timeout=self._backoff)
+                self._backoff = 2.0
+            except asyncio.TimeoutError:
+                self._backoff = min(self._backoff * 2, DEFAULT_RECONNECT_MAX_SEC)
 
     async def _connect_once(self) -> None:
         path = self.socket_path
@@ -2818,12 +2850,46 @@ class SubscriptionHub:
         self.store = store
         self.on_event = on_event
         self._subs: dict[str, ChatSubscription] = {}
+        self._tail_tasks: set[asyncio.Task] = set()
+        self._closed = False
 
     @staticmethod
     def key(session_id: str | None) -> str:
         return session_id or "__main__"
 
+    def get_existing(self, session_id: str | None) -> ChatSubscription | None:
+        """Return an existing subscription without creating or starting a new one."""
+        return self._subs.get(self.key(session_id))
+
+    def register_tail(self, task: asyncio.Task) -> None:
+        """Track a TurnDriver._tail task so shutdown cancels and drains it before closing the store."""
+        if self._closed:
+            task.cancel()
+            return
+        self._tail_tasks.add(task)
+        task.add_done_callback(self._tail_tasks.discard)
+
+    def notify_awake(self) -> None:
+        """Wake all subscriptions out of reconnect backoff after VM startup."""
+        for sub in list(self._subs.values()):
+            sub.notify_awake()
+
+    async def prune_idle(self, idle_sec: float = 1800.0) -> int:
+        """Stop and remove idle side-chat subscriptions (keeping __main__ resident)."""
+        now = time.monotonic()
+        reaped = 0
+        for key, sub in list(self._subs.items()):
+            if key == "__main__" or sub.views:
+                continue
+            if (now - sub.last_used_at) >= idle_sec:
+                self._subs.pop(key, None)
+                await sub.stop()
+                reaped += 1
+        return reaped
+
     def get(self, session_id: str | None) -> ChatSubscription:
+        if self._closed:
+            raise RuntimeError("SubscriptionHub is shut down")
         key = self.key(session_id)
         sub = self._subs.get(key)
         if sub is None:
@@ -2835,6 +2901,7 @@ class SubscriptionHub:
                 on_event=self.on_event,
             )
             self._subs[key] = sub
+        sub.last_used_at = time.monotonic()
         sub.start()
         return sub
 
@@ -2843,6 +2910,14 @@ class SubscriptionHub:
         return sub if await sub.wait_ready(timeout) else None
 
     async def shutdown(self) -> None:
+        self._closed = True
+        tails = list(self._tail_tasks)
+        for task in tails:
+            if not task.done():
+                task.cancel()
+        if tails:
+            await asyncio.gather(*tails, return_exceptions=True)
+        self._tail_tasks.clear()
         for sub in list(self._subs.values()):
             await sub.stop()
         self._subs.clear()

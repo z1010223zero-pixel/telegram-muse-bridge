@@ -12,6 +12,7 @@ import json
 import mimetypes
 import os
 import re
+import secrets
 import sys
 import time
 import urllib.error
@@ -131,9 +132,10 @@ def markdown_to_telegram_html(text):
     if not text:
         return ""
     placeholders = {}
+    sentinel = f"\x00PH_{secrets.token_hex(4)}_"
 
     def _stash(rendered):
-        token = f"\x00PH{len(placeholders)}\x00"
+        token = f"{sentinel}{len(placeholders)}\x00"
         placeholders[token] = rendered
         return token
 
@@ -170,9 +172,16 @@ def markdown_to_telegram_html(text):
     # 5. Headings (# Title -> <b>Title</b>)
     out = re.sub(r"(?m)^#{1,6}\s+(.+)$", r"<b>\1</b>", out)
 
-    # 6. Bold **text** and __text__
+    # 6. Bold **text** and __text__ (avoid mangling Python dunders like __init__ or intraword a__b__c)
     out = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", out)
-    out = re.sub(r"__(.+?)__", r"<b>\1</b>", out)
+
+    def _repl_dunder_bold(m):
+        inner = m.group(1)
+        if re.fullmatch(r"[a-z][a-z0-9_]*", inner):
+            return m.group(0)
+        return f"<b>{inner}</b>"
+
+    out = re.sub(r"(?<!\w)__(?!\s)(.+?)(?<!\s)__(?!\w)", _repl_dunder_bold, out)
 
     # 7. Strikethrough ~~text~~
     out = re.sub(r"~~(.+?)~~", r"<s>\1</s>", out)
@@ -954,6 +963,10 @@ def main():
         parser.error("unknown command")
 
     print(json.dumps(result, ensure_ascii=False))
+    if args.command == "get-updates" and not (
+        isinstance(result, dict) and result.get("ok") is True
+    ):
+        sys.exit(1)
 
 
 if __name__ == "__main__":
