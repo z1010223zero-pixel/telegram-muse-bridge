@@ -152,6 +152,7 @@ Mode 1 完整文档见 [`docs/MODE1_IN_VM_GUIDE.md`](docs/MODE1_IN_VM_GUIDE.md)�
 | `/sessions` | 否 | 列出侧会话（`/use <序号>` 切换，`/rename <序号> <名称>` 命名） |
 | `/approvals` | 否 | 查询当前待处理原生审批并下发交互卡片*（需开启配置开关）* |
 | `/screen` | 否 | 抓取并发送当前 Muse 云端浏览器真实截图*（需开启配置开关）* |
+| `/watch [秒]` | 否 | 低帧率原地刷新云端浏览器实时预览（带刷新/停止按钮、`sha256` 去重与租约保护，*需开启开关*） |
 
 ### 一键运维诊断 CLI（`muse_doctor.py`）
 
@@ -227,8 +228,9 @@ PYTHONPATH=gadget-gateway python3 gadget-gateway/tests/test_socket_io.py        
 ## 路线图
 
 - [x] **v3.0 – v3.2**：多账号按需唤醒 Gadget SDK 网关、事件驱动 `subscribe_chat`、SQLite 崩溃恢复、文件收件箱、SDK 优先 Web Wake
-- [x] **v3.3**：无头微信 iLink 渠道、跨进程 SQLite WAL 租约、Muse 原生审批观察与交互卡片、`/screen` 云端浏览器真实截图
-- [ ] **Phase 4（门禁推进）**：有界低帧率云端浏览器实时预览与独占式人工接管（需先完成暂停写锁实证）
+- [x] **v3.3 – v3.4**：无头微信 iLink 渠道（自动刷新二维码、语音转写、引用还原、Typing、断点续传、图/视频出站）、跨进程 SQLite WAL 租约、原生审批、`/screen`、Docker 一键部署与 `muse_doctor.py` 运维 CLI
+- [x] **Phase 4A**：有界低帧率原地实时预览（`/watch` 通过 `editMessageMedia` 原地刷新、`sha256` 无变化跳过重传、停止/刷新按钮、`control_owner` 遥测与 `LEASE_BROWSER_SESSION` 全程护航）
+- [ ] **Phase 4B（门禁保持关闭）**：独占式人工接管（`browser_task.takeover`）——实机探测确认云端浏览器走 X11 `:98` 且调试租约返回 `403`，详见 `docs/MUSE_REMOTE_CONTROL_PHASE4_NOTES.md`
 
 ## 支持项目
 

@@ -213,6 +213,8 @@ async def capture_browser_screenshot(
     session_id: str | None = None,
     task_id: str | None = None,
     action_id: str | None = None,
+    if_none_match_sha256: str | None = None,
+    include_task_lease: bool = False,
     timeout_sec: float = 45.0,
     worker_python: str | None = None,
 ) -> tuple[ArtifactRecord | None, dict[str, Any]]:
@@ -227,6 +229,12 @@ async def capture_browser_screenshot(
         args.extend(["--action-id", action_id])
     if session_id and _SAFE_ID_RE.fullmatch(str(session_id)):
         args.extend(["--session-id", str(session_id)])
+    if if_none_match_sha256:
+        digest = str(if_none_match_sha256).strip().lower()
+        if _SHA256_RE.fullmatch(digest):
+            args.extend(["--if-none-match-sha256", digest])
+    if include_task_lease:
+        args.append("--include-task-lease")
 
     res = await _run_worker(
         account=account,
@@ -238,6 +246,9 @@ async def capture_browser_screenshot(
     )
     if not res.get("ok"):
         return None, {k: v for k, v in res.items() if k != "image_b64"}
+    if res.get("unchanged"):
+        res.pop("image_b64", None)
+        return None, res
 
     b64 = res.pop("image_b64", "")
     if not isinstance(b64, str) or not b64:

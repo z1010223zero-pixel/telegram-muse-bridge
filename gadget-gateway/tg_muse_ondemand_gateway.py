@@ -28,6 +28,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import signal
 import ssl
 import stat
@@ -332,6 +333,7 @@ class AccountConfig:
     notify_native_approvals: bool | None = None
     enable_native_approvals: bool | None = None
     enable_browser_screenshots: bool | None = None
+    enable_live_browser_preview: bool | None = None
 
     def get_start_cmd(self) -> list[str]:
         return self.start_cmd or ["systemctl", "start", self.systemd_unit]
@@ -368,6 +370,9 @@ class GatewayConfig:
     notify_native_approvals: bool = False
     enable_native_approvals: bool = False
     enable_browser_screenshots: bool = False
+    enable_live_browser_preview: bool = False
+    live_preview_interval_sec: float = 5.0
+    live_preview_max_duration_sec: int = 60
     web_control_python: str | None = None
 
 
@@ -492,6 +497,31 @@ def load_config(path: str | Path, *, check_permissions: bool = True) -> GatewayC
             defaults.get("enable_browser_screenshots", False),
         )
     )
+    global_enable_live_preview = bool(
+        raw.get(
+            "enable_live_browser_preview",
+            defaults.get("enable_live_browser_preview", False),
+        )
+    )
+    live_preview_interval = max(
+        3.0,
+        min(
+            30.0,
+            float(raw.get("live_preview_interval_sec", defaults.get("live_preview_interval_sec", 5.0))),
+        ),
+    )
+    live_preview_max_duration = max(
+        10,
+        min(
+            120,
+            int(
+                raw.get(
+                    "live_preview_max_duration_sec",
+                    defaults.get("live_preview_max_duration_sec", 60),
+                )
+            ),
+        ),
+    )
     accounts: list[AccountConfig] = []
     names: set[str] = set()
     tokens: set[str] = set()
@@ -565,6 +595,7 @@ def load_config(path: str | Path, *, check_permissions: bool = True) -> GatewayC
         item_notify_native = item.get("notify_native_approvals")
         item_enable_native = item.get("enable_native_approvals")
         item_enable_screen = item.get("enable_browser_screenshots")
+        item_enable_live_preview = item.get("enable_live_browser_preview")
         accounts.append(
             AccountConfig(
                 name=name,
@@ -620,6 +651,11 @@ def load_config(path: str | Path, *, check_permissions: bool = True) -> GatewayC
                 enable_browser_screenshots=(
                     None if item_enable_screen is None else bool(item_enable_screen)
                 ),
+                enable_live_browser_preview=(
+                    None
+                    if item_enable_live_preview is None
+                    else bool(item_enable_live_preview)
+                ),
                 start_cmd=item.get("start_cmd"),
                 stop_cmd=item.get("stop_cmd"),
                 is_active_cmd=item.get("is_active_cmd"),
@@ -674,6 +710,9 @@ def load_config(path: str | Path, *, check_permissions: bool = True) -> GatewayC
         notify_native_approvals=global_notify_native_approvals,
         enable_native_approvals=global_enable_native_approvals,
         enable_browser_screenshots=global_enable_browser_screenshots,
+        enable_live_browser_preview=global_enable_live_preview,
+        live_preview_interval_sec=live_preview_interval,
+        live_preview_max_duration_sec=live_preview_max_duration,
         web_control_python=(str(raw.get("web_control_python") or "").strip() or None),
     )
 
@@ -1059,6 +1098,59 @@ class TelegramClient:
                 fields.pop("parse_mode", None)
                 return await self.call_multipart("sendDocument", fields, files, timeout=timeout)
             raise
+
+    async def edit_message_media(
+        self,
+        chat_id: int,
+        message_id: int,
+        photo_bytes: bytes,
+        *,
+        filename: str = "frame.jpg",
+        content_type: str = "image/jpeg",
+        caption: str | None = None,
+        parse_mode: str | None = None,
+        reply_markup: dict[str, Any] | None = None,
+        timeout: float = 45.0,
+    ) -> dict[str, Any]:
+        media_obj: dict[str, Any] = {
+            "type": "photo",
+            "media": "attach://photo",
+        }
+        if caption:
+            media_obj["caption"] = caption[:1024]
+        if parse_mode:
+            media_obj["parse_mode"] = parse_mode
+        fields: dict[str, Any] = {
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "media": media_obj,
+        }
+        if reply_markup is not None:
+            fields["reply_markup"] = reply_markup
+        files = {"photo": (filename, photo_bytes, content_type)}
+        return await self.call_multipart("editMessageMedia", fields, files, timeout=timeout)
+
+    async def edit_message_caption(
+        self,
+        chat_id: int,
+        message_id: int,
+        caption: str,
+        *,
+        reply_markup: dict[str, Any] | None = None,
+        timeout: float = 15.0,
+    ) -> None:
+        payload: dict[str, Any] = {
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "caption": caption[:1024],
+        }
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
+        try:
+            await self.call("editMessageCaption", payload, timeout=timeout)
+        except Exception as exc:
+            if "message is not modified" not in str(exc).lower():
+                log.debug("editMessageCaption ignored: %s", str(exc)[:160])
 
     async def delete_message(self, chat_id: int, message_id: int) -> None:
         try:
@@ -1636,6 +1728,8 @@ class Gateway:
         self.session_locks: dict[str, asyncio.Lock] = {}
         self._callback_claims: dict[tuple[str, str], str] = {}
         self._handler_tasks: set[asyncio.Task] = set()
+        self._active_watches: dict[tuple[str, int, int | None], dict[str, Any]] = {}
+        self._watch_tokens: dict[str, tuple[str, int, int | None]] = {}
         self._load_state()
 
     def _spawn_guard(self, rt: AccountRuntime, upd_id: int, upd: dict, handler) -> None:
@@ -1867,6 +1961,10 @@ class Gateway:
             commands.append(
                 {"command": "screen", "description": "抓取 Muse 云端浏览器当前截图"}
             )
+        if self._live_browser_preview_enabled(rt):
+            commands.append(
+                {"command": "watch", "description": "低帧率原地实时预览云端浏览器（默认30秒）"}
+            )
         return commands
 
     async def _sync_bot_commands(self, rt: AccountRuntime) -> None:
@@ -1886,6 +1984,305 @@ class Gateway:
         if rt.cfg.enable_browser_screenshots is not None:
             return bool(rt.cfg.enable_browser_screenshots)
         return bool(self.cfg.enable_browser_screenshots)
+
+    def _live_browser_preview_enabled(self, rt: AccountRuntime) -> bool:
+        if rt.cfg.enable_live_browser_preview is not None:
+            return bool(rt.cfg.enable_live_browser_preview)
+        return bool(self.cfg.enable_live_browser_preview)
+
+    @staticmethod
+    def _parse_watch_callback_data(data: str) -> tuple[str, str] | None:
+        m = re.fullmatch(r"mw:([A-Za-z0-9_-]{8,64}):(stop|now)", str(data or "").strip())
+        if not m:
+            return None
+        return m.group(1), m.group(2)
+
+    @staticmethod
+    def _watch_keyboard(token: str) -> dict[str, Any]:
+        return {
+            "inline_keyboard": [
+                [
+                    {"text": "🔄 立即刷新", "callback_data": f"mw:{token}:now"},
+                    {"text": "⏹ 停止预览", "callback_data": f"mw:{token}:stop"},
+                ]
+            ]
+        }
+
+    @staticmethod
+    def _format_watch_caption(
+        account: str,
+        *,
+        frame_num: int,
+        remaining_sec: int,
+        meta: dict[str, Any],
+        ended: bool = False,
+        end_reason: str = "",
+    ) -> str:
+        domain = str(meta.get("domain") or "").strip()
+        status = str(meta.get("task_status") or "").strip()
+        owner = str(meta.get("control_owner") or "").strip()
+        step_count = int(meta.get("step_count") or 0)
+        head = (
+            f"⏹ Muse「{account}」实时预览已结束"
+            if ended
+            else f"📺 Muse「{account}」云端浏览器实时预览"
+        )
+        details: list[str] = [f"第 {frame_num} 帧"]
+        if domain:
+            details.append(domain[:64])
+        if status:
+            details.append(f"状态:{status}")
+        if step_count > 0:
+            details.append(f"步骤:{step_count}")
+        if owner:
+            owner_icon = "🤖" if owner.lower() == "agent" else "👤"
+            details.append(f"控制权:{owner_icon}{owner}")
+        if not ended:
+            details.append(f"剩余约 {max(0, remaining_sec)}s")
+        elif end_reason:
+            details.append(end_reason)
+        lines = [head, " · ".join(details)]
+        if owner and owner.lower() != "agent":
+            lines.append("ℹ️ 当前非 Agent 控制权；如需交互接管请直接在 Meta Muse 官方网页操作。")
+        return "\n".join(lines)[:1024]
+
+    async def _stop_watch(self, watch_key: tuple[str, int, int | None]) -> None:
+        existing = self._active_watches.get(watch_key)
+        if existing is None:
+            return
+        existing["stop_event"].set()
+        task = existing.get("task")
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=5.0)
+            except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
+                task.cancel()
+
+    async def _run_live_watch(
+        self,
+        rt: AccountRuntime,
+        *,
+        chat_id: int,
+        thread_id: int | None,
+        reply_to: int | None,
+        duration_sec: int,
+        task_arg: str | None,
+        watch_key: tuple[str, int, int | None],
+        token: str,
+        stop_evt: asyncio.Event,
+        refresh_evt: asyncio.Event,
+    ) -> None:
+        extra_kw = {"worker_python": self.cfg.web_control_python} if self.cfg.web_control_python else {}
+        interval_sec = max(3.0, min(30.0, float(self.cfg.live_preview_interval_sec)))
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + float(duration_sec)
+        watch_msg_id: int | None = None
+        last_sha: str | None = None
+        locked_task_id: str | None = task_arg
+        last_meta: dict[str, Any] = {}
+        frame_num = 0
+        end_reason = "已到达限时"
+
+        try:
+            async with self.lease_store.hold_lease(
+                f"{rt.cfg.name}:browser",
+                LEASE_BROWSER_SESSION,
+                account=rt.cfg.name,
+                channel="telegram",
+                ttl_sec=60.0,
+                wait_timeout_sec=15.0,
+                conflict_kinds=SESSION_CONFLICTING_KINDS,
+                metadata={"op": "watch", "task_id": task_arg or "", "duration_sec": duration_sec},
+            ):
+                # Frame 1: acquire initial screenshot & lock onto resolved task_id
+                turn_tag = f"watch-{int(time.time())}-1"
+                artifact, meta = await self._capture_browser_screenshot(
+                    rt.cfg.name,
+                    rt.cfg.web_wake_profile,
+                    rt.cfg.web_wake_vm_sha256,
+                    artifact_store=self.artifact_store,
+                    channel="telegram",
+                    turn_id=turn_tag,
+                    session_id=rt.resolve_session_id(chat_id, thread_id),
+                    task_id=locked_task_id,
+                    include_task_lease=True,
+                    **extra_kw,
+                )
+                if artifact is None:
+                    code = str(meta.get("code") or "unavailable")
+                    avail = meta.get("available_tasks") or []
+                    if code == "vm_sleeping":
+                        err_msg = "💤 Muse VM 当前处于休眠状态（/watch 默认不唤醒休眠 VM）。"
+                    elif code == "no_active_browser_task":
+                        err_msg = "🌐 当前没有活跃的 Muse 云端浏览器任务可供实时预览。"
+                    elif code == "task_not_found":
+                        avail_text = f"\n当前可用任务：{', '.join(avail[:5])}" if avail else ""
+                        err_msg = f"⚠️ 未找到指定的浏览器任务 `{task_arg}`，已拒绝回退。{avail_text}"
+                    elif code == "ambiguous_browser_tasks":
+                        avail_text = "\n".join(f"• /watch {duration_sec} {tid}" for tid in avail[:5])
+                        err_msg = f"🔀 当前存在多个云端浏览器任务，请显式指定任务 ID：\n{avail_text}"
+                    else:
+                        err_msg = f"⚠️ 无法启动实时预览（{code}）。"
+                    await rt.tg.send_message(
+                        chat_id, err_msg, reply_to_message_id=reply_to, thread_id=thread_id
+                    )
+                    return
+
+                locked_task_id = str(meta.get("task_id") or locked_task_id or "").strip() or None
+                last_sha = artifact.sha256
+                last_meta = dict(meta)
+                frame_num = 1
+                raw_bytes = self.artifact_store.read_verified_bytes(artifact.private_path, expected_sha256=artifact.sha256)
+                rem = max(0, int(deadline - loop.time()))
+                caption = self._format_watch_caption(
+                    rt.cfg.name, frame_num=frame_num, remaining_sec=rem, meta=last_meta
+                )
+                ext = ".jpg" if artifact.mime == "image/jpeg" else ".webp" if artifact.mime == "image/webp" else ".png"
+                sent = await rt.tg.send_photo(
+                    chat_id,
+                    raw_bytes,
+                    filename=f"watch-1{ext}",
+                    content_type=artifact.mime,
+                    caption=caption,
+                    reply_to_message_id=reply_to,
+                    thread_id=thread_id,
+                    reply_markup=self._watch_keyboard(token),
+                )
+                watch_msg_id = int(sent.get("message_id") or 0) or None
+                if watch_key in self._active_watches:
+                    self._active_watches[watch_key]["message_id"] = watch_msg_id
+
+                consecutive_errors = 0
+                while not stop_evt.is_set() and not self.stop_event.is_set():
+                    remaining = deadline - loop.time()
+                    if remaining <= 0:
+                        end_reason = "已到达限时"
+                        break
+                    refresh_evt.clear()
+                    wait_sec = min(interval_sec, remaining)
+                    stop_waiter = asyncio.create_task(stop_evt.wait())
+                    refresh_waiter = asyncio.create_task(refresh_evt.wait())
+                    gw_stop_waiter = asyncio.create_task(self.stop_event.wait())
+                    try:
+                        await asyncio.wait(
+                            {stop_waiter, refresh_waiter, gw_stop_waiter},
+                            timeout=wait_sec,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                    finally:
+                        for w in (stop_waiter, refresh_waiter, gw_stop_waiter):
+                            if not w.done():
+                                w.cancel()
+                        await asyncio.gather(
+                            stop_waiter, refresh_waiter, gw_stop_waiter, return_exceptions=True
+                        )
+                    if stop_evt.is_set() or self.stop_event.is_set():
+                        end_reason = "已手动停止" if stop_evt.is_set() else "网关关闭"
+                        break
+
+                    next_tag = f"watch-{int(time.time())}-{frame_num + 1}"
+                    artifact, meta = await self._capture_browser_screenshot(
+                        rt.cfg.name,
+                        rt.cfg.web_wake_profile,
+                        rt.cfg.web_wake_vm_sha256,
+                        artifact_store=self.artifact_store,
+                        channel="telegram",
+                        turn_id=next_tag,
+                        session_id=rt.resolve_session_id(chat_id, thread_id),
+                        task_id=locked_task_id,
+                        if_none_match_sha256=last_sha,
+                        include_task_lease=True,
+                        **extra_kw,
+                    )
+                    if meta.get("unchanged"):
+                        consecutive_errors = 0
+                        last_meta = dict(meta)
+                        if watch_msg_id is not None:
+                            rem = max(0, int(deadline - loop.time()))
+                            await rt.tg.edit_message_caption(
+                                chat_id,
+                                watch_msg_id,
+                                self._format_watch_caption(
+                                    rt.cfg.name,
+                                    frame_num=frame_num,
+                                    remaining_sec=rem,
+                                    meta=last_meta,
+                                ),
+                                reply_markup=self._watch_keyboard(token),
+                            )
+                        continue
+                    if artifact is None:
+                        code = str(meta.get("code") or "unavailable")
+                        if code in ("vm_sleeping", "no_active_browser_task", "task_not_found"):
+                            end_reason = f"任务结束或休眠 ({code})"
+                            break
+                        consecutive_errors += 1
+                        if consecutive_errors >= 3:
+                            end_reason = f"连续拉取失败 ({code})"
+                            break
+                        continue
+
+                    consecutive_errors = 0
+                    frame_num += 1
+                    last_sha = artifact.sha256
+                    last_meta = dict(meta)
+                    if watch_msg_id is not None:
+                        raw_bytes = self.artifact_store.read_verified_bytes(artifact.private_path, expected_sha256=artifact.sha256)
+                        rem = max(0, int(deadline - loop.time()))
+                        caption = self._format_watch_caption(
+                            rt.cfg.name,
+                            frame_num=frame_num,
+                            remaining_sec=rem,
+                            meta=last_meta,
+                        )
+                        ext = (
+                            ".jpg"
+                            if artifact.mime == "image/jpeg"
+                            else ".webp"
+                            if artifact.mime == "image/webp"
+                            else ".png"
+                        )
+                        try:
+                            await rt.tg.edit_message_media(
+                                chat_id,
+                                watch_msg_id,
+                                raw_bytes,
+                                filename=f"watch-{frame_num}{ext}",
+                                content_type=artifact.mime,
+                                caption=caption,
+                                reply_markup=self._watch_keyboard(token),
+                            )
+                        except Exception as exc:
+                            log.warning("[%s] watch editMessageMedia failed: %s", rt.cfg.name, exc)
+                            consecutive_errors += 1
+                            if consecutive_errors >= 3:
+                                end_reason = "Telegram 刷新失败"
+                                break
+        except asyncio.CancelledError:
+            end_reason = "已取消"
+            raise
+        except Exception as exc:
+            log.warning("[%s] live browser watch failed: %s", rt.cfg.name, exc)
+            end_reason = "预览异常结束"
+        finally:
+            if watch_msg_id is not None:
+                final_caption = self._format_watch_caption(
+                    rt.cfg.name,
+                    frame_num=frame_num,
+                    remaining_sec=0,
+                    meta=last_meta,
+                    ended=True,
+                    end_reason=end_reason,
+                )
+                await rt.tg.edit_message_caption(
+                    chat_id,
+                    watch_msg_id,
+                    final_caption,
+                    reply_markup={"inline_keyboard": []},
+                )
+            if self._active_watches.get(watch_key, {}).get("token") == token:
+                self._active_watches.pop(watch_key, None)
+            self._watch_tokens.pop(token, None)
 
     async def _send_native_approval_card_or_notice(
         self,
@@ -2453,6 +2850,79 @@ class Gateway:
                 thread_id=thread_id,
                 reply_to_message_id=reply_to,
                 caption=caption,
+            )
+            return True
+
+        if base_cmd == "/watch":
+            if not self._live_browser_preview_enabled(rt):
+                await rt.tg.send_message(
+                    chat_id,
+                    "当前未启用云端浏览器低帧率实时预览（enable_live_browser_preview=false）。",
+                    reply_to_message_id=reply_to,
+                    thread_id=thread_id,
+                )
+                return True
+            if not rt.cfg.web_wake_profile or not rt.cfg.web_wake_vm_sha256:
+                await rt.tg.send_message(
+                    chat_id,
+                    "⚠️ 当前账号未配置隔离 Web Profile，无法启动实时预览。",
+                    reply_to_message_id=reply_to,
+                    thread_id=thread_id,
+                )
+                return True
+            parts = cmd.split()
+            max_dur = max(10, min(120, int(self.cfg.live_preview_max_duration_sec)))
+            duration_sec = min(30, max_dur)
+            task_arg: str | None = None
+            if len(parts) >= 2:
+                if parts[1].isdigit():
+                    duration_sec = max(5, min(max_dur, int(parts[1])))
+                    if len(parts) >= 3:
+                        task_arg = parts[2].strip() or None
+                else:
+                    task_arg = parts[1].strip() or None
+            watch_key = (rt.cfg.name, chat_id, thread_id)
+            await self._stop_watch(watch_key)
+            token = secrets.token_urlsafe(12)
+            stop_evt = asyncio.Event()
+            refresh_evt = asyncio.Event()
+            entry: dict[str, Any] = {
+                "token": token,
+                "stop_event": stop_evt,
+                "refresh_event": refresh_evt,
+                "message_id": None,
+                "task": None,
+            }
+            self._active_watches[watch_key] = entry
+            self._watch_tokens[token] = watch_key
+            task = asyncio.create_task(
+                self._run_live_watch(
+                    rt,
+                    chat_id=chat_id,
+                    thread_id=thread_id,
+                    reply_to=reply_to,
+                    duration_sec=duration_sec,
+                    task_arg=task_arg,
+                    watch_key=watch_key,
+                    token=token,
+                    stop_evt=stop_evt,
+                    refresh_evt=refresh_evt,
+                )
+            )
+            entry["task"] = task
+            self._handler_tasks.add(task)
+            task.add_done_callback(self._handler_tasks.discard)
+            return True
+
+        if base_cmd == "/takeover":
+            await rt.tg.send_message(
+                chat_id,
+                "🔒 独占式人工接管（browser_task.takeover）当前保持门禁关闭：\n"
+                "经实机协议探测，Muse 云端浏览器运行在 X11/VNC 显示面（:98）且调试租约端点返回 403，"
+                "未开放可供第三方网关安全写锁的交互输入接口。\n"
+                "请先用 /screen 或 /watch 观察画面；如需接管输入，请直接打开 Meta Muse 官方网页端操作。",
+                reply_to_message_id=reply_to,
+                thread_id=thread_id,
             )
             return True
 
@@ -3145,6 +3615,33 @@ class Gateway:
             await self._process_native_approval_callback(
                 rt, cq, native_parsed[0], native_parsed[1], upd_id=upd_id
             )
+            return
+
+        watch_parsed = self._parse_watch_callback_data(data)
+        if watch_parsed is not None:
+            w_token, w_action = watch_parsed
+            w_key = self._watch_tokens.get(w_token)
+            entry = self._active_watches.get(w_key) if w_key is not None else None
+            if (
+                entry is None
+                or w_key is None
+                or w_key[0] != rt.cfg.name
+                or w_key[1] != chat_id
+                or (entry.get("message_id") is not None and entry.get("message_id") != msg_id)
+            ):
+                if cq_id:
+                    await rt.tg.answer_callback_query(cq_id, "该实时预览已结束")
+                self._confirm_update(rt.cfg.name, upd_id)
+                return
+            if w_action == "stop":
+                entry["stop_event"].set()
+                if cq_id:
+                    await rt.tg.answer_callback_query(cq_id, "⏹ 正在停止实时预览…")
+            else:
+                entry["refresh_event"].set()
+                if cq_id:
+                    await rt.tg.answer_callback_query(cq_id, "🔄 正在刷新画面…")
+            self._confirm_update(rt.cfg.name, upd_id)
             return
 
         match = re.match(r"^(approve|deny)[:/](.+)$", data)
