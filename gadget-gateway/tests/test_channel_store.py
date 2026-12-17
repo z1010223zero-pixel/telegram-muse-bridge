@@ -410,7 +410,7 @@ class ChannelStoreTest(unittest.TestCase):
         self.assertEqual(row["payload_text"], "old payload")
         self.assertEqual(row["payload_kind"], "text")
         self.assertIsNone(row["media_path"])
-        self.assertEqual(self.scalar("PRAGMA user_version"), 3)
+        self.assertEqual(self.scalar("PRAGMA user_version"), ledger.SCHEMA_VERSION)
         self.assertEqual(self.scalar("SELECT COUNT(*) FROM schema_migrations"), 1)
         self.assertEqual(migrated.load_replies(wechat, channel="wechat")[0]["text"], "old reply")
         self.assertTrue(migrated.was_delivered("bot", "already-sent", channel="wechat"))

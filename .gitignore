@@ -3,6 +3,9 @@ telegram-bridge/config.json
 telegram-bridge/state/
 telegram-bridge/archive/
 *.log
+config/
+data/
+credentials.json
 __pycache__/
 telegram-bridge/queue/
 telegram-bridge/media/

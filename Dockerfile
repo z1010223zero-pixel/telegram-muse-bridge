@@ -9,11 +9,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Create an unprivileged runtime user
-RUN groupadd --system musebridge \
- && useradd --system --gid musebridge --home-dir /data --no-create-home musebridge \
+# Deterministic non-root UID/GID (10001:10001) so host 0600 config volumes match cleanly
+RUN groupadd --gid 10001 musebridge \
+ && useradd --uid 10001 --gid 10001 --home-dir /data --no-create-home --shell /usr/sbin/nologin musebridge \
  && mkdir -p /data /config \
- && chown -R musebridge:musebridge /data
+ && chown -R 10001:10001 /data
 
 COPY wechat-bridge/requirements.txt /app/wechat-bridge/requirements.txt
 RUN pip install --no-cache-dir -r /app/wechat-bridge/requirements.txt
@@ -22,7 +22,7 @@ COPY gadget-gateway/ /app/gadget-gateway/
 COPY wechat-bridge/ /app/wechat-bridge/
 COPY custom-connectors/ /app/custom-connectors/
 
-USER musebridge
+USER 10001:10001
 
 VOLUME ["/data", "/config"]
 

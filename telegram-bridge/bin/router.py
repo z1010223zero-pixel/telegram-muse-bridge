@@ -236,8 +236,8 @@ def main():
             wake_msgs.append(msg)
             continue
 
-        # 3. Group routing (Fail-Closed group allowlist when configured or enforced)
-        if fail_closed_groups and allowed_groups and cid_s not in allowed_groups:
+        # 3. Group routing (Fail-Closed group allowlist when enforced — empty list denies all groups)
+        if fail_closed_groups and (not allowed_groups or cid_s not in allowed_groups):
             drop_count += 1
             if not args.dry_run:
                 _record_unknown_sender(args.base_dir, msg, "unauthorized_group", now, lock_path)

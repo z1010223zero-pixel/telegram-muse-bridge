@@ -49,6 +49,7 @@ import logging
 import os
 import re
 import sqlite3
+import stat
 import threading
 import time
 import uuid
@@ -446,7 +447,7 @@ class TurnView:
 # Durable ledger
 # ---------------------------------------------------------------------------
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 SCHEMA_STATEMENTS = (
     """
     CREATE TABLE IF NOT EXISTS turns (
@@ -707,11 +708,40 @@ class LegacyIdCollision(Exception):
     """Two different external IDs produced the same legacy integer projection."""
 
 
+def _harden_db_directory(parent: Path) -> None:
+    """Create DB parent dir at 0700; on existing dirs strip world bits while preserving operator group access."""
+    existed = parent.exists()
+    parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        if not existed:
+            parent.chmod(0o700)
+        else:
+            mode = stat.S_IMODE(parent.stat().st_mode)
+            if mode & 0o007:
+                parent.chmod(mode & ~0o007)
+    except OSError:
+        pass
+
+
 def _ensure_private_database_file(path: str) -> None:
-    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    existed = os.path.exists(path)
+    parent = Path(path).parent
+    default_mode = 0o600
+    try:
+        if not existed and (stat.S_IMODE(parent.stat().st_mode) & 0o020):
+            # Parent dir explicitly grants group-write (shared cross-UID ledger): create 0660
+            default_mode = 0o660
+    except OSError:
+        pass
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, default_mode)
     os.close(fd)
     try:
-        os.chmod(path, 0o600)
+        if not existed:
+            os.chmod(path, default_mode)
+        else:
+            mode = stat.S_IMODE(os.stat(path).st_mode)
+            if mode & 0o007:
+                os.chmod(path, mode & ~0o007)
     except OSError:
         # Windows does not expose POSIX mode bits.
         pass
@@ -734,12 +764,8 @@ class TaskStore:
 
     def __init__(self, path: str | Path) -> None:
         self.path = str(path)
-        Path(self.path).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         if self.path != ":memory:":
-            try:
-                Path(self.path).parent.chmod(0o700)
-            except OSError:
-                pass
+            _harden_db_directory(Path(self.path).parent)
         self._lock = threading.Lock()
         if self.path != ":memory:":
             _ensure_private_database_file(self.path)
@@ -747,6 +773,18 @@ class TaskStore:
         self._db.row_factory = sqlite3.Row
         try:
             with self._lock:
+                self._db.execute("PRAGMA busy_timeout = 15000")
+                if self.path != ":memory:":
+                    for attempt in range(8):
+                        try:
+                            self._db.execute("PRAGMA journal_mode = WAL")
+                            self._db.execute("PRAGMA synchronous = NORMAL")
+                            break
+                        except sqlite3.OperationalError as exc:
+                            if attempt < 7 and ("locked" in str(exc).lower() or "busy" in str(exc).lower()):
+                                time.sleep(0.05 * (attempt + 1))
+                                continue
+                            raise
                 # DDL, column inspection, version stamping and migration metadata
                 # commit atomically.  A failed upgrade leaves the old DB intact.
                 self._db.execute("BEGIN IMMEDIATE")
