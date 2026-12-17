@@ -230,12 +230,19 @@ def _normalize_kind(raw: Any) -> str:
 
 
 def _iter_payment_tokens(obj: Any, *, depth: int = 0) -> list[str]:
-    """Bounded recursive extraction of keys & string values for payment detection."""
+    """Bounded recursive extraction of keys & string values for payment detection.
+
+    Empty/zero/false schema placeholder fields (e.g. Muse sentinel's
+    ``payment_revision: 0`` on non-payment approvals) are skipped so they do
+    not trigger false-positive payment blocks.
+    """
     if depth > 4:
         return []
     tokens: list[str] = []
     if isinstance(obj, Mapping):
         for k, v in list(obj.items())[:64]:
+            if v is None or v is False or v == 0 or v == "" or v == [] or v == {}:
+                continue
             tokens.append(_split_camel_lower(str(k)))
             tokens.extend(_iter_payment_tokens(v, depth=depth + 1))
     elif isinstance(obj, (list, tuple)):
