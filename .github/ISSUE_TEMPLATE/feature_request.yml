@@ -1,0 +1,24 @@
+name: Feature Request
+description: Suggest an improvement, new channel, or remote-control capability
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What workflow are you trying to enable with Meta Muse?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe how you envision this working (commands, config, or UX).
+    validations:
+      required: true
+  - type: textarea
+    id: security
+    attributes:
+      label: Security / deployment considerations (optional)
+      description: Any implications for fail-closed ACLs, idle sleep, or credential isolation?
