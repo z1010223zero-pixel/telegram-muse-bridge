@@ -103,24 +103,41 @@ flowchart LR
 
 ### 方案 B — 叠加启用微信（iLink）渠道
 
-与 Telegram 共享同一 SQLite 账本（`/var/lib/tg-muse-gateway/turns.sqlite3`）与跨进程唤醒/休眠租约：
+与 Telegram 共享同一 SQLite 账本（`/var/lib/tg-muse-gateway/turns.sqlite3`）与跨进程唤醒/休眠租约，支持 **扫码自动刷新**、**微信语音转写接收**、**`ref_msg` 引用消息还原**、**“正在输入”状态**、**HTTP Range (206) 媒体断点续传**、**图片/视频/文件出站**、**空闲窗连发合并** 与 **`-14` 抖动宽限告警闭环**：
 
 ```bash
 python3 -m venv /opt/wechat-muse-bridge/venv
 /opt/wechat-muse-bridge/venv/bin/pip install -r /opt/telegram-muse-bridge/wechat-bridge/requirements.txt
 # 参照 wechat-bridge/config.template.json 配置 /etc/wechat-muse-bridge/config.json
 /opt/wechat-muse-bridge/venv/bin/python /opt/telegram-muse-bridge/wechat-bridge/login.py \
-  --config /etc/wechat-muse-bridge/config.json --account <账号名>
+  --config /etc/wechat-muse-bridge/config.json --account <账号名> \
+  --show-qr-url --max-qr-refreshes 3
 ```
 完整指南见：**[`docs/wechat-integration/DEPLOYMENT.md`](docs/wechat-integration/DEPLOYMENT.md)**。
 
-### 方案 C — Mode 1：一句话让 Muse 自动部署（零服务器）
+### 方案 C — Docker Compose 一键自托管（VPS / NAS）
+
+```bash
+mkdir -p config data
+cp gadget-gateway/config.template.json config/tg-gateway.json
+cp wechat-bridge/config.template.json  config/wechat.json
+# 按需编辑配置并在 docker-compose.yml 挂载宿主机 musegadget Unix Socket 后启动：
+docker compose up -d tg-gateway
+# 可选启用微信渠道（先扫码一次）：
+docker compose run --rm wechat-bridge python3 /app/wechat-bridge/login.py \
+  --config /config/wechat.json --account <账号名> --show-qr-url --max-qr-refreshes 3
+docker compose --profile wechat up -d wechat-bridge
+```
+
+### 方案 D — Mode 1：一句话让 Muse 自动部署（零服务器）
 
 直接把下面这句话发给你的 Meta Muse：
 
 ```text
 帮我用 https://github.com/z1010223zero-pixel/telegram-muse-bridge 把 Telegram 接入你，按仓库根目录的 AGENTS.md 自动完成部署。
 ```
+
+Mode 1 完整文档见 [`docs/MODE1_IN_VM_GUIDE.md`](docs/MODE1_IN_VM_GUIDE.md)。
 
 ---
 
@@ -138,15 +155,24 @@ python3 -m venv /opt/wechat-muse-bridge/venv
 
 ---
 
+## 已知限制与协议边界（透明说明）
+
+- **微信机器人暂无法发出语音条（腾讯通道限制）**：可以**收**用户发来的语音（利用微信自带 `voice_item.text` 语音转写），但腾讯 iLink 通道侧会静默丢弃机器人发出的语音消息；如需发送音频，建议作为文件或视频发送。
+- **微信 iLink 仅限机器人会话范围**：走官方 iLink 机器人通道，不读取个人主号聊天记录、通讯录或朋友圈，无逆向封号风险。
+- **Muse VM Gadget SDK 与 Web 用户态权限边界**：Gadget SDK 设备令牌（`vm_auth_token`）仅支持聊天与文件接口，访问 `sentinel /approvals*` 和 `daemon /api/computer/context` 会返回 `403`；因此原生审批与 `/screen` 通过按账号隔离的无特权 Web Noise Worker（`muse_web_control.py`）实现，且绝不向主进程导出任何 Cookie 或令牌。
+- **支付类审批强制阻断**：涉及支付/扣款的 Muse 原生审批默认拒绝在 Telegram 内联按钮里一键放行，必须回到 Meta Muse 官方页面确认。
+
+---
+
 ## 自动化测试与验证
 
-每次提交与 PR 均通过 GitHub Actions 全量 **312+ 项离线自动化测试**（涵盖状态机、并发 CAS、权限安全、故障注入与 Unix Socket 流式传输）：
+每次提交与 PR 均通过 GitHub Actions 全量 **326+ 项离线自动化测试**（涵盖状态机、并发 CAS、权限安全、故障注入与 Unix Socket 流式传输）：
 
 ```bash
 python3 -m pip install -r wechat-bridge/requirements.txt
 python3 -m compileall -q telegram-bridge gadget-gateway custom-connectors tests wechat-bridge
-PYTHONPATH=gadget-gateway python3 -m unittest discover -s gadget-gateway/tests -v   # 163 项网关/安全/审批/工件测试
-PYTHONPATH=gadget-gateway python3 -m unittest discover -s wechat-bridge/tests -v    # 110 项微信渠道测试
+PYTHONPATH=gadget-gateway python3 -m unittest discover -s gadget-gateway/tests -v   # 168 项网关/安全/审批/工件测试
+PYTHONPATH=gadget-gateway python3 -m unittest discover -s wechat-bridge/tests -v    # 119 项微信渠道测试
 PYTHONPATH=gadget-gateway python3 -m unittest discover -s tests -v                  # 39 项旧桥接测试
 PYTHONPATH=gadget-gateway python3 gadget-gateway/tests/test_turn_driver.py          # 生命周期与恢复校验
 PYTHONPATH=gadget-gateway python3 gadget-gateway/tests/test_socket_io.py            # NDJSON 流式与断连校验
@@ -159,8 +185,8 @@ PYTHONPATH=gadget-gateway python3 gadget-gateway/tests/test_socket_io.py        
 .
 ├── README.md                                  # 英文主页
 ├── README_ZH.md                               # 简体中文主页（本文件）
-├── README_EN.md                               # Mode 1 详细参考文档
-├── AGENTS.md                                  # Mode 1 一句话自动部署指令
+├── AGENTS.md                                  # v3.3 自动部署指南（Mode 1 + Mode 2/3）
+├── Dockerfile & docker-compose.yml            # 容器化一键部署（Telegram + WeChat）
 ├── CHANGELOG.md                               # 中英双语更新日志
 ├── SECURITY.md                                # 安全模型与漏洞反馈策略
 ├── CONTRIBUTING.md                            # 贡献指南
@@ -174,13 +200,13 @@ PYTHONPATH=gadget-gateway python3 gadget-gateway/tests/test_socket_io.py        
 │   ├── muse_web_control.py                    # 无特权隔离 Web Noise Worker（零 Cookie 外泄）
 │   ├── muse_web_bridge.py                     # 网关到隔离 Worker 的纯标准库异步网桥
 │   ├── muse_profile.py / muse_web_wake.py     # 可选 SDK 优先 Web Wake
-│   └── tests/                                 # 163 项测试与 A–E 故障注入
+│   └── tests/                                 # 168 项测试与 A–E 故障注入
 ├── wechat-bridge/                             # Mode 2：无头微信 iLink 渠道
-│   ├── service.py / login.py / ilink_client.py / media.py / notifier.py / security.py
-│   └── tests/                                 # 110 项测试
+│   ├── service.py / login.py / ilink_client.py / media.py / notifier.py / quote_cache.py / security.py
+│   └── tests/                                 # 119 项测试
 ├── custom-connectors/custom.telegram-bot/     # 共享 Markdown→HTML 渲染与代码块防劈断
 ├── telegram-bridge/ & hooks/                  # Mode 1：VM 内队列、三路零 Token 路由、Hindsight 同步
-└── docs/                                      # 研究报告、安全评审、微信集成与 Phase 2/3 设计文档
+└── docs/                                      # Mode 1 指南、研究报告、安全评审、微信集成与 Phase 2/3 文档
 ```
 
 </details>
