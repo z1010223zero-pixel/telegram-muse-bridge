@@ -68,6 +68,7 @@ from muse_native_approvals import (
     STATE_APPROVAL_SUBMITTING,
     STATE_APPROVAL_UNKNOWN,
     STATE_WAITING_APPROVAL,
+    format_approval_notice,
     generate_callback_token,
     hash_callback_token,
     parse_approvals_snapshot,
@@ -230,6 +231,7 @@ class TurnView:
         if self.session_id is None and isinstance(acked_session, str):
             self.session_id = acked_session
         self.acknowledged = True
+        self.last_activity = time.monotonic()
         out: list[tuple] = []
         pending, self.pending = self.pending, []
         for event in pending:
@@ -248,14 +250,19 @@ class TurnView:
         parent = payload.get("reply_to_message_id") or payload.get("parent_message_id")
         bound_to_us = bool(parent and parent in self.user_ids)
         is_row = name in ROW_EVENTS
+        is_approval = name in APPROVAL_EVENTS
         floor = self.row_floor if is_row else self.seq_floor
         start = self.row_start if is_row else self.seq_start
         # The floor drops events from earlier turns. A reply bound to our own
         # user message is provably ours and must survive even when the baseline
         # is unknown (0) after a restart, otherwise a reconnect snapshot would
         # be filtered fail-open and old bodies claimed as this turn's reply.
+        # ``approvals.snapshot`` represents current live approval state (not a
+        # historical message) and is idempotent by approval_id, so never drop it
+        # due to seq_floor/seq_start.
         if (
-            floor
+            not is_approval
+            and floor
             and isinstance(seq, int)
             and seq <= floor
             and time.monotonic() < self.floor_until
@@ -266,7 +273,8 @@ class TurnView:
         # earlier one. Without this, a late delta from turn N is attributed to
         # turn N+1 whenever the older turn is still in its tail window.
         if (
-            start
+            not is_approval
+            and start
             and isinstance(seq, int)
             and seq <= start
             and not parent
@@ -446,7 +454,10 @@ class TurnView:
             and not self.busy
             and not self.has_pending_approval
             and all(reply.done for reply in self.replies.values())
-            and (self.task_finished or now - self.last_activity >= REPLY_QUIET_S)
+            and (
+                self.task_finished
+                or (bool(self.replies) and now - self.last_activity >= REPLY_QUIET_S)
+            )
         )
 
     def settled(self, now: float | None = None) -> bool:
@@ -2832,6 +2843,8 @@ class ChatSubscription:
                 record = json.loads(line.decode("utf-8"))
                 kind = record.get("type")
                 if kind == "ready":
+                    self.last_seq = 0
+                    self.last_row_seq = 0
                     self.connected = True
                     self.ready.set()
                     self._backoff = 2.0
@@ -2854,14 +2867,10 @@ class ChatSubscription:
                 elif kind == "chat_event":
                     event = record.get("event")
                     if isinstance(event, dict):
-                        seq = event.get("seq")
-                        if isinstance(seq, int):
-                            if event.get("event") in ROW_EVENTS:
-                                if seq > self.last_row_seq:
-                                    self.last_row_seq = seq
-                            elif seq > self.last_seq:
-                                self.last_seq = seq
+                        self._update_seq_watermarks(event)
                         self._dispatch(event)
+                        if not self.views and event.get("event") in APPROVAL_EVENTS:
+                            self._persist_idle_approval_snapshot(event)
                 elif kind == "error":
                     raise ConnectionError(str(record.get("error") or "subscription error"))
         finally:
@@ -2870,6 +2879,89 @@ class ChatSubscription:
                 await writer.wait_closed()
             except Exception:
                 pass
+
+    def _update_seq_watermarks(self, event: dict) -> None:
+        """Track server sequence numbers and handle upstream reconnect resets.
+
+        When ``musegadget`` reconnects its upstream WebSocket transparently while
+        keeping the local Unix socket open, the Muse VM may restart ``seq`` at a
+        lower value (e.g. 2588 -> 2014). Failing to reset ``last_seq`` would arm
+        future turns with a stale high-water floor and silently drop live replies.
+        """
+        seq = event.get("seq")
+        if not isinstance(seq, int):
+            return
+        name = event.get("event")
+        if name in ROW_EVENTS:
+            if seq > self.last_row_seq:
+                self.last_row_seq = seq
+            elif seq + 5 < self.last_row_seq:
+                log.info(
+                    "[%s] chat subscription (%s) row_seq reset %d -> %d (upstream reconnect)",
+                    self.account, (self.session_id or "main")[:8], self.last_row_seq, seq,
+                )
+                self.last_row_seq = seq
+                for view in self.views.values():
+                    if view.row_floor > seq:
+                        view.row_floor = 0
+                    if view.row_start > seq:
+                        view.row_start = 0
+        else:
+            if seq > self.last_seq:
+                self.last_seq = seq
+            elif name == "model_lock.updated" or seq + 5 < self.last_seq:
+                log.info(
+                    "[%s] chat subscription (%s) seq reset %d -> %d (upstream reconnect)",
+                    self.account, (self.session_id or "main")[:8], self.last_seq, seq,
+                )
+                self.last_seq = seq
+                for view in self.views.values():
+                    if view.seq_floor > seq:
+                        view.seq_floor = 0
+                    if view.seq_start > seq:
+                        view.seq_start = 0
+
+    def _persist_idle_approval_snapshot(self, event: dict) -> None:
+        """Persist live approvals.snapshot events received while no turn is active.
+
+        Ensures pre-existing pending approvals (e.g. on startup/reconnect or
+        originated on Muse Web) enter ``approval_requests`` so cross-channel
+        Telegram cards and WeChat ``/approvals`` see them immediately.
+        """
+        if not hasattr(self.store, "upsert_native_approval"):
+            return
+        payload = event.get("payload")
+        if not isinstance(payload, dict):
+            return
+        try:
+            snapshot = parse_approvals_snapshot(payload)
+            if snapshot.malformed_count == 0 and hasattr(self.store, "sync_native_approval_snapshot"):
+                self.store.sync_native_approval_snapshot(
+                    account=self.account,
+                    pending_ids=[rec.approval_id for rec in snapshot.pending],
+                )
+            for rec in snapshot.pending:
+                exp_sec = (
+                    (float(rec.expires_at_ms) / 1000.0)
+                    if isinstance(rec.expires_at_ms, (int, float)) and rec.expires_at_ms > 0
+                    else None
+                )
+                self.store.upsert_native_approval(
+                    account=self.account,
+                    native_approval_id=rec.approval_id,
+                    request_hash=rec.request_hash,
+                    sanitized_summary=format_approval_notice(rec, account=self.account),
+                    channel="muse_snapshot",
+                    session_id=self.session_id,
+                    expires_at=exp_sec,
+                    is_sensitive_payment=rec.is_sensitive_payment,
+                )
+        except Exception:
+            log.warning(
+                "[%s] failed to persist idle approvals.snapshot",
+                self.account,
+                exc_info=True,
+            )
 
     def _dispatch(self, event: dict) -> None:
         for turn_id, view in list(self.views.items()):
