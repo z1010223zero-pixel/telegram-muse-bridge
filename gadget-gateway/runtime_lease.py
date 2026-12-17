@@ -15,6 +15,7 @@ import os
 import random
 import socket
 import sqlite3
+import stat
 import threading
 import time
 import uuid
@@ -181,11 +182,38 @@ def is_local_pid_dead(pid: int) -> bool:
     return False
 
 
+def _harden_lease_directory(parent: Path) -> None:
+    existed = parent.exists()
+    parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        if not existed:
+            parent.chmod(0o700)
+        else:
+            mode = stat.S_IMODE(parent.stat().st_mode)
+            if mode & 0o007:
+                parent.chmod(mode & ~0o007)
+    except OSError:
+        pass
+
+
 def _ensure_private_file(path: str) -> None:
-    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    existed = os.path.exists(path)
+    parent = Path(path).parent
+    default_mode = 0o600
+    try:
+        if not existed and (stat.S_IMODE(parent.stat().st_mode) & 0o020):
+            default_mode = 0o660
+    except OSError:
+        pass
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, default_mode)
     os.close(fd)
     try:
-        os.chmod(path, 0o600)
+        if not existed:
+            os.chmod(path, default_mode)
+        else:
+            mode = stat.S_IMODE(os.stat(path).st_mode)
+            if mode & 0o007:
+                os.chmod(path, mode & ~0o007)
     except OSError:
         pass
 
@@ -216,12 +244,7 @@ class RuntimeLeaseStore:
         self._closed = False
 
         if self.path != ":memory:":
-            parent = Path(self.path).parent
-            parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            try:
-                parent.chmod(0o700)
-            except OSError:
-                pass
+            _harden_lease_directory(Path(self.path).parent)
             _ensure_private_file(self.path)
 
         self._db = sqlite3.connect(
@@ -573,9 +596,12 @@ class RuntimeLeaseStore:
                 (account, *ACTIVE_TURN_STATUSES),
             ).fetchone()
             return int(row[0]) if row else 0
-        except sqlite3.OperationalError:
-            # Table may not exist yet on a brand-new uninitialized DB.
-            return 0
+        except sqlite3.OperationalError as exc:
+            # Only an uninitialized DB without the turns table is safely 0.
+            # Any other OperationalError (e.g. database is locked / busy) MUST fail closed.
+            if "no such table" in str(exc).lower():
+                return 0
+            return 1
         finally:
             conn.close()
 

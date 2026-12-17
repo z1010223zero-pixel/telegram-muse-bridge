@@ -124,7 +124,7 @@ class ApprovalSecurityTest(unittest.IsolatedAsyncioTestCase):
                 row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
             }
             self.assertNotIn("issued_approvals", tables_before)
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 3)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], ledger.SCHEMA_VERSION)
 
         reopened = ledger.TaskStore(db_path)
         self.addCleanup(reopened.close)

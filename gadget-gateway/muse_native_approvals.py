@@ -48,11 +48,11 @@ ALLOWED_NATIVE_DECISIONS = frozenset({"allow_once", "deny_once"})
 NATIVE_CALLBACK_RE = re.compile(r"^ma:([A-Za-z0-9_-]{16,40}):([ad])$")
 
 _CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\ud800-\udfff]")
-_BEARER_RE = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{6,}")
+_BEARER_RE = re.compile(r"(?i)\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{6,}")
 _SECRET_KV_RE = re.compile(
     r"(?i)\b(authorization|token|access_token|refresh_token|api_key|apikey|"
     r"secret|password|passwd|cookie|set-cookie|session_id|signature|sig|"
-    r"cvv|cvc|card_number|pan|iban)\s*[:=]\s*[^\s,;\"'}\]<>]+"
+    r"cvv|cvc|card_number|pan|iban)\s*[:=]\s*(?:\"[^\"]*\"|'[^']*'|[^\s,}\]<>]+)"
 )
 _URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 _CARD_DIGITS_RE = re.compile(r"\b(?:\d[ -]?){13,19}\b")
@@ -94,12 +94,26 @@ _SENSITIVE_PAYMENT_KEYWORDS = (
     "wallet",
     "purchase",
     "stripe",
+    "paypal",
+    "alipay",
+    "wechat_pay",
+    "wxpay",
+    "apple_pay",
     "shopify",
     "billing",
     "card",
     "credit",
+    "debit",
     "order",
     "charge",
+    "amount",
+    "price",
+    "invoice",
+    "bank",
+    "iban",
+    "transfer",
+    "currency",
+    "pay",
 )
 
 
@@ -192,16 +206,39 @@ def _normalize_kind(raw: Any) -> str:
     return "unknown"
 
 
-def _detect_sensitive_payment(item: Mapping[str, Any], kind: str) -> bool:
+def _iter_payment_tokens(obj: Any, *, depth: int = 0) -> list[str]:
+    """Bounded recursive extraction of keys & string values for payment detection."""
+    if depth > 4:
+        return []
+    tokens: list[str] = []
+    if isinstance(obj, Mapping):
+        for k, v in list(obj.items())[:64]:
+            tokens.append(str(k).lower())
+            tokens.extend(_iter_payment_tokens(v, depth=depth + 1))
+    elif isinstance(obj, (list, tuple)):
+        for elem in list(obj)[:32]:
+            tokens.extend(_iter_payment_tokens(elem, depth=depth + 1))
+    elif isinstance(obj, str):
+        if obj:
+            tokens.append(obj[:256].lower())
+    return tokens
+
+
+def _detect_sensitive_payment(
+    item: Mapping[str, Any], kind: str, *, raw_kind: str = ""
+) -> bool:
     if kind in ("purchase_preapproval",):
         return True
-    keys_to_scan = [str(k).lower() for k in item.keys()]
-    for nested_key in ("display", "payload", "checkout", "payment"):
-        nested = item.get(nested_key)
-        if isinstance(nested, Mapping):
-            keys_to_scan.extend(str(k).lower() for k in nested.keys())
-    haystack = " ".join(keys_to_scan) + " " + kind.lower()
-    return any(word in haystack for word in _SENSITIVE_PAYMENT_KEYWORDS)
+    parts = [kind.lower(), raw_kind.lower()]
+    parts.extend(_iter_payment_tokens(item))
+    haystack = " ".join(p for p in parts if p)
+    for kw in _SENSITIVE_PAYMENT_KEYWORDS:
+        if len(kw) <= 4:
+            if re.search(rf"(?:^|[^a-z0-9]){re.escape(kw)}(?:$|[^a-z0-9])", haystack):
+                return True
+        elif kw in haystack:
+            return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -269,10 +306,12 @@ def _parse_approval_item(raw: Any, *, default_status: str = "unknown") -> Native
     if status == "unknown" and default_status in _ALLOWED_STATUSES:
         status = _normalize_status(default_status)
 
-    kind = _normalize_kind(
+    raw_kind_val = (
         raw.get("kind") or raw.get("approval_type") or raw.get("type") or raw.get("category")
     )
-    sensitive = _detect_sensitive_payment(raw, kind)
+    raw_kind_str = _safe_str(raw_kind_val, max_len=64)
+    kind = _normalize_kind(raw_kind_val)
+    sensitive = _detect_sensitive_payment(raw, kind, raw_kind=raw_kind_str)
 
     # Extract host from allowlisted top-level or nested safe fields only.
     host = _safe_host(raw.get("host"))

@@ -348,7 +348,7 @@ class SqliteLedgerMigrationTest(unittest.TestCase):
         self.addCleanup(store.close)
 
         with closing(sqlite3.connect(db_path)) as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 3)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], ledger.SCHEMA_VERSION)
             self.assertEqual([r[0] for r in db.execute("PRAGMA integrity_check")], ["ok"])
 
         # WeChat reply and delivery migrated into channel-scoped tables

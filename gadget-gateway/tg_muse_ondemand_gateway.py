@@ -2391,6 +2391,13 @@ class Gateway:
             return True
         return False
 
+    def _is_authorized_user(
+        self, user_id: int | None, rt: AccountRuntime | AccountConfig | None = None
+    ) -> bool:
+        """Strict user-level ACL (never satisfied by chat_id group membership alone)."""
+        allowed_users, _ = self._effective_acl(rt)
+        return user_id is not None and user_id in allowed_users
+
     def _is_authorized_callback(
         self, cq: dict[str, Any], rt: AccountRuntime | AccountConfig | None = None
     ) -> bool:
@@ -2399,9 +2406,8 @@ class Gateway:
         Chat-level authorization is deliberately NOT honored here. If a group were
         whitelisted, every member of it could otherwise approve a privileged action.
         """
-        allowed_users, _ = self._effective_acl(rt)
         user_id = self._parse_int_id((cq.get("from") or {}).get("id"))
-        return user_id is not None and user_id in allowed_users
+        return self._is_authorized_user(user_id, rt)
 
     def route_group_message(self, rt: AccountRuntime, msg: dict[str, Any], text: str) -> tuple[str, str]:
         """3-way routing for authorized messages: returns ('WAKE'|'AMBIENT', cleaned_text)."""
@@ -2681,11 +2687,40 @@ class Gateway:
                 }
         return None
 
+    _PRIVILEGED_COMMANDS = frozenset({"/sleep", "/approvals", "/screen", "/watch", "/main"})
+
     async def _handle_command(
-        self, rt: AccountRuntime, cmd: str, chat_id: int, thread_id: int | None, msg_id: int
+        self,
+        rt: AccountRuntime,
+        cmd: str,
+        chat_id: int,
+        thread_id: int | None,
+        msg_id: int,
+        *,
+        sender_user_id: int | None = None,
+        enforce_user_acl: bool = False,
     ) -> bool:
         reply_to = msg_id or None
         base_cmd = cmd.split()[0].split("@")[0].lower()
+        if (
+            (enforce_user_acl or sender_user_id is not None)
+            and base_cmd in self._PRIVILEGED_COMMANDS
+            and not self._is_authorized_user(sender_user_id, rt)
+        ):
+            log.warning(
+                "[%s] DROP privileged command %s from non-allowlisted user %s in chat %s",
+                rt.cfg.name,
+                base_cmd,
+                sender_user_id,
+                chat_id,
+            )
+            await rt.tg.send_message(
+                chat_id,
+                "⛔ 该命令仅限白名单管理员本人使用，群成员无权执行。",
+                reply_to_message_id=reply_to,
+                thread_id=thread_id,
+            )
+            return True
         if base_cmd == "/status":
             active = await rt.is_service_active()
             ready, name = await rt.sock.probe_ready() if active else (False, None)
@@ -3143,7 +3178,16 @@ class Gateway:
             return
 
         if raw_text.startswith("/"):
-            if await self._handle_command(rt, raw_text, chat_id, thread_id, msg_id):
+            sender_uid = self._parse_int_id((msg.get("from") or {}).get("id"))
+            if await self._handle_command(
+                rt,
+                raw_text,
+                chat_id,
+                thread_id,
+                msg_id,
+                sender_user_id=sender_uid,
+                enforce_user_acl=True,
+            ):
                 self._confirm_update(rt.cfg.name, upd_id)
                 return
 

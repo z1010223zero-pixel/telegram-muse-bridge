@@ -325,7 +325,13 @@ route_out="$(printf '%s' "$new_messages" | python3 "$ROUTER_BIN"   --bot-id "$BO
 new_messages="$(printf '%s' "$route_out" | jq -c '.wake // []')"
 ambient_by_bucket="$(printf '%s' "$route_out" | jq -c '.ambient_by_bucket // {}')"
 
-# Answer every NEW callback_query immediately before waking the worker.
+# Filter callback_query strictly against owner allowlist (fail-closed) before answering/enqueuing.
+cb_allowlist="$(printf '%s' "$state" | jq -c '.allowlist // []')"
+new_callbacks="$(printf '%s' "$new_callbacks" | jq -c --argjson allow "$cb_allowlist" '
+  map(select((.from_id | tostring) as $uid | ($allow | map(tostring) | index($uid)) != null))
+')"
+
+# Answer every authorized NEW callback_query immediately before waking the worker.
 cb_ids="$(printf '%s' "$new_callbacks" | jq -r '.[].callback_id')"
 if [[ -n "$cb_ids" ]]; then
   flags_json=""
@@ -408,13 +414,14 @@ if [[ "$DRY" != "1" && "$(printf '%s' "$new_messages" | jq -r 'length')" != "0" 
   _BIN_DIR="$HOME/workspace/telegram-bridge/bin"
   while IFS=$'\t' read -r cid tid mid; do
     [[ -n "$cid" && -n "$mid" ]] || continue
+    [[ "$tid" == "-" ]] && tid=""
     if [[ "$TYPING_KEEPER_ENABLED" == "true" && -f "$_BIN_DIR/typing_keeper.py" ]]; then
-      nohup python3 "$_BIN_DIR/typing_keeper.py" --chat-id "$cid" --message-id "$mid" --thread-id "${tid:-null}" --max-secs "$TYPING_MAX_SECS" >/dev/null 2>&1 </dev/null &
+      nohup python3 "$_BIN_DIR/typing_keeper.py" --chat-id "$cid" --message-id "$mid" --thread-id "${tid:-null}" --max-secs "$TYPING_MAX_SECS" >/dev/null 2>&1 </dev/null 8>&- &
     fi
     if [[ "$STUCK_WATCHDOG_ENABLED" == "true" && -f "$_BIN_DIR/stuck_watchdog.py" ]]; then
-      nohup python3 "$_BIN_DIR/stuck_watchdog.py" --chat-id "$cid" --message-id "$mid" --thread-id "${tid:-null}" --threshold "$STUCK_THRESHOLD_SECS" >/dev/null 2>&1 </dev/null &
+      nohup python3 "$_BIN_DIR/stuck_watchdog.py" --chat-id "$cid" --message-id "$mid" --thread-id "${tid:-null}" --threshold "$STUCK_THRESHOLD_SECS" >/dev/null 2>&1 </dev/null 8>&- &
     fi
-  done < <(printf '%s' "$new_messages" | jq -r '[.[] | select(.media_kind != "service")] | group_by([.chat_id, .message_thread_id])[] | max_by(.message_id) | "\(.chat_id)\t\(.message_thread_id // "")\t\(.message_id)"')
+  done < <(printf '%s' "$new_messages" | jq -r '[.[] | select(.media_kind != "service")] | group_by([.chat_id, .message_thread_id])[] | max_by(.message_id) | "\(.chat_id)\t\(.message_thread_id // "-")\t\(.message_id)"')
 fi
 
 if [[ "$DRY" != "1" ]]; then

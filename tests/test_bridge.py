@@ -157,6 +157,7 @@ class TestQueueAndPollBridge(unittest.TestCase):
             (home / "workspace/telegram-bridge/config.json").write_text(json.dumps({
                 "bot_username": "muse_b_bot",
                 "features": {"ack_reactions": True, "activation_toggle": True},
+                "security": {"allowed_group_ids": [-100999]},
                 "group_prefilter": {"require_mention_default": True, "ambient_buffer_enabled": True},
             }))
 

@@ -1,11 +1,17 @@
 # Self-hosted Telegram + WeChat iLink Muse Bridge (Docker Compose)
 #
+# Container deployment notes (important):
+#   - Containers do NOT run host systemd; configure custom non-systemd lifecycle commands
+#     in each account block (e.g. "start_cmd": ["/bin/true"], "stop_cmd": ["/bin/true"],
+#     "is_active_cmd": ["/bin/true"]) when musegadget runs outside the container and its
+#     Unix socket is bind-mounted into /run/musegadget.
+#   - Point turn_db / state_file / inbox_dir / credential_dir inside ./config/*.json to /data/...
+#   - Keep ./config/*.json owned by UID:GID 10001:10001 (matching the container's musebridge
+#     user) with mode 0600:  chown -R 10001:10001 config data && chmod 600 config/*.json
+#   - ./config and ./data are listed in .gitignore — never commit secrets.
+#
 # Quickstart:
-#   1. Copy templates into ./config/ (chmod 600):
-#        mkdir -p config data
-#        cp gadget-gateway/config.template.json config/tg-gateway.json
-#        cp wechat-bridge/config.template.json  config/wechat.json
-#      Mount your host musegadget Unix socket(s) into /run/musegadget (or edit paths).
+#   1. Prepare configs under ./config/ (0600, owned by 10001:10001) and mount musegadget sockets.
 #   2. Start Telegram gateway:
 #        docker compose up -d tg-gateway
 #   3. Optional — scan QR once and start WeChat iLink channel:
@@ -19,6 +25,7 @@ services:
   tg-gateway:
     build: .
     container_name: tg-muse-gateway
+    user: "10001:10001"
     restart: unless-stopped
     volumes:
       - ./config:/config:ro
@@ -34,6 +41,7 @@ services:
   wechat-bridge:
     build: .
     container_name: wechat-muse-bridge
+    user: "10001:10001"
     profiles: ["wechat"]
     restart: unless-stopped
     volumes:

@@ -287,6 +287,16 @@ def select_preview_candidates(
         ]
         if sess_matched:
             filtered = sess_matched
+        else:
+            # Never silently fall back across sessions when tasks belong to a different session
+            # and multiple tasks exist or the caller explicitly bound a side-chat session.
+            other_sessions = {
+                str(c.get("task_session_id") or "")
+                for c in candidates
+                if c.get("task_session_id")
+            }
+            if other_sessions and session_id != "default":
+                return [], "session_task_not_found", available_tasks
 
     distinct_tasks = list(
         dict.fromkeys(str(c.get("task_id") or "") for c in filtered if c.get("task_id"))
