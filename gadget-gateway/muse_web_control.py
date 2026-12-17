@@ -272,8 +272,16 @@ def select_preview_candidates(
     *,
     task_id: str | None = None,
     session_id: str | None = None,
+    allow_default_fallback: bool = False,
 ) -> tuple[list[dict[str, str]], str | None, list[str]]:
-    """Strictly select preview candidates without silently falling back across tasks or sessions."""
+    """Strictly select preview candidates without silently falling back across tasks or sessions.
+
+    When ``allow_default_fallback=True`` (explicitly opted in for owner-only 1-on-1
+    DMs), a side-chat caller whose UUID has no direct match may match Muse's
+    VM-wide ``"default"`` browser pool (since Muse currently tags VM browser tasks
+    with ``session_id="default"``), while still refusing to cross between distinct
+    side-chat UUIDs.
+    """
     available_tasks = list(
         dict.fromkeys(str(c.get("task_id") or "") for c in candidates if c.get("task_id"))
     )
@@ -287,6 +295,10 @@ def select_preview_candidates(
                 for c in matched
                 if not c.get("task_session_id")
                 or _session_matches(str(c.get("task_session_id") or ""), session_id)
+                or (
+                    allow_default_fallback
+                    and str(c.get("task_session_id") or "").strip() == "default"
+                )
             ]
             if not scoped:
                 return [], "session_task_not_found", available_tasks
@@ -306,14 +318,26 @@ def select_preview_candidates(
         if sess_matched:
             filtered = sess_matched
         else:
-            # Never silently fall back across sessions (neither side->side nor main->side).
-            other_sessions = {
-                str(c.get("task_session_id") or "")
-                for c in candidates
-                if c.get("task_session_id")
-            }
-            if other_sessions:
-                return [], "session_task_not_found", available_tasks
+            default_pool = (
+                [
+                    c
+                    for c in candidates
+                    if str(c.get("task_session_id") or "").strip() == "default"
+                ]
+                if allow_default_fallback
+                else []
+            )
+            if default_pool:
+                filtered = default_pool
+            else:
+                # Never silently fall back across sessions (neither side->side nor main->side).
+                other_sessions = {
+                    str(c.get("task_session_id") or "")
+                    for c in candidates
+                    if c.get("task_session_id")
+                }
+                if other_sessions:
+                    return [], "session_task_not_found", available_tasks
 
     distinct_tasks = list(
         dict.fromkeys(str(c.get("task_id") or "") for c in filtered if c.get("task_id"))
@@ -727,6 +751,7 @@ async def cmd_capture_browser(
     session_id: str | None = None,
     if_none_match_sha256: str | None = None,
     include_task_lease: bool = False,
+    allow_default_fallback: bool = False,
 ) -> dict[str, Any]:
     sess_info = await _fetch_web_session(expected_sha256, need_token=True)
     if not sess_info.get("ok"):
@@ -762,14 +787,29 @@ async def cmd_capture_browser(
             result = body.get("result") if isinstance(body, dict) and isinstance(body.get("result"), dict) else body
             all_candidates = extract_preview_candidates(result)
             candidates, err_code, available_tasks = select_preview_candidates(
-                all_candidates, task_id=task_id, session_id=session_id
+                all_candidates,
+                task_id=task_id,
+                session_id=session_id,
+                allow_default_fallback=allow_default_fallback,
             )
             if err_code is not None:
+                details_by_id: dict[str, dict[str, str]] = {}
+                for cand in all_candidates:
+                    tid = str(cand.get("task_id") or "")
+                    if tid and tid not in details_by_id:
+                        details_by_id[tid] = {
+                            "task_id": tid,
+                            "domain": str(cand.get("domain") or "")[:120],
+                            "task_status": str(cand.get("task_status") or "")[:40],
+                        }
                 return {
                     "ok": False,
                     "code": err_code,
                     "vm_state": sess_info["vm_state"],
                     "available_tasks": available_tasks[:10],
+                    "available_task_details": [
+                        details_by_id[tid] for tid in available_tasks[:10] if tid in details_by_id
+                    ],
                 }
 
         if not candidates:
@@ -881,6 +921,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_cap.add_argument("--session-id", default=None)
     p_cap.add_argument("--if-none-match-sha256", default=None)
     p_cap.add_argument("--include-task-lease", action="store_true")
+    p_cap.add_argument("--allow-default-session-fallback", action="store_true")
     return p
 
 
@@ -914,6 +955,7 @@ async def _dispatch(args: argparse.Namespace) -> int:
                 session_id=args.session_id,
                 if_none_match_sha256=args.if_none_match_sha256,
                 include_task_lease=bool(args.include_task_lease),
+                allow_default_fallback=bool(args.allow_default_session_fallback),
             )
         else:
             res = {"ok": False, "code": "unknown_cmd"}

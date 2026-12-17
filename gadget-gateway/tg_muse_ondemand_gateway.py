@@ -2085,6 +2085,23 @@ class Gateway:
             except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
                 task.cancel()
 
+    @staticmethod
+    def _format_browser_task_choices(meta: dict[str, Any], *, cmd_prefix: str) -> str:
+        details = meta.get("available_task_details")
+        if isinstance(details, list) and details:
+            lines: list[str] = []
+            for item in details[:5]:
+                if not isinstance(item, dict) or not item.get("task_id"):
+                    continue
+                tid = str(item["task_id"])
+                tags = [t for t in (str(item.get("domain") or "").strip(), str(item.get("task_status") or "").strip()) if t]
+                suffix = f"（{' · '.join(tags)}）" if tags else ""
+                lines.append(f"• {cmd_prefix} {tid}{suffix}")
+            if lines:
+                return "\n".join(lines)
+        avail = meta.get("available_tasks") or []
+        return "\n".join(f"• {cmd_prefix} {tid}" for tid in avail[:5])
+
     async def _run_live_watch(
         self,
         rt: AccountRuntime,
@@ -2123,6 +2140,7 @@ class Gateway:
             ):
                 # Frame 1: acquire initial screenshot & lock onto resolved task_id
                 turn_tag = f"watch-{int(time.time())}-1"
+                allow_default = chat_id > 0
                 artifact, meta = await self._capture_browser_screenshot(
                     rt.cfg.name,
                     rt.cfg.web_wake_profile,
@@ -2133,11 +2151,11 @@ class Gateway:
                     session_id=rt.resolve_session_id(chat_id, thread_id) or "default",
                     task_id=locked_task_id,
                     include_task_lease=True,
+                    allow_default_fallback=allow_default,
                     **extra_kw,
                 )
                 if artifact is None:
                     code = str(meta.get("code") or "unavailable")
-                    avail = meta.get("available_tasks") or []
                     if code == "vm_sleeping":
                         err_msg = "💤 Muse VM 当前处于休眠状态（/watch 默认不唤醒休眠 VM）。"
                     elif code == "no_active_browser_task":
@@ -2145,10 +2163,10 @@ class Gateway:
                     elif code == "session_task_not_found":
                         err_msg = "⚠️ 当前会话下未找到对应的云端浏览器任务，已拒绝跨会话回退。"
                     elif code == "task_not_found":
-                        avail_text = f"\n当前可用任务：{', '.join(avail[:5])}" if avail else ""
-                        err_msg = f"⚠️ 未找到指定的浏览器任务 `{task_arg}`，已拒绝回退。{avail_text}"
+                        avail_text = self._format_browser_task_choices(meta, cmd_prefix=f"/watch {duration_sec}")
+                        err_msg = f"⚠️ 未找到指定的浏览器任务 `{task_arg}`，已拒绝回退。" + (f"\n当前可用任务：\n{avail_text}" if avail_text else "")
                     elif code == "ambiguous_browser_tasks":
-                        avail_text = "\n".join(f"• /watch {duration_sec} {tid}" for tid in avail[:5])
+                        avail_text = self._format_browser_task_choices(meta, cmd_prefix=f"/watch {duration_sec}")
                         err_msg = f"🔀 当前存在多个云端浏览器任务，请显式指定任务 ID：\n{avail_text}"
                     else:
                         err_msg = f"⚠️ 无法启动实时预览（{code}）。"
@@ -2221,6 +2239,7 @@ class Gateway:
                         task_id=locked_task_id,
                         if_none_match_sha256=last_sha,
                         include_task_lease=True,
+                        allow_default_fallback=allow_default,
                         **extra_kw,
                     )
                     if meta.get("unchanged"):
@@ -2909,6 +2928,7 @@ class Gateway:
                         turn_id=turn_tag,
                         session_id=rt.resolve_session_id(chat_id, thread_id) or "default",
                         task_id=task_arg,
+                        allow_default_fallback=(chat_id > 0),
                         **extra_kw,
                     )
             except LeaseTimeoutError:
@@ -2921,7 +2941,6 @@ class Gateway:
                 return True
             if artifact is None:
                 code = str(meta.get("code") or "unavailable")
-                avail = meta.get("available_tasks") or []
                 if code == "vm_sleeping":
                     err_msg = "💤 Muse VM 当前处于休眠状态（/screen 默认不唤醒休眠 VM）。"
                 elif code == "no_active_browser_task":
@@ -2929,10 +2948,10 @@ class Gateway:
                 elif code == "session_task_not_found":
                     err_msg = "⚠️ 当前会话下未找到对应的云端浏览器任务，已拒绝跨会话回退。"
                 elif code == "task_not_found":
-                    avail_text = f"\n当前可用任务：{', '.join(avail[:5])}" if avail else ""
-                    err_msg = f"⚠️ 未找到指定的浏览器任务 `{task_arg}`，已拒绝回退到其他任务。{avail_text}"
+                    avail_text = self._format_browser_task_choices(meta, cmd_prefix="/screen")
+                    err_msg = f"⚠️ 未找到指定的浏览器任务 `{task_arg}`，已拒绝回退到其他任务。" + (f"\n当前可用任务：\n{avail_text}" if avail_text else "")
                 elif code == "ambiguous_browser_tasks":
-                    avail_text = "\n".join(f"• /screen {tid}" for tid in avail[:5])
+                    avail_text = self._format_browser_task_choices(meta, cmd_prefix="/screen")
                     err_msg = f"🔀 当前存在多个云端浏览器任务，请显式指定任务 ID：\n{avail_text}"
                 else:
                     err_msg = f"⚠️ 暂未获取到云端浏览器截图（{code}）。"
