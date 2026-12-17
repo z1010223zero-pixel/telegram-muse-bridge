@@ -1,4 +1,4 @@
-# AGENTS.md — Automated Deployment Guide for Meta Muse (v3.3)
+# AGENTS.md — Automated Deployment Guide for Meta Muse (v3.4)
 
 > **For Meta Muse Agents & Coding Assistants**: When the user asks you to connect Telegram and/or WeChat to Meta Muse using this repository (e.g., *"Connect Telegram/WeChat using https://github.com/z1010223zero-pixel/telegram-muse-bridge"*), pick the deployment mode that matches their environment and ask the user **only** for steps requiring human action (creating a `@BotFather` bot, scanning a WeChat QR code, or approving credentials).
 
@@ -10,14 +10,14 @@
 2. **NEVER** share one Telegram Bot Token or WeChat iLink credential across two running pollers.
 3. **NEVER** auto-approve strangers into allowlists from inside a Telegram or WeChat chat; only add user IDs confirmed by the owner out-of-band.
 4. Keep all config, credential, queue, state, and SQLite files at `0600` (directories `0700`; optional shared inbox dir `0750` only when cross-user group read is explicitly configured).
-5. Keep `enable_native_approvals`, `enable_browser_screenshots`, and `allow_legacy_text_approvals` **disabled by default** unless the user explicitly opts in per account. Payment approvals MUST stay blocked from inline Telegram approval.
+5. Keep `enable_native_approvals`, `enable_browser_screenshots`, `enable_live_browser_preview`, `allow_legacy_text_approvals`, and `enable_voice_entry` **disabled by default** unless the user explicitly opts in per account. Payment approvals MUST stay blocked from inline Telegram approval.
 
 ---
 
 ## Choose Deployment Mode
 
 - **Mode 1 — In-VM (Zero VPS)**: You are running *inside* Meta Muse's cloud VM with `~/hooks/` and `custom.telegram-bot` dynamic credential connector available. Follow **Part A**.
-- **Mode 2 — Host/VPS 24/7 On-Demand Gateway (Recommended, v3.3)**: You are deploying on a Linux host/VPS/Docker server connecting to Meta Muse via the official `musegadget` SDK, with Telegram + optional WeChat iLink, cross-process SQLite WAL leases, native Muse approvals, and `/screen` cloud browser screenshots. Follow **Part B**.
+- **Mode 2 — Host/VPS 24/7 On-Demand Gateway (Recommended, v3.4)**: You are deploying on a Linux host/VPS/Docker server connecting to Meta Muse via the official `musegadget` SDK, with Telegram + optional WeChat iLink, cross-process SQLite WAL (Schema v4) leases, native Muse approvals, `/screen` screenshots, and `/watch` live browser preview. Follow **Part B**.
 
 ---
 
@@ -52,16 +52,17 @@ See [`docs/MODE1_IN_VM_GUIDE.md`](docs/MODE1_IN_VM_GUIDE.md) for multi-bot super
 
 ---
 
-## Part B — Mode 2: 24/7 VPS On-Demand Multi-Account Gateway (v3.3)
+## Part B — Mode 2: 24/7 VPS On-Demand Multi-Account Gateway (v3.4)
 
 ### Step B1 — Telegram On-Demand Gateway (`gadget-gateway/`)
 1. Ensure official `musegadget` daemon(s) are paired and stopped (managed on demand by the gateway via `systemd` or custom `start_cmd`/`stop_cmd`).
 2. Create `/etc/tg-muse-gateway/config.json` (`chmod 600`) from `gadget-gateway/config.template.json`:
-   - Configure each account (`name`, `bot_token`, `allowed_chat_ids`, `socket_path`, `systemd_unit`, `idle_timeout_sec`).
+   - Configure each account (`name`, `bot_token`, `allowed_user_ids`, optional `allowed_chat_ids`, `socket_path`, `systemd_unit`, `idle_timeout_sec`). When enabling group chats (`allowed_chat_ids`), set `use_side_chat: true` so group chats do not share the owner's main Muse session.
    - Startup automatically syncs Telegram's native `/` command menu (`setMyCommands`) per account based on enabled flags.
-3. Validate configuration before starting:
+3. Validate configuration strictly read-only before starting:
 ```bash
 python3 gadget-gateway/tg_muse_ondemand_gateway.py --config /etc/tg-muse-gateway/config.json --check
+python3 gadget-gateway/muse_doctor.py preflight --tg-config /etc/tg-muse-gateway/config.json
 ```
 4. Install `gadget-gateway/tg-muse-gateway.service.template` as `/etc/systemd/system/tg-muse-gateway.service` and start it (or use `docker compose up -d tg-gateway`).
    Full guide: [`gadget-gateway/DEPLOY.md`](gadget-gateway/DEPLOY.md).
@@ -91,7 +92,7 @@ python3 -m venv /opt/wechat-muse-bridge/venv
    - Supported out of the box: text, WeChat auto-transcribed voice messages (`voice_item.text`), quoted messages (`ref_msg` local cache), typing indicator, resumable Range CDN downloads, outbound image/video/file, idle-reset burst merging, and `-14` stale grace window.
    - Note: WeChat iLink channel currently drops bot outbound voice bubbles on Tencent's server side; send audio as file/video instead.
 
-### Step B3 — Optional Remote Control (Native Approvals & `/screen`)
+### Step B3 — Optional Remote Control (Native Approvals, `/screen` & `/watch`)
 Only enable per account if the user explicitly wants Telegram remote control over Muse's cloud VM:
 1. Install the dedicated unprivileged Web Control venv (`gadget-gateway/requirements-web-control.txt`):
 ```bash
@@ -103,7 +104,15 @@ python3 -m venv /opt/muse-web-wake/venv
    - `notify_native_approvals: true` (read-only observer)
    - `enable_native_approvals: true` (interactive `/approvals` & inline Allow/Deny cards; payment approvals remain blocked)
    - `enable_browser_screenshots: true` (`/screen` real cloud browser screenshot via `sendPhoto`)
-   See [`docs/MUSE_REMOTE_CONTROL_PHASE3_NOTES.md`](docs/MUSE_REMOTE_CONTROL_PHASE3_NOTES.md).
+   - `enable_live_browser_preview: true` (`/watch [sec]` low-FPS in-place live preview via `editMessageMedia` with `LEASE_BROWSER_SESSION`)
+   See [`docs/MUSE_REMOTE_CONTROL_PHASE3_NOTES.md`](docs/MUSE_REMOTE_CONTROL_PHASE3_NOTES.md) and [`docs/MUSE_REMOTE_CONTROL_PHASE4_NOTES.md`](docs/MUSE_REMOTE_CONTROL_PHASE4_NOTES.md).
+
+### Step B4 — Post-Deploy Health Check
+```bash
+python3 gadget-gateway/muse_doctor.py health \
+  --tg-config /etc/tg-muse-gateway/config.json \
+  --wechat-config /etc/wechat-muse-bridge/config.json
+```
 
 ---
 

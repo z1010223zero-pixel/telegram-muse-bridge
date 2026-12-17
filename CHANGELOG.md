@@ -1,5 +1,31 @@
 # Telegram Muse Bridge Plus
 
+## v3.4.1 · 2026-12-17
+
+### English
+
+- **Phase 4A Live Cloud Browser Preview & Protocol Boundary Evidence (PR #23)**:
+  - Added `/watch [seconds] [task_id]` low-FPS in-place live preview (`editMessageMedia`, `if_none_match_sha256` unchanged-frame skip, `control_owner` / `step_count` telemetry, Stop/Refresh inline buttons, and `LEASE_BROWSER_SESSION` lease protection).
+  - Documented live VM protocol findings in `docs/MUSE_REMOTE_CONTROL_PHASE4_NOTES.md` and kept `/takeover` fail-closed (`:98` X11 / `403` debug lease endpoints).
+- **Full Security, SQLite WAL, Stability & Ops Hardening (PR #24 – PR #29)**:
+  - **Security & ACLs**: Enforced user-level ACL on all privileged commands (`/sleep`, `/approvals`, `/screen`, `/watch`, `/main`, `/use`, `/switch`, `/new`, `/rename`), ignored `@other_bot` commands, warned on group `use_side_chat=false`, hardened payment approval detection (raw `kind`, recursive key+value scan, camelCase/compound splitting, JSON/Cookie redaction), synced `_SAFE_ID_RE` + `".."` guard across `muse_web_bridge.py` & `muse_web_control.py`, closed main-chat & explicit `task_id` cross-session preview fallbacks, and fixed Mode 1 empty-group Fail-OPEN, callback allowlist, `from_is_bot` bypass, FD 8 lock leak, and `record-state.py` integer `--chat-id` validation.
+  - **Real SQLite WAL (Schema v4) & Cross-Channel Sync**: Enabled real `PRAGMA journal_mode=WAL` + `busy_timeout=15000` with seamless v3→v4 migration, Fail-Closed `count_open_turns()`, cross-channel shared idle activity (`last_turn_activity()`) so Telegram and WeChat watchdogs never sleep each other's active VMs, wake-timeout unit reaping, and operator group-permission preservation + dual-channel `UMask=0007` template guidance.
+  - **Stability & Delivery**: Separated `max_epoch` from `epoch` on both channels, moved `TokenRedactingFilter` onto root handlers, switched Web Worker timeouts to `os.killpg`, eliminated `undelivered_replies()` `LIMIT 200` starvation and >64 KiB / >32-message 6-hour turn deadlocks, drained `_tail_task` cleanly on `SubscriptionHub.shutdown()` without resurrecting subscriptions, added `notify_awake()` + `prune_idle()`, fixed `markdown_to_telegram_html()` nested placeholders / sentinel injection / `__init__` dunders and `split_text()` fence budget.
+  - **WeChat iLink Resilience**: Preserved `-14` (`SESSION_EXPIRED`) replies as `pending_refresh` with exponential backoff (`10s→300s`) and immediate recovery flush, prevented `getUpdates` read timeouts from clearing alerts, fixed HTTP `408`/`429` classification and strict HTTP `206 Content-Range` validation, added fair per-account outbox sweeps, per-user `QuoteCache` isolation, and WeChat `_idle_watchdog()`.
+  - **Strictly Read-Only Ops & Packaging**: Made `muse_doctor.py` and `tg_muse_ondemand_gateway.py --check` strictly read-only (`as_uri()` + `?mode=ro`), fixed `open_turns` SQL and `telegram_api_base` routing, gated host-local `voice_entry` behind opt-in `enable_voice_entry`, aligned systemd venv paths & `DEPLOY.md`, fixed non-root Docker UID/GID (`10001:10001`) + `.gitignore`, and expanded automated offline test coverage to **370 tests** (all green on CI + CodeQL).
+
+### 中文
+
+- **Phase 4A 云端浏览器低帧率实时预览与协议边界实证（PR #23）**：
+  - 新增 `/watch [秒] [task_id]` 原地刷新实时预览（`editMessageMedia`、`if_none_match_sha256` 无变化跳过、`control_owner`/`step_count` 遥测、刷新/停止按钮与 `LEASE_BROWSER_SESSION` 全程租约护航）。
+  - 在 `docs/MUSE_REMOTE_CONTROL_PHASE4_NOTES.md` 记录真机协议探测结果，`/takeover` 保持 fail-closed 门禁关闭。
+- **全仓安全、真 SQLite WAL、稳定性与运维加固（PR #24 – PR #29）**：
+  - **安全与权限**：`/sleep`、`/approvals`、`/screen`、`/watch`、`/main`、`/use`、`/switch`、`/new`、`/rename` 全部强制用户级白名单，忽略 `@other_bot` 命令，群白名单配 `use_side_chat=false` 明确告警；支付审批检测改为未归一化 `kind` + 递归键值扫描 + 驼峰拆分 + JSON/Cookie 脱敏；桥接与 Worker 同步收紧 `_SAFE_ID_RE` 与主对话/显式 `task_id` 跨会话截图隔离；修复 Mode 1 空群白名单 Fail-OPEN、回调鉴权、`from_is_bot` 绕过、FD 8 锁泄漏与 `record-state.py` 路径穿越。
+  - **真 SQLite WAL（Schema v4）与跨通道协同休眠**：真正开启 `PRAGMA journal_mode=WAL` 并支持 v3→v4 无损升级，`count_open_turns()` 遇锁 Fail-Closed，Telegram 与微信通过共享账本 `last_turn_activity()` 协同判断空闲绝不互相休眠活跃 VM，并补齐首次唤醒超时回收与双渠道共享组 `UMask=0007` 模板指引。
+  - **投递与状态机稳定性**：双端拆分 `max_epoch`/`epoch` 防 UUIDv5 碰撞，日志脱敏挂到 root handlers，Worker 超时改用 `os.killpg` 清理进程组；彻底消除 `undelivered_replies()` `LIMIT 200` 饥饿、>64 KiB / >32 条消息 6 小时卡死与 `_tail_task` 关停复活订阅；新增唤醒即刻打断 60s 退避（`notify_awake()`）与空闲侧会话订阅回收（`prune_idle()`）；修复共享 Markdown 渲染器占位符注入、`__init__` 误加粗与代码块分片越界。
+  - **微信 iLink 协议韧性**：`-14` 出站保留为 `pending_refresh` 并配 `10s→300s` 指数退避冷却与恢复即刷；`getUpdates` 读超时不再误清告警；修复 HTTP `408`/`429` 分类与严格 206 `Content-Range` 校验；补齐按账号公平扫表、分用户引用缓存隔离与微信侧空闲自动休眠。
+  - **只读运维与打包对齐**：`muse_doctor.py` 与 `tg_muse_ondemand_gateway.py --check` 改为严格只读，修复 `open_turns` SQL 与自定义 `telegram_api_base` 路由，`voice_entry` 改为默认关闭的显式开关 `enable_voice_entry`，对齐 systemd 模板/Docker 非 root UID `10001`/`.gitignore`，自动化测试扩展至 **370 项**（CI 与 CodeQL 全绿）。
+
 ## v3.4.0 · 2026-12-17
 
 ### English
