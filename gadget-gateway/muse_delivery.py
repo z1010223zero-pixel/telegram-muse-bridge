@@ -88,6 +88,8 @@ ACTIVITY_CODES = frozenset(
 TERMINAL_TASK_STATUSES = frozenset(("completed", "failed", "errored", "cancelled", "canceled"))
 STATUS_EVENTS = ("agent.status", "task.status")
 APPROVAL_EVENTS = ("approvals.snapshot",)
+PRESENTATION_EVENTS = ("delta.presentation",)
+RENDERABLE_PRESENTATION_KINDS = frozenset(("external_link", "file_link", "download_link", "link"))
 MESSAGE_EVENTS = (
     "delta.message_start",
     "delta.text_append",
@@ -105,9 +107,9 @@ MAX_REPLIES_PER_TURN = 32
 # asyncio's default 64 KiB readline limit would drop a large NDJSON event and
 # tear down the subscription (recorded as an unrecoverable gap).
 MAX_SOCKET_LINE = 4 * 1024 * 1024
-# message.user / message.assistant rows are numbered in the chat's own sequence,
-# separate from live status/delta events (mirrors musegadget _ReplyReader).
-ROW_EVENTS = ("message.user", "message.assistant")
+# message.user / message.assistant / delta.presentation rows share the chat's
+# row sequence space, separate from live status/delta events.
+ROW_EVENTS = ("message.user", "message.assistant", "delta.presentation")
 
 _CONTROL_CHARACTERS = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\ud800-\udfff]")
 # Meta Muse embeds internal web UI card placeholders like [[hatch_widget:widget-...]]
@@ -293,6 +295,8 @@ class TurnView:
             return self._status(name, payload)
         if name in APPROVAL_EVENTS:
             return self._approval_snapshot(payload)
+        if name in PRESENTATION_EVENTS:
+            return self._presentation(event, payload)
         if name in MESSAGE_EVENTS:
             return self._message(name, event, payload)
         return []
@@ -440,6 +444,55 @@ class TurnView:
             streamed = _cap_utf8_bytes(streamed, MAX_REPLY_BYTES)
 
         reply = Reply(message_id, text, streamed, done, bound)
+        self.replies[message_id] = reply
+        self.seen_message_ids.add(message_id)
+        self.last_activity = time.monotonic()
+        self.changed.set()
+        return [("reply", reply)]
+
+    def _presentation(self, event: dict, payload: dict) -> list[tuple]:
+        """Convert renderable Muse presentation cards (e.g. external_link) into plain replies."""
+        kind = str(payload.get("kind") or "").strip().lower()
+        if kind not in RENDERABLE_PRESENTATION_KINDS:
+            return []
+        message_id = payload.get("message_id") or event.get("message_id") or payload.get("id")
+        if not isinstance(message_id, str) or not message_id:
+            return []
+        parent = payload.get("reply_to_message_id") or payload.get("parent_message_id")
+        if parent and not self._linked(parent):
+            return []
+        if message_id not in self.replies:
+            if parent is None and not self.only_turn_on_session:
+                return []
+            if len(self.replies) >= MAX_REPLIES_PER_TURN:
+                return []
+        data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+        url = str(data.get("url") or "").strip()
+        if url and not (url.startswith("https://") or url.startswith("http://")):
+            url = ""
+        raw_text = str(
+            payload.get("display_text")
+            or payload.get("fallback_text")
+            or data.get("fallback_text")
+            or ""
+        ).strip()
+        raw_text = strip_controls(raw_text)
+        label = ""
+        if raw_text:
+            m = re.fullmatch(r"\[([^\]]+)\]\((https?://[^)\s]+)\)", raw_text)
+            if m:
+                label = m.group(1).strip()
+                url = url or m.group(2).strip()
+        if url:
+            text = f"📎 {label}\n{url}" if label else f"🔗 {url}"
+        elif raw_text:
+            text = raw_text
+        else:
+            return []
+        if len(text.encode("utf-8")) > MAX_REPLY_BYTES:
+            text = _cap_utf8_bytes(text, MAX_REPLY_BYTES)
+        bound = (parent in self.user_ids or parent in self.replies) if parent else True
+        reply = Reply(message_id, text, text, True, bound)
         self.replies[message_id] = reply
         self.seen_message_ids.add(message_id)
         self.last_activity = time.monotonic()
@@ -1127,6 +1180,36 @@ class TaskStore:
         with self._lock:
             rows = self._db.execute(sql, args).fetchall()
         return [dict(r) for r in rows]
+
+    def list_stale_native_approval_cards(self, account: str) -> list[dict[str, Any]]:
+        """List terminal native approvals whose Telegram inline card has not been updated/closed yet."""
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT * FROM approval_requests WHERE account=?"
+                " AND card_chat_id IS NOT NULL AND card_message_id IS NOT NULL"
+                " AND state IN (?, ?, ?)"
+                " AND COALESCE(dispatch_state, '') != 'card_closed'"
+                " ORDER BY updated_at ASC LIMIT 20",
+                (
+                    account,
+                    STATE_APPROVAL_CONFIRMED,
+                    STATE_APPROVAL_DENIED,
+                    STATE_APPROVAL_EXPIRED,
+                ),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def mark_native_approval_card_closed(
+        self, account: str, native_approval_id: str
+    ) -> bool:
+        """Mark a resolved approval's Telegram card as edited/buttons cleared."""
+        with self._lock, self._db:
+            cur = self._db.execute(
+                "UPDATE approval_requests SET dispatch_state='card_closed', updated_at=?"
+                " WHERE account=? AND native_approval_id=?",
+                (time.time(), account, native_approval_id),
+            )
+            return cur.rowcount == 1
 
     def claim_native_approval_decision_by_id(
         self,
