@@ -149,7 +149,7 @@ class OutboundDeliveryManagerTests(unittest.IsolatedAsyncioTestCase):
         def uncertain_first(request: httpx.Request) -> httpx.Response:
             self.requests.append(json.loads(request.content))
             if len(self.requests) == 1:
-                return httpx.Response(200, json={})
+                return httpx.Response(200, json={"message_id": "unconfirmed"})
             return httpx.Response(200, json={"ret": 0})
 
         manager = self.make_manager(uncertain_first)
@@ -202,7 +202,7 @@ class OutboundDeliveryManagerTests(unittest.IsolatedAsyncioTestCase):
 
         def uncertain_handler(request: httpx.Request) -> httpx.Response:
             self.requests.append(json.loads(request.content))
-            return httpx.Response(200, json={})
+            return httpx.Response(200, json={"message_id": "unconfirmed"})
 
         manager = self.make_manager(uncertain_handler)
         notifier = WeChatNotifier(

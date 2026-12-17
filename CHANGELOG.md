@@ -1,5 +1,35 @@
 # Telegram Muse Bridge Plus
 
+## v3.5.0 · 2026-12-17
+
+### English
+
+- **Cross-Channel Native Approvals & In-Place Card Sync (PR #33, PR #35, PR #36)**:
+  - Added WeChat owner commands `/approvals`, `/approve [short_code]`, and `/deny [short_code]` backed by shared SQLite atomic CAS (`claim_native_approval_decision_by_id`), `LEASE_APPROVAL_PENDING`, strict server `remote_status` confirmation, and payment inline-Allow blocking.
+  - Added automatic cross-channel Telegram interactive approval cards (`_native_approval_card_loop`): pending approvals originated on WeChat or observed from idle/startup `approvals.snapshot` automatically push inline button cards to the allowlisted Telegram admin DM within 5s, and automatically edit cards in-place (`card_closed`, clearing buttons) once decided on WeChat, Telegram, or Muse App/Web.
+  - Aligned `cmd_decide_approval` with live Meta Muse sentinel protocol: skipped empty/zero payment schema placeholders (`payment_revision: 0`), preflighted against `GET /approvals` for exact `request_hash` consistency, and mapped Muse's advertised `"deny"` wire option.
+- **WeChat Multimodal Vision, `/screen` & Live UX Polish (PR #32, PR #37, PR #38, PR #39)**:
+  - Added WeChat `/screen [task_id]` cloud browser screenshot command (`enable_browser_screenshots`, default `false`) reusing `LEASE_BROWSER_SESSION`, `ArtifactStore`, and encrypted CDN `publish_image`.
+  - Enabled owner 1-on-1 DM fallback to Muse's VM-wide `"default"` browser pool across both WeChat `/screen` and Telegram `/screen` / `/watch` (preserving strict group & side-chat isolation) with human-readable domain + status task selection.
+  - Passed direct & quoted WeChat images as native multimodal vision inputs to Muse, sniffed real image/PDF file extensions, silenced noisy status bubbles by default (`emit_status_messages=false`), stripped internal `[[hatch_widget:...]]` placeholders, and recognized Tencent iLink proto3 HTTP 200 `{}` delivery confirmations across both text and media sends.
+- **Real-World Stream Reliability & Link Presentation Cards (PR #34, PR #36)**:
+  - Handled transparent upstream WebSocket reconnect `seq` resets in `ChatSubscription`, guarded `TurnView.complete()` against prematurely settling empty turns before `task_finished`, bypassed `seq_floor` for idempotent `approvals.snapshot` frames, and rendered Muse `delta.presentation` (`external_link`) download cards as clickable links on both WeChat and Telegram.
+  - Expanded automated offline test suite to **386 tests** (all green on CI + CodeQL).
+
+### 中文
+
+- **微信 + Telegram 双向原生审批与跨通道卡片自动收口（PR #33、PR #35、PR #36）**：
+  - 微信侧新增 `/approvals`、`/approve [短码]`、`/deny [短码]` 命令，复用共享 SQLite 原子 CAS、`LEASE_APPROVAL_PENDING` 租约、服务端 `remote_status` 终态确认与支付护栏。
+  - Telegram 网关新增 5 秒跨通道审批同步循环：微信对话或空闲/启动快照中出现的待审批自动向管理员 Telegram 私聊推送交互卡片；无论在微信、Telegram 还是 Muse 官方端处理完毕，Telegram 旧卡片都会自动原地更新为终态并撤掉按钮（`card_closed`），同时清理只读提示矛盾文案。
+  - 实机对齐 Meta Muse sentinel 审批协议：跳过 `payment_revision: 0` 等空/零占位字段误报、提交前改查 `GET /approvals` 保证 `request_hash` 完全一致，并自动适配 Muse 下发的 `"deny"` 拒绝动作。
+- **微信多模态看图、`/screen` 浏览器截图与真机体验打磨（PR #32、PR #37、PR #38、PR #39）**：
+  - 新增微信 `/screen [task_id]` 云端浏览器截图命令（默认关闭 `enable_browser_screenshots=false`），完整复用共享浏览器租约、`ArtifactStore` 与加密图传。
+  - 同步优化微信 `/screen` 与 Telegram 私聊侧会话 `/screen` / `/watch`：仅限 1 对 1 主人私聊自动兼容 Muse VM 级 `"default"` 浏览器池（群聊及不同侧会话 UUID 之间继续严格隔离），多任务提示附带域名与状态。
+  - 支持将微信直发/引用图片作为原生视觉输入传给 Muse、按文件头识别真实后缀、默认静默进度状态气泡（`emit_status_messages=false`）、清理 `[[hatch_widget:...]]` 内部标签，并修复腾讯 iLink proto3 空 JSON `{}` 返回被误判为 `uncertain` 的问题（覆盖文本与图片/媒体发送）。
+- **实时流重连容错与公开链接卡渲染（PR #34、PR #36）**：
+  - 修复 `musegadget` 上游重连导致 `seq` 回绕丢回复、修复 `TurnView.complete()` 空回复误判提前结束、`approvals.snapshot` 绕过历史 `seq_floor`，并接入 Muse `delta.presentation`（`external_link`）事件，在微信与 Telegram 自动展示可点击公开文件下载链接。
+  - 自动化离线测试扩展至 **386 项**（CI 与 CodeQL 全绿）。
+
 ## v3.4.1 · 2026-12-17
 
 ### English

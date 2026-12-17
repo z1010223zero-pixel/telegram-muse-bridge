@@ -759,6 +759,15 @@ class WeChatMediaManager:
                 reason="server omitted delivery status",
             )
         if ret is None and errcode is None:
+            # Proto3 JSON serialization omits default zero fields (ret=0, errcode=0),
+            # so Tencent iLink HTTP 200 `{}` confirms media delivery.
+            if value == {}:
+                return SendResult(
+                    SendStatus.DELIVERED,
+                    client_id,
+                    ret=0,
+                    errcode=0,
+                )
             return SendResult(
                 SendStatus.UNCERTAIN,
                 client_id,
