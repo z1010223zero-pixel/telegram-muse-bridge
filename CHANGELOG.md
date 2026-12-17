@@ -1,5 +1,40 @@
 # Telegram Muse Bridge Plus
 
+## v3.4.0 · 2026-12-17
+
+### English
+
+- **Phase 3 Review Hardening (PR #11)**:
+  - Strict `/screen` task/session matching (`select_preview_candidates`: returns `task_not_found` / `ambiguous_browser_tasks` instead of falling back to another task's screenshot, and registers artifacts under the authoritative `task_session_id`).
+  - Strict native approval confirmation (`classify_decide_response` + pre-submit `GET /approvals/{id}` verification of `pending`, `expected_request_hash`, and payment guardrail).
+  - Full shared SQLite WAL lease coverage: `/screen` holds `LEASE_BROWSER_SESSION`; `/approvals` and approval submissions hold `LEASE_APPROVAL_PENDING`.
+  - Recoverable approval card delivery (`card_pending` → `card_sent` / `card_failed`, rotating callback tokens safely on retry).
+  - Decoupled optional Web Control venv (`gadget-gateway/requirements-web-control.txt`), removing cross-channel venv path coupling.
+- **Telegram Native Command Menu & Community Standards (PR #12)**:
+  - Automatic startup `setMyCommands` registration per Telegram account (7 base commands + `/approvals` & `/screen` only when enabled).
+  - Added `CODE_OF_CONDUCT.md`, `.github/dependabot.yml` (`increase-if-necessary` for pip), and enabled CodeQL, Dependabot alerts, Private Vulnerability Reporting, and Discussions.
+- **WeChat iLink Protocol & UX Upgrades (PR #20)**:
+  - QR login `--show-qr-url`, private `0600` `--qr-out`, `--qr-ascii` terminal Unicode QR rendering, and `--max-qr-refreshes` auto-refresh within the original deadline.
+  - Inbound voice transcription (`voice_item.text`), private `0600` local quote cache (`quote_cache.py`) for `ref_msg` restoration, live typing indicator lifecycle (`start_typing` / 25s refresh / `stop_typing`), HTTP `Range` (`206`) resumable CDN downloads, outbound image (`type=2`) & video (`type=5`) delivery, idle-reset burst merging, and `-14` stale grace window + closed-loop `SessionAlertTracker`.
+- **v3.3 `AGENTS.md`, Docker Compose & Repo Hygiene (PR #21)**:
+  - Rewrote `AGENTS.md` for v3.3 (Mode 1 + Mode 2/3), added non-root `Dockerfile` & `docker-compose.yml`, archived `README_EN.md` → `docs/MODE1_IN_VM_GUIDE.md`, removed obsolete root artifacts, and documented protocol boundaries transparently.
+- **Unified Ops Diagnostics CLI (PR #22)**:
+  - Added `gadget-gateway/muse_doctor.py` (`preflight`, `health [--offline]`, `stats`, `smoke-test [--no-send]`) with standard `0/1/2` exit codes, `--json` output, read-only SQLite inspection, and zero secret printing.
+- **Live Verification**: 330+ offline automated tests pass on CI + CodeQL clean; live production verified on both Telegram (`@djcoffee_bot`, `@z1010223outlook_bot`) and WeChat (`wechat-muse-bridge.service` QR-logged in & active, `muse_doctor.py preflight` and `health` exit `0`).
+
+### 中文
+
+- **Phase 3 深度审查加固（PR #11）**：
+  - `/screen` 严格按任务/会话匹配（不匹配直接报错 `task_not_found` / `ambiguous_browser_tasks`，绝不回退到其他任务截图，按权威 `task_session_id` 登记工件）。
+  - 原生审批提交前先重新拉取远端审批核对 `pending`、`request_hash` 与支付阻断，且必须收到明确终态字段才确认 `APPROVAL_CONFIRMED`。
+  - `/screen` 纳入 `LEASE_BROWSER_SESSION`、`/approvals` 与审批提交纳入 `LEASE_APPROVAL_PENDING` 跨进程租约，彻底消除与自动休眠竞态。
+  - 审批卡片投递失败可恢复（`card_pending` → `card_sent`/`card_failed`）；解耦独立 `requirements-web-control.txt`。
+- **Telegram 原生 `/` 命令菜单与社区规范（PR #12）**：启动时按账号权限自动调用 `setMyCommands` 同步命令菜单；补齐 `CODE_OF_CONDUCT.md`、`dependabot.yml` 并开启 CodeQL / Dependabot / 漏洞私密上报 / Discussions。
+- **微信 iLink 协议与体验升级（PR #20）**：扫码支持 `--show-qr-url` / `--qr-out`（`0600`）/ `--qr-ascii` 终端二维码与 `--max-qr-refreshes` 自动刷新；新增语音转写接收（`voice_item.text`）、本地 `0600` 引用缓存（`ref_msg`）、“正在输入”状态全生命周期、HTTP `Range` (206) 断点续传、图片/视频出站、空闲窗连发合并与 `-14` 宽限告警闭环。
+- **新版 `AGENTS.md`、Docker 一键部署与仓库清理（PR #21）**：重写 `AGENTS.md` 至 v3.3，新增非 root `Dockerfile` / `docker-compose.yml`，清理根目录旧文件并补充已知协议边界透明说明。
+- **统一运维诊断 CLI（PR #22）**：新增 `gadget-gateway/muse_doctor.py`（`preflight` / `health` / `stats` / `smoke-test`，标准 `0/1/2` 监控退出码，只读检查 SQLite，绝不泄露密钥）。
+- **真机验收**：CI 330+ 项单测与 CodeQL 全绿；生产环境 Telegram + 微信双通道全部上线，`muse_doctor.py preflight` 与 `health` 均返回 `OK (exit=0)`。
+
 ## v3.3.0 · 2026-12-17
 
 ### English
