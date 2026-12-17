@@ -57,7 +57,7 @@ class OutboundDeliveryManager:
         context_accounts: Mapping[str, str],
         media_managers: Mapping[str, WeChatMediaManager] | None = None,
         allowed_upload_roots: Mapping[str, Iterable[str | os.PathLike[str]]] | None = None,
-        on_delivered: Callable[[str, str, str, str], None] | None = None,
+        on_delivered: Callable[[str, str, str, str, str], None] | None = None,
     ) -> None:
         self.store = store
         self.clients = dict(clients)
@@ -81,7 +81,10 @@ class OutboundDeliveryManager:
         muse_msg_id: str | None,
         idempotency_key: str,
     ) -> bool:
-        for index, chunk in enumerate(split_wechat_text(text)):
+        chunks = split_wechat_text(text)
+        if not chunks:
+            return True
+        for index, chunk in enumerate(chunks):
             chunk_key = f"{idempotency_key}:{index}:{_stable_hash(chunk)}"
             self.store.record_outbound_delivery(
                 channel="wechat",
@@ -97,6 +100,28 @@ class OutboundDeliveryManager:
                 "wechat", account, destination, chunk_key, index
             )
             if row is None or not await self.attempt(row):
+                # If chunk stalled on recoverable pending_refresh, enqueue remaining chunks
+                # as pending_refresh so they are delivered in order once the token refreshes.
+                # For uncertain/rejected, stop immediately so later chunks never send out of order.
+                latest = self.store.get_outbound_delivery(
+                    "wechat", account, destination, chunk_key, index
+                )
+                if latest is not None and latest.get("status") == DeliveryStatus.PENDING_REFRESH.value:
+                    for rem_idx in range(index + 1, len(chunks)):
+                        rem_chunk = chunks[rem_idx]
+                        rem_key = f"{idempotency_key}:{rem_idx}:{_stable_hash(rem_chunk)}"
+                        self.store.record_outbound_delivery(
+                            channel="wechat",
+                            account=account,
+                            destination=destination,
+                            muse_msg_id=muse_msg_id,
+                            turn_id=turn_id,
+                            idempotency_key=rem_key,
+                            chunk_index=rem_idx,
+                            status=DeliveryStatus.PENDING_REFRESH,
+                            last_error="waiting for earlier chunk refresh",
+                            payload_text=rem_chunk,
+                        )
                 return False
         return True
 
@@ -329,6 +354,7 @@ class OutboundDeliveryManager:
                 try:
                     self.on_delivered(
                         context_account,
+                        destination,
                         str(result.message_id),
                         str(current.get("payload_text") or ""),
                         str(current.get("payload_kind") or "text"),

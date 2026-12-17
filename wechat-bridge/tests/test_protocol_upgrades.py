@@ -413,9 +413,13 @@ class SessionAlertAndServiceIntegrationTests(unittest.IsolatedAsyncioTestCase):
             service.initialize()
             runtime = service.runtimes["muse-alice"]
             try:
-                # Seed quote cache with prior bot reply
+                # Seed quote cache with prior bot reply scoped to owner-1
                 service.quote_cache.record(
-                    "alice", "bot-msg-1", text="明天上午 10 点开会", sender="bot"
+                    "alice", "bot-msg-1", user_id="owner-1", text="明天上午 10 点开会", sender="bot"
+                )
+                # Another user must NOT see owner-1's quoted message
+                self.assertIsNone(
+                    service.quote_cache.resolve("alice", {"msg_id": "bot-msg-1"}, user_id="other-user")
                 )
                 service.context_tokens.set("alice", "owner-1", "ctx-1")
 

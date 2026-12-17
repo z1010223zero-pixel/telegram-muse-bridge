@@ -107,6 +107,10 @@ def _safe_segment(raw: str, *, field_name: str, max_len: int = 96) -> str:
     if not cleaned:
         # Preserve determinism for non-ASCII account names (e.g. "多吉咖啡")
         cleaned = "id_" + hashlib.sha256(value.encode("utf-8")).hexdigest()[:16]
+    elif cleaned != value:
+        # Avoid collisions when stripping non-ASCII characters (e.g. "多吉1" vs "测试1")
+        suffix = "_" + hashlib.sha256(value.encode("utf-8")).hexdigest()[:12]
+        cleaned = cleaned[: max(1, max_len - len(suffix))] + suffix
     return cleaned[:max_len]
 
 

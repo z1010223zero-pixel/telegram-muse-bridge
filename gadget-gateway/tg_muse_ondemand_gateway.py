@@ -101,7 +101,7 @@ DEFAULT_INBOX_DIR = "/var/lib/tg-muse-inbox"
 DEFAULT_INBOX_RETENTION_SEC = 86400
 DEFAULT_TELEGRAM_API_HOSTS = frozenset({"api.telegram.org"})
 _TG_BOT_URL_TOKEN_RE = re.compile(r"(/bot)([^/\s?#]+)")
-_TG_BOT_TOKEN_RE = re.compile(r"\b\d{6,15}:[A-Za-z0-9_-]{20,}\b")
+_TG_BOT_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])\d{6,15}:[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])")
 _HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 
 
@@ -1391,36 +1391,42 @@ class AccountRuntime:
     def start_new_session(self, chat_id: int, thread_id: int | None) -> str:
         key = self._chat_key(chat_id, thread_id)
         prev = self._session_pref(key)
-        epoch = int(prev.get("epoch", 0)) + 1
+        high = max(int(prev.get("max_epoch", 0)), int(prev.get("epoch", 0)))
+        epoch = high + 1
         prev["created"][str(epoch)] = time.time()
         prev["mode"] = "side"
         prev["epoch"] = epoch
+        prev["max_epoch"] = epoch
         self.chat_sessions[key] = prev
         return make_session_id(chat_id, thread_id, epoch)
 
     def select_session(self, chat_id: int, thread_id: int | None, epoch: int) -> str | None:
         key = self._chat_key(chat_id, thread_id)
         prev = self._session_pref(key)
-        if epoch < 1 or epoch > int(prev.get("epoch", 0)):
+        high = max(int(prev.get("max_epoch", 0)), int(prev.get("epoch", 0)))
+        if epoch < 1 or epoch > high:
             return None
         prev["mode"] = "side"
         prev["epoch"] = epoch
+        prev["max_epoch"] = high
         self.chat_sessions[key] = prev
         return make_session_id(chat_id, thread_id, epoch)
 
     def rename_session(self, chat_id: int, thread_id: int | None, epoch: int, label: str) -> bool:
         key = self._chat_key(chat_id, thread_id)
         prev = self._session_pref(key)
-        if epoch < 1 or epoch > int(prev.get("epoch", 0)):
+        high = max(int(prev.get("max_epoch", 0)), int(prev.get("epoch", 0)))
+        if epoch < 1 or epoch > high:
             return False
         prev["labels"][str(epoch)] = label[:40]
+        prev["max_epoch"] = high
         self.chat_sessions[key] = prev
         return True
 
     def list_sessions(self, chat_id: int, thread_id: int | None) -> tuple[list[dict[str, Any]], str, int]:
         key = self._chat_key(chat_id, thread_id)
         prev = self._session_pref(key)
-        total = int(prev.get("epoch", 0))
+        total = max(int(prev.get("max_epoch", 0)), int(prev.get("epoch", 0)))
         mode = prev.get("mode") or ("side" if self.cfg.use_side_chat else "main")
         current = int(prev.get("epoch", 0)) if mode == "side" else 0
         items: list[dict[str, Any]] = []
@@ -3890,6 +3896,7 @@ class Gateway:
                 backoff = min(backoff * 2, 30.0)
 
     async def _idle_watchdog(self) -> None:
+        last_maintenance = 0.0
         while not self.stop_event.is_set():
             try:
                 await asyncio.wait_for(self.stop_event.wait(), timeout=self.cfg.watchdog_interval_sec)
@@ -3897,6 +3904,16 @@ class Gateway:
             except asyncio.TimeoutError:
                 pass
             now = time.monotonic()
+            if now - last_maintenance >= 300.0:
+                last_maintenance = now
+                try:
+                    self.artifact_store.cleanup_expired()
+                except Exception:
+                    log.debug("artifact cleanup error (ignored)", exc_info=True)
+                try:
+                    self.store.recover_stuck_native_approvals()
+                except Exception:
+                    log.debug("approval recovery error (ignored)", exc_info=True)
             for rt in self.runtimes:
                 if rt.in_flight > 0:
                     continue
@@ -4345,7 +4362,10 @@ def main() -> int:
 
     cfg = load_config(args.config)
     redactor = TokenRedactingFilter(acc.bot_token for acc in cfg.accounts)
-    logging.getLogger().addFilter(redactor)
+    root_logger = logging.getLogger()
+    root_logger.addFilter(redactor)
+    for handler in root_logger.handlers:
+        handler.addFilter(redactor)
     log.addFilter(redactor)
     gw = Gateway(cfg)
 

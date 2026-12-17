@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import re
+import signal
 from pathlib import Path
 from typing import Any
 
@@ -138,16 +139,22 @@ async def _run_worker(
     finally:
         if proc.returncode is None:
             try:
-                proc.terminate()
-            except ProcessLookupError:
-                pass
+                os.killpg(proc.pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError, OSError):
+                try:
+                    proc.terminate()
+                except ProcessLookupError:
+                    pass
             try:
                 await asyncio.wait_for(proc.wait(), timeout=5.0)
             except asyncio.TimeoutError:
                 try:
-                    proc.kill()
-                except ProcessLookupError:
-                    pass
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
                 await proc.wait()
 
 

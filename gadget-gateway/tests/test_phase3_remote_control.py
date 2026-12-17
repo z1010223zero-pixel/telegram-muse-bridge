@@ -149,9 +149,12 @@ class NativeApprovalStateMachineTest(unittest.TestCase):
                     now=now,
                 )
                 assert tok_exp is not None
+                store.bind_native_approval_card(
+                    account="duoji", native_approval_id="apr_exp", chat_id=100, thread_id=None, message_id=901
+                )
                 _, st_exp = store.claim_native_approval_decision(
                     account="duoji", callback_token=tok_exp, chat_id=100, thread_id=None,
-                    message_id=None, decision="allow_once", actor_id=7, now=now + 20.0,
+                    message_id=901, decision="allow_once", actor_id=7, now=now + 20.0,
                 )
                 self.assertEqual(st_exp, "expired")
                 self.assertEqual(store.get_native_approval("duoji", "apr_exp")["state"], STATE_APPROVAL_EXPIRED)
@@ -181,17 +184,20 @@ class NativeApprovalStateMachineTest(unittest.TestCase):
                 self.assertEqual(len(buttons), 1)
                 self.assertTrue(buttons[0]["callback_data"].endswith(":d"))
 
+                store.bind_native_approval_card(
+                    account="duoji", native_approval_id="apr_pay", chat_id=1, thread_id=None, message_id=902
+                )
                 # Even a forged :a tap is rejected at the DB gate
                 _, st = store.claim_native_approval_decision(
                     account="duoji", callback_token=tok, chat_id=1, thread_id=None,
-                    message_id=None, decision="allow_once", actor_id=7,
+                    message_id=902, decision="allow_once", actor_id=7,
                 )
                 self.assertEqual(st, "payment_allow_blocked")
 
                 # Deny is still permitted
                 claimed, st2 = store.claim_native_approval_decision(
                     account="duoji", callback_token=tok, chat_id=1, thread_id=None,
-                    message_id=None, decision="deny_once", actor_id=7,
+                    message_id=902, decision="deny_once", actor_id=7,
                 )
                 self.assertEqual(st2, "claimed")
                 assert claimed is not None

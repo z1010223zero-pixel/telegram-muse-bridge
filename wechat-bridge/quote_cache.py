@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import tempfile
@@ -31,7 +32,7 @@ class QuoteCache:
         self.ttl_sec = max(60, int(ttl_sec))
         self.max_entries = max(1, int(max_entries))
 
-    def _path(self, account: str) -> Path:
+    def _path(self, account: str, user_id: str | None = None) -> Path:
         if (
             not account
             or account != account.strip()
@@ -40,10 +41,13 @@ class QuoteCache:
             or any(ch in account for ch in ("/", "\\", "\x00", ":"))
         ):
             raise ValueError("invalid account name for quote cache")
+        if user_id:
+            uid_hash = hashlib.sha256(str(user_id).strip().encode("utf-8")).hexdigest()[:24]
+            return self.base_dir / account / f"{uid_hash}.json"
         return self.base_dir / f"{account}.json"
 
-    def _load(self, account: str) -> dict[str, Any]:
-        path = self._path(account)
+    def _load(self, account: str, user_id: str | None = None) -> dict[str, Any]:
+        path = self._path(account, user_id)
         if not path.exists() or path.is_symlink():
             return {"by_id": {}, "svr_to_id": {}}
         try:
@@ -59,9 +63,9 @@ class QuoteCache:
             "svr_to_id": dict(svr_to_id) if isinstance(svr_to_id, dict) else {},
         }
 
-    def _save(self, account: str, cache: dict[str, Any]) -> None:
-        directory = ensure_private_directory(self.base_dir)
-        target = self._path(account)
+    def _save(self, account: str, cache: dict[str, Any], user_id: str | None = None) -> None:
+        target = self._path(account, user_id)
+        directory = ensure_private_directory(target.parent)
         if target.is_symlink():
             return
         fd, tmp = tempfile.mkstemp(prefix=".quotes-", dir=directory)
@@ -105,6 +109,7 @@ class QuoteCache:
         account: str,
         message_id: str | None,
         *,
+        user_id: str | None = None,
         text: str = "",
         kind: str = "text",
         sender: str = "user",
@@ -119,7 +124,7 @@ class QuoteCache:
         if not excerpt and not media_path:
             return
         ts = float(now if now is not None else time.time())
-        cache = self._load(account)
+        cache = self._load(account, user_id)
         entry: dict[str, Any] = {
             "text": excerpt,
             "kind": str(kind or "text"),
@@ -132,30 +137,36 @@ class QuoteCache:
         if svr_id:
             cache["svr_to_id"][str(svr_id).strip()] = mid
         self._trim(cache, ts)
-        self._save(account, cache)
+        self._save(account, cache, user_id)
 
     def learn_svr_mapping(
-        self, account: str, svr_id: str | None, message_id: str | None
+        self,
+        account: str,
+        svr_id: str | None,
+        message_id: str | None,
+        *,
+        user_id: str | None = None,
     ) -> None:
         sid = str(svr_id or "").strip()
         mid = str(message_id or "").strip()
         if not sid or not mid:
             return
-        cache = self._load(account)
+        cache = self._load(account, user_id)
         if mid in cache["by_id"] and cache["svr_to_id"].get(sid) != mid:
             cache["svr_to_id"][sid] = mid
-            self._save(account, cache)
+            self._save(account, cache, user_id)
 
     def resolve(
         self,
         account: str,
         ref_msg: Mapping[str, Any] | None,
         *,
+        user_id: str | None = None,
         now: float | None = None,
     ) -> dict[str, Any] | None:
         if not isinstance(ref_msg, Mapping) or not ref_msg:
             return None
-        cache = self._load(account)
+        cache = self._load(account, user_id)
         ts = float(now if now is not None else time.time())
         cutoff = ts - self.ttl_sec
         by_id = cache["by_id"]
@@ -167,7 +178,7 @@ class QuoteCache:
 
         if msg_id and svr_id and msg_id in by_id and svr_to_id.get(svr_id) != msg_id:
             svr_to_id[svr_id] = msg_id
-            self._save(account, cache)
+            self._save(account, cache, user_id)
 
         entry = by_id.get(msg_id) if msg_id else None
         if entry is None and svr_id:

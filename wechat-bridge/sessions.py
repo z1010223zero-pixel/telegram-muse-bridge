@@ -149,10 +149,12 @@ class WeChatSessionStore:
             cached = self._cached_command(chat, event_id, "new")
             if cached is not None:
                 return int(cached["epoch"]), str(cached["session_id"])
-            epoch = int(chat.get("epoch", 0)) + 1
+            high = max(int(chat.get("max_epoch", 0)), int(chat.get("epoch", 0)))
+            epoch = high + 1
             if epoch > MAX_SESSIONS_PER_CHAT:
                 raise SessionLimitError(f"at most {MAX_SESSIONS_PER_CHAT} sessions are retained")
             chat["epoch"] = epoch
+            chat["max_epoch"] = epoch
             chat["mode"] = "side"
             chat["created"][str(epoch)] = time.time()
             session_id = self._session_id(account, external_chat_id, epoch)
@@ -170,9 +172,11 @@ class WeChatSessionStore:
             cached = self._cached_command(chat, event_id, "use")
             if cached is not None:
                 return cached
-            if epoch < 1 or epoch > int(chat.get("epoch", 0)):
+            high = max(int(chat.get("max_epoch", 0)), int(chat.get("epoch", 0)))
+            if epoch < 1 or epoch > high:
                 return None
             chat["epoch"] = epoch
+            chat["max_epoch"] = high
             chat["mode"] = "side"
             session_id = self._session_id(account, external_chat_id, epoch)
             self._cache_command(chat, event_id, "use", session_id)
@@ -188,8 +192,10 @@ class WeChatSessionStore:
             cached = self._cached_command(chat, event_id, "rename")
             if cached is not None:
                 return bool(cached)
-            if epoch < 1 or epoch > int(chat.get("epoch", 0)):
+            high = max(int(chat.get("max_epoch", 0)), int(chat.get("epoch", 0)))
+            if epoch < 1 or epoch > high:
                 return False
+            chat["max_epoch"] = high
             chat["labels"][str(epoch)] = label.strip()[:40]
             self._cache_command(chat, event_id, "rename", True)
             self._save_locked()
@@ -198,7 +204,7 @@ class WeChatSessionStore:
     def list_sessions(self, account: str, external_chat_id: str) -> list[dict[str, Any]]:
         with self._lock:
             chat = self._chat(account, external_chat_id)
-            current = int(chat.get("epoch", 0))
+            total = max(int(chat.get("max_epoch", 0)), int(chat.get("epoch", 0)))
             return [
                 {
                     "epoch": epoch,
@@ -206,5 +212,5 @@ class WeChatSessionStore:
                     "created": chat["created"].get(str(epoch)),
                     "label": chat["labels"].get(str(epoch)),
                 }
-                for epoch in range(1, current + 1)
+                for epoch in range(1, total + 1)
             ]
