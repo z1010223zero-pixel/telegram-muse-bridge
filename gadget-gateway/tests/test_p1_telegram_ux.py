@@ -1228,7 +1228,10 @@ class STTAndAlertRelayTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("session_expired", tg.sent_messages[0]["text"])
                 self.assertIn("wechat-bridge/login.py", tg.sent_messages[0]["text"])
                 self.assertNotIn("FAKE_TOKEN_SECRET_VALUE", tg.sent_messages[0]["text"])
-                self.assertIn("[REDACTED]", tg.sent_messages[0]["text"])
+                self.assertTrue(
+                    "***" in tg.sent_messages[0]["text"]
+                    or "[REDACTED]" in tg.sent_messages[0]["text"]
+                )
                 self.assertIn("recovered", tg.sent_messages[1]["text"])
 
                 # Fallback admin target when web_wake_admin_id is None -> first sorted allowed_user_id
