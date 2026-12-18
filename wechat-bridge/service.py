@@ -1469,6 +1469,15 @@ class WeChatService:
             return await _fallback(f"拉取失败：{type(exc).__name__}")
         if raw is None or not isinstance(raw, (bytes, bytearray)):
             code = str((meta or {}).get("code") or "unavailable")
+            log.warning(
+                "[%s] WeChat cloud media fetch unavailable (file=%s code=%s error_type=%s bytes=%s attempts=%s)",
+                runtime.cfg.muse_account,
+                attachment.filename,
+                code,
+                str((meta or {}).get("error_type") or "-"),
+                (meta or {}).get("bytes_received", "-"),
+                (meta or {}).get("attempts", "-"),
+            )
             reason_map = {
                 "vm_sleeping": "Muse VM 当前休眠",
                 "file_too_large": "文件超过直传大小上限",

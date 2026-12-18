@@ -2213,6 +2213,18 @@ class Gateway:
 
         if raw is None:
             code = str((meta or {}).get("code") or "unavailable")
+            err_type = str((meta or {}).get("error_type") or "")
+            got_bytes = (meta or {}).get("bytes_received")
+            attempts = (meta or {}).get("attempts")
+            log.warning(
+                "[%s] Telegram cloud media fetch unavailable (file=%s code=%s error_type=%s bytes=%s attempts=%s)",
+                rt.cfg.name,
+                att.filename,
+                code,
+                err_type or "-",
+                got_bytes if got_bytes is not None else "-",
+                attempts if attempts is not None else "-",
+            )
             await rt.tg.send_message(
                 chat_id,
                 format_media_fallback_notice(att, reason=code),

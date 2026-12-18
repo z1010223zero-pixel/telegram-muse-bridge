@@ -577,14 +577,81 @@ def _is_transport_drop(exc: BaseException, runner: Any) -> bool:
     return False
 
 
-async def _stream_binary_media(session: Any, path: str, *, max_bytes: int = DEFAULT_MAX_ARTIFACT_BYTES) -> tuple[int, bytes]:
+DEFAULT_STREAM_STALL_TIMEOUT_SEC = 15.0
+DEFAULT_WORKSPACE_STREAM_RETRIES = 3
+_CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.IGNORECASE)
+
+
+def _extract_stream_headers(stream: Any) -> dict[str, str]:
+    raw_headers = getattr(stream, "headers", None)
+    out: dict[str, str] = {}
+    if isinstance(raw_headers, dict):
+        for k, v in raw_headers.items():
+            out[str(k).strip().lower()] = str(v).strip()
+        return out
+    if raw_headers:
+        for item in raw_headers:
+            k = getattr(item, "key", None)
+            v = getattr(item, "value", None)
+            if k is None and isinstance(item, (tuple, list)) and len(item) >= 2:
+                k, v = item[0], item[1]
+            if k is not None and v is not None:
+                out[str(k).strip().lower()] = str(v).strip()
+    return out
+
+
+def _parse_content_range(value: str) -> tuple[int, int, int | None] | None:
+    m = _CONTENT_RANGE_RE.fullmatch(str(value or "").strip())
+    if not m:
+        return None
+    start = int(m.group(1))
+    end = int(m.group(2))
+    total = None if m.group(3) == "*" else int(m.group(3))
+    if end < start:
+        return None
+    if total is not None and end >= total:
+        return None
+    return start, end, total
+
+
+def _make_noise_header(key: str, value: str) -> Any:
+    try:
+        from musegadget.noise.envelope import Header
+
+        return Header(key, value)
+    except Exception:
+        return (key, value)
+
+
+def _safe_etag(value: str | None) -> str | None:
+    if not value:
+        return None
+    cleaned = str(value).strip()
+    if not cleaned or len(cleaned) > 256 or "\r" in cleaned or "\n" in cleaned:
+        return None
+    return cleaned
+
+
+async def _stream_binary_media(
+    session: Any,
+    path: str,
+    *,
+    max_bytes: int = DEFAULT_MAX_ARTIFACT_BYTES,
+    stall_timeout_sec: float = DEFAULT_STREAM_STALL_TIMEOUT_SEC,
+) -> tuple[int, bytes]:
     chunks: list[bytes] = []
     total = 0
+    stall_to = max(1.0, float(stall_timeout_sec))
     async with session.stream_http("GET", path, max_buffer_bytes=max_bytes + 4096) as stream:
         status = int(getattr(stream, "status", 0) or 0)
         if status != 200:
             return status, b""
-        async for chunk in stream:
+        aiter = stream.__aiter__()
+        while True:
+            try:
+                chunk = await asyncio.wait_for(aiter.__anext__(), timeout=stall_to)
+            except StopAsyncIteration:
+                break
             if not chunk:
                 continue
             total += len(chunk)
@@ -1285,42 +1352,199 @@ async def cmd_fetch_workspace_file(
     sandbox_path: str,
     *,
     max_bytes: int = DEFAULT_MAX_WORKSPACE_FILE_BYTES,
+    max_retries: int = DEFAULT_WORKSPACE_STREAM_RETRIES,
+    stall_timeout_sec: float = DEFAULT_STREAM_STALL_TIMEOUT_SEC,
 ) -> tuple[dict[str, Any], bytes]:
-    """Stream an allowlisted ``sandbox://workspace/...`` file from the Muse VM over Noise."""
+    """Stream an allowlisted ``sandbox://workspace/...`` file from the Muse VM over Noise.
+
+    Resumes transparently across transient Noise WebSocket drops or mid-stream stalls
+    using HTTP ``Range`` / ``If-Range`` (206 Partial Content) while reusing the already
+    fetched short-lived session token without re-launching Chromium.
+    """
     try:
         norm_path, encoded_http_path, filename = validate_workspace_sandbox_path(sandbox_path)
     except ValueError:
         return {"ok": False, "code": "invalid_workspace_path"}, b""
 
     cap = max(1024, min(HARD_MAX_WORKSPACE_FILE_BYTES, int(max_bytes)))
+    stall_to = max(0.05, float(stall_timeout_sec))
+    retries = max(0, min(5, int(max_retries)))
+    retry_delays = (0.5, 1.5, 3.0, 4.0, 5.0)
+
     sess_info = await _fetch_web_session(expected_sha256, need_token=True)
     if not sess_info.get("ok"):
         return sess_info, b""
     if sess_info["vm_state"] in _SLEEPING_STATES:
         return {"ok": False, "code": "vm_sleeping", "vm_state": sess_info["vm_state"]}, b""
 
-    try:
-        session, stop, runner = await _open_noise_session(
-            sess_info["vm_id"], sess_info["vm_name"], sess_info["token"]
+    buf = bytearray()
+    expected_total: int | None = None
+    etag: str | None = None
+    accepts_ranges = False
+    last_err_type = ""
+    attempts_made = 0
+    connect_failures = 0
+
+    for attempt in range(retries + 1):
+        attempts_made = attempt + 1
+        session = stop = runner = None
+        try:
+            session, stop, runner = await _open_noise_session(
+                sess_info["vm_id"], sess_info["vm_name"], sess_info["token"]
+            )
+        except (ConnectionError, TimeoutError) as exc:
+            connect_failures += 1
+            last_err_type = type(exc).__name__
+            if attempt < retries:
+                await asyncio.sleep(retry_delays[min(attempt, len(retry_delays) - 1)])
+                continue
+            if len(buf) == 0 and connect_failures == attempts_made:
+                return {"ok": False, "code": "vm_sleeping", "vm_state": sess_info["vm_state"]}, b""
+            return (
+                {
+                    "ok": False,
+                    "code": "stream_error",
+                    "error_type": last_err_type,
+                    "bytes_received": len(buf),
+                    "attempts": attempts_made,
+                },
+                b"",
+            )
+
+        retry_needed = False
+        try:
+            req_headers: list[Any] = []
+            resume_offset = 0
+            if len(buf) > 0 and accepts_ranges:
+                resume_offset = len(buf)
+                req_headers.append(_make_noise_header("Range", f"bytes={resume_offset}-"))
+                if etag:
+                    req_headers.append(_make_noise_header("If-Range", etag))
+            elif len(buf) > 0:
+                buf.clear()
+                expected_total = None
+
+            stream_kw: dict[str, Any] = {"max_buffer_bytes": cap + 4096}
+            if req_headers:
+                stream_kw["headers"] = req_headers
+
+            async with session.stream_http("GET", encoded_http_path, **stream_kw) as stream:
+                status = int(getattr(stream, "status", 0) or 0)
+                hdrs = _extract_stream_headers(stream)
+
+                if status == 404:
+                    return {"ok": False, "code": "file_not_found", "status": status}, b""
+
+                if status == 416:
+                    if expected_total is not None and len(buf) == expected_total and len(buf) > 0:
+                        break
+                    # File shrank or changed on VM; restart cleanly from byte 0
+                    buf.clear()
+                    expected_total = None
+                    etag = None
+                    accepts_ranges = False
+                    last_err_type = "RangeNotSatisfiable"
+                    retry_needed = True
+                elif status == 200:
+                    buf.clear()
+                    expected_total = None
+                    etag = _safe_etag(hdrs.get("etag"))
+                    accepts_ranges = "bytes" in hdrs.get("accept-ranges", "").lower()
+                    raw_cl = hdrs.get("content-length")
+                    if raw_cl is not None:
+                        try:
+                            cl = int(raw_cl)
+                        except ValueError:
+                            cl = -1
+                        if cl > cap:
+                            raise ArtifactError("streamed media exceeded byte limit")
+                        if cl >= 0:
+                            expected_total = cl
+                elif status == 206 and resume_offset > 0:
+                    cr = _parse_content_range(hdrs.get("content-range", ""))
+                    resp_etag = _safe_etag(hdrs.get("etag"))
+                    etag_changed = bool(etag and resp_etag and resp_etag != etag)
+                    if cr is None or cr[0] != resume_offset or etag_changed:
+                        buf.clear()
+                        expected_total = None
+                        etag = None
+                        accepts_ranges = False
+                        last_err_type = "RangeMismatch"
+                        retry_needed = True
+                    else:
+                        _start, _end, total_len = cr
+                        if total_len is not None:
+                            if total_len > cap:
+                                raise ArtifactError("streamed media exceeded byte limit")
+                            if expected_total is not None and total_len != expected_total:
+                                buf.clear()
+                                expected_total = None
+                                etag = None
+                                accepts_ranges = False
+                                last_err_type = "ContentLengthChanged"
+                                retry_needed = True
+                            else:
+                                expected_total = total_len
+                        if not retry_needed:
+                            if resp_etag:
+                                etag = resp_etag
+                            accepts_ranges = True
+                elif status == 429 or status >= 500:
+                    last_err_type = f"Http{status}"
+                    retry_needed = True
+                else:
+                    return {"ok": False, "code": f"daemon_http_{status}", "status": status}, b""
+
+                if not retry_needed:
+                    aiter = stream.__aiter__()
+                    while True:
+                        try:
+                            chunk = await asyncio.wait_for(aiter.__anext__(), timeout=stall_to)
+                        except StopAsyncIteration:
+                            break
+                        if not chunk:
+                            continue
+                        if len(buf) + len(chunk) > cap:
+                            raise ArtifactError("streamed media exceeded byte limit")
+                        buf.extend(chunk)
+
+                    if expected_total is not None and len(buf) < expected_total:
+                        last_err_type = "TruncatedStream"
+                        retry_needed = True
+                    elif expected_total is not None and len(buf) > expected_total:
+                        buf.clear()
+                        expected_total = None
+                        etag = None
+                        accepts_ranges = False
+                        last_err_type = "OversizedStream"
+                        retry_needed = True
+        except ArtifactError:
+            return {"ok": False, "code": "file_too_large", "max_bytes": cap}, b""
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            last_err_type = type(exc).__name__
+            retry_needed = True
+        finally:
+            await _close_noise_session(stop, runner)
+
+        if not retry_needed:
+            break
+        if attempt < retries:
+            await asyncio.sleep(retry_delays[min(attempt, len(retry_delays) - 1)])
+            continue
+        return (
+            {
+                "ok": False,
+                "code": "stream_error",
+                "error_type": last_err_type or "StreamError",
+                "bytes_received": len(buf),
+                "attempts": attempts_made,
+            },
+            b"",
         )
-    except (ConnectionError, TimeoutError):
-        return {"ok": False, "code": "vm_sleeping", "vm_state": sess_info["vm_state"]}, b""
 
-    try:
-        status, raw = await _stream_binary_media(session, encoded_http_path, max_bytes=cap)
-    except ArtifactError:
-        return {"ok": False, "code": "file_too_large", "max_bytes": cap}, b""
-    except asyncio.CancelledError:
-        raise
-    except Exception:
-        return {"ok": False, "code": "stream_error"}, b""
-    finally:
-        await _close_noise_session(stop, runner)
-
-    if status == 404:
-        return {"ok": False, "code": "file_not_found", "status": status}, b""
-    if status != 200:
-        return {"ok": False, "code": f"daemon_http_{status}", "status": status}, b""
+    raw = bytes(buf)
     if not raw:
         return {"ok": False, "code": "empty_file"}, b""
 
@@ -1332,6 +1556,7 @@ async def cmd_fetch_workspace_file(
             "filename": filename,
             "byte_len": len(raw),
             "sha256": digest,
+            "attempts": attempts_made,
         },
         raw,
     )

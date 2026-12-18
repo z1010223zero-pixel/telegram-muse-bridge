@@ -672,7 +672,7 @@ async def fetch_workspace_file(
     sandbox_path: str,
     *,
     max_bytes: int = DEFAULT_WORKSPACE_FILE_MAX_BYTES,
-    timeout_sec: float = 60.0,
+    timeout_sec: float = 120.0,
     worker_python: str | None = None,
     extra_pythonpath: str | None = None,
     busy_retries: int = 3,
@@ -722,7 +722,7 @@ async def _fetch_workspace_file_once(
     norm_path: str,
     *,
     max_bytes: int = DEFAULT_WORKSPACE_FILE_MAX_BYTES,
-    timeout_sec: float = 60.0,
+    timeout_sec: float = 120.0,
     worker_python: str | None = None,
     extra_pythonpath: str | None = None,
 ) -> tuple[bytes | None, dict[str, Any]]:

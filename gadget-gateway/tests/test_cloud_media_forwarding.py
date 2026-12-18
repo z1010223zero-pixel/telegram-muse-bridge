@@ -814,5 +814,238 @@ class WebControlPolicyCloudMediaTests(unittest.TestCase):
         self.assertEqual([a.name for a in wx_wc], ["wx-media"])
 
 
+class _FakeNoiseStream:
+    def __init__(
+        self,
+        *,
+        status: int = 200,
+        headers: dict[str, str] | None = None,
+        chunks: list[bytes] | None = None,
+        error_after_chunks: Exception | None = None,
+        stall_after_chunks: bool = False,
+    ) -> None:
+        self.status = status
+        self.headers = [SimpleNamespace(key=k, value=v) for k, v in (headers or {}).items()]
+        self._chunks = list(chunks or [])
+        self._error = error_after_chunks
+        self._stall = stall_after_chunks
+        self._idx = 0
+
+    async def __aenter__(self) -> "_FakeNoiseStream":
+        return self
+
+    async def __aexit__(self, *_exc) -> None:
+        return None
+
+    def __aiter__(self) -> "_FakeNoiseStream":
+        return self
+
+    async def __anext__(self) -> bytes:
+        if self._idx < len(self._chunks):
+            out = self._chunks[self._idx]
+            self._idx += 1
+            return out
+        if self._stall:
+            await asyncio.Event().wait()
+        if self._error is not None:
+            err = self._error
+            self._error = None
+            raise err
+        raise StopAsyncIteration
+
+
+class ResumableWorkspaceFileFetchTests(unittest.IsolatedAsyncioTestCase):
+    async def test_resumes_with_range_206_after_midstream_drop_and_stall(self) -> None:
+        import muse_web_control as mwc
+
+        full_payload = b"ABCD" * 2048  # 8192 bytes
+        part1 = full_payload[:3000]
+        part2 = full_payload[3000:6000]
+        part3 = full_payload[6000:]
+        recorded_headers: list[dict[str, str]] = []
+
+        # Attempt 0: 200 OK with Accept-Ranges + ETag, sends part1 then drops ConnectionError
+        # Attempt 1: 206 Partial Content with Range: bytes=3000-, sends part2 then stalls (TimeoutError)
+        # Attempt 2: 206 Partial Content with Range: bytes=6000-, sends part3 and finishes
+        attempt_streams = [
+            _FakeNoiseStream(
+                status=200,
+                headers={
+                    "Accept-Ranges": "bytes",
+                    "ETag": '"etag-v1"',
+                    "Content-Length": str(len(full_payload)),
+                },
+                chunks=[part1[:1500], part1[1500:]],
+                error_after_chunks=ConnectionError("session ended"),
+            ),
+            _FakeNoiseStream(
+                status=206,
+                headers={
+                    "Accept-Ranges": "bytes",
+                    "ETag": '"etag-v1"',
+                    "Content-Range": f"bytes 3000-{len(full_payload) - 1}/{len(full_payload)}",
+                },
+                chunks=[part2],
+                stall_after_chunks=True,
+            ),
+            _FakeNoiseStream(
+                status=206,
+                headers={
+                    "Accept-Ranges": "bytes",
+                    "ETag": '"etag-v1"',
+                    "Content-Range": f"bytes 6000-{len(full_payload) - 1}/{len(full_payload)}",
+                },
+                chunks=[part3],
+            ),
+        ]
+
+        class _FakeSession:
+            def __init__(self, stream: _FakeNoiseStream) -> None:
+                self._stream = stream
+
+            def stream_http(self, method: str, path: str, **kwargs):
+                hdrs = {}
+                for h in kwargs.get("headers") or ():
+                    k = getattr(h, "key", None) or h[0]
+                    v = getattr(h, "value", None) or h[1]
+                    hdrs[str(k).lower()] = str(v)
+                recorded_headers.append(hdrs)
+                return self._stream
+
+        open_calls = 0
+
+        async def _fake_open(_vm_id, _vm_name, _tok):
+            nonlocal open_calls
+            stream = attempt_streams[open_calls]
+            open_calls += 1
+            return _FakeSession(stream), asyncio.Event(), None
+
+        fetch_sess = AsyncMock(
+            return_value={
+                "ok": True,
+                "vm_id": "vm-1",
+                "vm_name": "vm-name",
+                "vm_state": "RUNNING",
+                "token": "short-tok",
+            }
+        )
+        with (
+            patch.object(mwc, "_fetch_web_session", fetch_sess),
+            patch.object(mwc, "_open_noise_session", side_effect=_fake_open),
+            patch.object(mwc, "_close_noise_session", new=AsyncMock()),
+            patch.object(mwc.asyncio, "sleep", new=AsyncMock()),
+        ):
+            meta, raw = await mwc.cmd_fetch_workspace_file(
+                "a" * 64,
+                "sandbox://workspace/video-projects/专治黑心老板-第1集.mp4",
+                max_bytes=1024 * 1024,
+                max_retries=3,
+                stall_timeout_sec=0.05,
+            )
+
+        self.assertTrue(meta["ok"], meta)
+        self.assertEqual(raw, full_payload)
+        self.assertEqual(meta["byte_len"], len(full_payload))
+        self.assertEqual(meta["sha256"], hashlib.sha256(full_payload).hexdigest())
+        self.assertEqual(meta["attempts"], 3)
+        # Chromium token fetched only ONCE despite 3 Noise sessions!
+        fetch_sess.assert_awaited_once()
+        self.assertEqual(recorded_headers[0], {})
+        self.assertEqual(recorded_headers[1], {"range": "bytes=3000-", "if-range": '"etag-v1"'})
+        self.assertEqual(recorded_headers[2], {"range": "bytes=6000-", "if-range": '"etag-v1"'})
+
+    async def test_truncated_stream_and_file_change_and_oversized_content_length(self) -> None:
+        import muse_web_control as mwc
+
+        v1 = b"1111" * 512  # 2048 bytes
+        v2 = b"2222" * 600  # 2400 bytes
+
+        # Case 1: Attempt 0 ends cleanly early (truncated); Attempt 1 gets 200 (file changed via If-Range) -> clean v2
+        streams_case1 = [
+            _FakeNoiseStream(
+                status=200,
+                headers={"Accept-Ranges": "bytes", "ETag": '"v1"', "Content-Length": str(len(v1))},
+                chunks=[v1[:1000]],  # premature EOF!
+            ),
+            _FakeNoiseStream(
+                status=200,
+                headers={"Accept-Ranges": "bytes", "ETag": '"v2"', "Content-Length": str(len(v2))},
+                chunks=[v2],
+            ),
+        ]
+        idx1 = 0
+
+        async def _open1(_vm_id, _vm_name, _tok):
+            nonlocal idx1
+            s = streams_case1[idx1]
+            idx1 += 1
+            return SimpleNamespace(stream_http=lambda *_a, **_kw: s), asyncio.Event(), None
+
+        sess_ok = AsyncMock(
+            return_value={"ok": True, "vm_id": "v", "vm_name": "n", "vm_state": "RUNNING", "token": "t"}
+        )
+        with (
+            patch.object(mwc, "_fetch_web_session", sess_ok),
+            patch.object(mwc, "_open_noise_session", side_effect=_open1),
+            patch.object(mwc, "_close_noise_session", new=AsyncMock()),
+            patch.object(mwc.asyncio, "sleep", new=AsyncMock()),
+        ):
+            meta, raw = await mwc.cmd_fetch_workspace_file(
+                "a" * 64, "sandbox://workspace/clip.mp4", max_bytes=1024 * 1024
+            )
+        self.assertTrue(meta["ok"])
+        self.assertEqual(raw, v2)
+
+        # Case 2: Content-Length exceeds max_bytes -> fails fast with file_too_large
+        big_stream = _FakeNoiseStream(
+            status=200,
+            headers={"Content-Length": str(50 * 1024 * 1024)},
+            chunks=[b"should-not-matter"],
+        )
+        with (
+            patch.object(mwc, "_fetch_web_session", sess_ok),
+            patch.object(
+                mwc,
+                "_open_noise_session",
+                new=AsyncMock(
+                    return_value=(SimpleNamespace(stream_http=lambda *_a, **_kw: big_stream), asyncio.Event(), None)
+                ),
+            ),
+            patch.object(mwc, "_close_noise_session", new=AsyncMock()),
+        ):
+            meta2, raw2 = await mwc.cmd_fetch_workspace_file(
+                "a" * 64, "sandbox://workspace/huge.mp4", max_bytes=4096
+            )
+        self.assertFalse(meta2["ok"])
+        self.assertEqual(meta2["code"], "file_too_large")
+        self.assertEqual(raw2, b"")
+
+        # Case 3: Exhausted retries return sanitized diagnostics (error_type, bytes_received, attempts)
+        async def _open_fail(_vm_id, _vm_name, _tok):
+            s = _FakeNoiseStream(
+                status=200,
+                headers={"Accept-Ranges": "bytes", "Content-Length": "4096"},
+                chunks=[b"X" * 512],
+                error_after_chunks=ConnectionError("reset"),
+            )
+            return SimpleNamespace(stream_http=lambda *_a, **_kw: s), asyncio.Event(), None
+
+        with (
+            patch.object(mwc, "_fetch_web_session", sess_ok),
+            patch.object(mwc, "_open_noise_session", side_effect=_open_fail),
+            patch.object(mwc, "_close_noise_session", new=AsyncMock()),
+            patch.object(mwc.asyncio, "sleep", new=AsyncMock()),
+        ):
+            meta3, raw3 = await mwc.cmd_fetch_workspace_file(
+                "a" * 64, "sandbox://workspace/drop.mp4", max_bytes=8192, max_retries=1
+            )
+        self.assertFalse(meta3["ok"])
+        self.assertEqual(meta3["code"], "stream_error")
+        self.assertEqual(meta3["error_type"], "ConnectionError")
+        self.assertEqual(meta3["attempts"], 2)
+        self.assertGreaterEqual(meta3["bytes_received"], 512)
+        self.assertEqual(raw3, b"")
+
+
 if __name__ == "__main__":
     unittest.main()
