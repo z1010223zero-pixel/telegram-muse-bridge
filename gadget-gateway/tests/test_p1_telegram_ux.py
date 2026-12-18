@@ -1253,6 +1253,8 @@ class STTAndAlertRelayTests(unittest.IsolatedAsyncioTestCase):
             "runtime_lease",
             "channel_alerts",
             "muse_stt",
+            "muse_scheduler",
+            "tg_api",
             "voice_entry",
             "dynamic_credentials",
         }

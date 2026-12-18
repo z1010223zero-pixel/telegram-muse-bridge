@@ -3,6 +3,8 @@
     123456789
   ],
   "allowed_chat_ids": [],
+  "log_format": "text",
+  "scheduled_jobs": [],
   "state_file": "/var/lib/tg-muse-gateway/state.json",
   "inbox_dir": "/var/lib/tg-muse-inbox",
   "inbox_max_bytes": 20971520,

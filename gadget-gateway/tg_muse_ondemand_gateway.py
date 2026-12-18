@@ -110,56 +110,55 @@ except ImportError:  # pragma: no cover - optional until muse_stt is merged
     STTConfig = None  # type: ignore[assignment]
     transcribe_audio = None  # type: ignore[assignment]
 
+try:
+    from muse_scheduler import (
+        CronScheduler,
+        ScheduledJobConfig,
+        SchedulerStore,
+        default_scheduler_db_path,
+        parse_scheduled_jobs,
+    )
+except ImportError:  # pragma: no cover - optional until muse_scheduler is merged
+    CronScheduler = None  # type: ignore[assignment]
+    ScheduledJobConfig = None  # type: ignore[assignment]
+    SchedulerStore = None  # type: ignore[assignment]
+    default_scheduler_db_path = None  # type: ignore[assignment]
+    parse_scheduled_jobs = None  # type: ignore[assignment]
+
+from tg_api import (
+    DEFAULT_TELEGRAM_API_HOSTS,
+    INBOX_SAFE_NAME_RE,
+    JsonLogFormatter,
+    MAX_IMAGE_BYTES,
+    TG_MAX_CHARS,
+    TelegramAPIError,
+    TelegramClient,
+    TokenRedactingFilter,
+    _FENCE_SPLIT_TEXT,
+    _HOST_LABEL_RE,
+    _IS_PARSE_ERROR,
+    _MD_TO_HTML,
+    _NoRedirectHandler,
+    _TG_BOT_TOKEN_RE,
+    _TG_BOT_URL_TOKEN_RE,
+    _ensure_dynamic_credentials_shim,
+    _load_telegram_bot_helpers,
+    configure_logging,
+    encode_multipart,
+    redact_secrets,
+    render_telegram_chunk,
+    sanitize_inbox_filename,
+    split_telegram_text,
+    validate_telegram_api_base,
+)
+
 log = logging.getLogger("tg_muse_gateway")
 
-MAX_IMAGE_BYTES = 2 * 1024 * 1024  # Matches musegadget service.py limit (2 MiB)
 MAX_INBOX_BYTES = 20 * 1024 * 1024  # Telegram Bot API getFile hard limit
 DEFAULT_INBOX_ACCOUNT_QUOTA_BYTES = 200 * 1024 * 1024
 DEFAULT_INBOX_GLOBAL_QUOTA_BYTES = 1024 * 1024 * 1024
 DEFAULT_INBOX_DIR = "/var/lib/tg-muse-inbox"
 DEFAULT_INBOX_RETENTION_SEC = 86400
-DEFAULT_TELEGRAM_API_HOSTS = frozenset({"api.telegram.org"})
-_TG_BOT_URL_TOKEN_RE = re.compile(r"(/bot)([^/\s?#]+)")
-_TG_BOT_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])\d{6,15}:[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])")
-_HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
-
-
-def redact_secrets(text: str, secrets: Iterable[str] = ()) -> str:
-    """Redact Telegram bot tokens and explicit secrets from error strings and logs."""
-    cleaned = str(text)
-    for secret in secrets:
-        if secret:
-            cleaned = cleaned.replace(secret, "[REDACTED]")
-    cleaned = _TG_BOT_URL_TOKEN_RE.sub(r"\1[REDACTED]", cleaned)
-    cleaned = _TG_BOT_TOKEN_RE.sub("[REDACTED]", cleaned)
-    return cleaned
-
-
-class TokenRedactingFilter(logging.Filter):
-    """Logging filter that redacts bot tokens from log messages and exception text."""
-
-    def __init__(self, secrets: Iterable[str] = ()) -> None:
-        super().__init__()
-        self.secrets = tuple(s for s in secrets if s)
-
-    def filter(self, record: logging.LogRecord) -> bool:
-        try:
-            msg = record.getMessage()
-            record.msg = redact_secrets(msg, self.secrets)
-            record.args = ()
-            if record.exc_text:
-                record.exc_text = redact_secrets(record.exc_text, self.secrets)
-            elif record.exc_info:
-                import traceback
-                formatted = "".join(traceback.format_exception(*record.exc_info))
-                record.exc_text = redact_secrets(formatted, self.secrets)
-                record.exc_info = None
-        except Exception:
-            record.msg = "<redacted log message>"
-            record.args = ()
-            record.exc_info = None
-            record.exc_text = None
-        return True
 
 
 def _validate_account_name(raw: Any, field_name: str = "account.name") -> str:
@@ -177,63 +176,6 @@ def _validate_account_name(raw: Any, field_name: str = "account.name") -> str:
     ):
         raise ValueError(f"{field_name} is not path-safe: {value!r}")
     return value
-
-
-def validate_telegram_api_base(
-    raw: str,
-    *,
-    allowed_hosts: Iterable[str] | None = None,
-    allow_insecure_localhost: bool = False,
-) -> str:
-    """Validate Telegram API base URL (HTTPS + host allowlist; fail-closed)."""
-    if not isinstance(raw, str):
-        raise ValueError("telegram_api_base must be a string")
-    value = raw.strip().rstrip("/")
-    if not value or len(value) > 2048 or any(ord(ch) < 32 for ch in value):
-        raise ValueError("telegram_api_base is invalid")
-    parsed = urllib.parse.urlsplit(value)
-    if (
-        parsed.username is not None
-        or parsed.password is not None
-        or parsed.query
-        or parsed.fragment
-    ):
-        raise ValueError("telegram_api_base must not contain credentials, query, or fragment")
-    host = (parsed.hostname or "").lower()
-    if not host or host.endswith("."):
-        raise ValueError("telegram_api_base must specify a valid host")
-    scheme = parsed.scheme.lower()
-    if scheme == "http":
-        if allow_insecure_localhost and host in ("127.0.0.1", "localhost", "::1"):
-            return value
-        raise ValueError("telegram_api_base must use https://")
-    if scheme != "https":
-        raise ValueError("telegram_api_base must use https://")
-    if parsed.port not in (None, 443):
-        raise ValueError("telegram_api_base must use standard HTTPS port 443")
-    if len(host) > 253 or not all(_HOST_LABEL_RE.fullmatch(label) for label in host.split(".")):
-        raise ValueError("telegram_api_base has an invalid hostname")
-    allowed = {
-        str(item).strip().rstrip(".").lower()
-        for item in (allowed_hosts if allowed_hosts is not None else DEFAULT_TELEGRAM_API_HOSTS)
-        if str(item).strip()
-    }
-    if host not in allowed:
-        raise ValueError(f"telegram_api_base host {host!r} is not in the trusted allowlist")
-    return value
-
-
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Reject all HTTP 3xx redirects so bot tokens in URLs can never leak."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        raise urllib.error.HTTPError(
-            req.full_url,
-            code,
-            f"HTTP redirects are disabled for Telegram API ({code})",
-            headers,
-            fp,
-        )
 
 
 def _directory_regular_bytes(root: Path, *, recursive: bool = False) -> int:
@@ -260,68 +202,15 @@ def _directory_regular_bytes(root: Path, *, recursive: bool = False) -> int:
         except OSError:
             continue
     return total
-INBOX_SAFE_NAME_RE = re.compile(r"[^\w.\- ()\[\]（）]+")
+
+
 MAX_SOCKET_LINE = 4 * 1024 * 1024  # Matches musegadget service.py MAX_LOCAL_REQUEST
-TG_MAX_CHARS = 3900
 SESSION_ID_SAFE_RE = re.compile(r"[^A-Za-z0-9-]+")
 DEFAULT_AMBIENT_MAX = 30
 DEFAULT_AMBIENT_WINDOW_SECS = 86400
 DEFAULT_WAKE_TIMEOUT_SEC = 600  # Muse cloud VM cold start takes 2-10 minutes after suspension
 WAKE_PROGRESS_SEC = 30.0        # how often the wake notice is refreshed while waiting
 CALLBACK_CLAIM_RENEW_SEC = 60.0  # independent of slow Telegram redelivery batches
-
-
-def _ensure_dynamic_credentials_shim() -> None:
-    """Provide a fail-loud lazy stub for Muse's sandbox-only `dynamic_credentials` module on VPS."""
-    if "dynamic_credentials" in sys.modules:
-        return
-    try:
-        import dynamic_credentials  # noqa: F401
-        return
-    except ImportError:
-        pass
-    stub = types.ModuleType("dynamic_credentials")
-
-    def _forbidden(*_args, **_kwargs):
-        raise RuntimeError(
-            "dynamic_credentials is only available inside the Meta Muse sandbox; "
-            "gadget-gateway uses bot_token from config.json."
-        )
-
-    def __getattr__(name: str):
-        if name.startswith("__") and name.endswith("__"):
-            raise AttributeError(name)
-        return _forbidden
-
-    stub.__getattr__ = __getattr__  # type: ignore[attr-defined]
-    sys.modules["dynamic_credentials"] = stub
-
-
-def _load_telegram_bot_helpers():
-    """Import markdown_to_telegram_html & split_text from repo's telegram_bot.py if available."""
-    repo_root = Path(__file__).resolve().parent.parent
-    candidate = repo_root / "custom-connectors" / "custom.telegram-bot" / "bin" / "telegram_bot.py"
-    if not candidate.is_file():
-        return None, None, None
-    try:
-        _ensure_dynamic_credentials_shim()
-        spec = importlib.util.spec_from_file_location("_tmb_telegram_bot", candidate)
-        if spec is None or spec.loader is None:
-            return None, None, None
-        mod = importlib.util.module_from_spec(spec)
-        sys.modules["_tmb_telegram_bot"] = mod
-        spec.loader.exec_module(mod)
-        return (
-            getattr(mod, "markdown_to_telegram_html", None),
-            getattr(mod, "split_text", None),
-            getattr(mod, "_is_parse_error", None),
-        )
-    except Exception as exc:
-        log.warning("Could not load telegram_bot.py helpers (using plain fallback): %s", exc)
-        return None, None, None
-
-
-_MD_TO_HTML, _FENCE_SPLIT_TEXT, _IS_PARSE_ERROR = _load_telegram_bot_helpers()
 
 
 @dataclass
@@ -400,21 +289,8 @@ class GatewayConfig:
     enable_streaming_replies: bool = True
     stream_edit_interval_sec: float = 1.5
     stt: Any = None
-
-
-def sanitize_inbox_filename(raw: str, fallback: str = "file.bin", max_len: int = 96) -> str:
-    """Reduce an arbitrary Telegram file name to a safe basename under the inbox dir."""
-    name = Path(str(raw or "")).name
-    name = INBOX_SAFE_NAME_RE.sub("_", name).strip(" .")
-    if not name or name in (".", ".."):
-        name = fallback
-    stem, dot, ext = name.rpartition(".")
-    if dot and stem and len(ext) <= 12:
-        keep = max(1, max_len - len(ext) - 1)
-        name = f"{stem[:keep]}.{ext}"
-    else:
-        name = name[:max_len]
-    return name or fallback
+    log_format: str = "text"
+    scheduled_jobs: tuple[Any, ...] = ()
 
 
 def human_size(num: int) -> str:
@@ -567,6 +443,12 @@ def load_config(path: str | Path, *, check_permissions: bool = True) -> GatewayC
         ),
     )
     global_stt = _parse_stt_config(raw.get("stt"))
+    raw_log_format = raw.get("log_format", defaults.get("log_format", "text"))
+    log_format = str(raw_log_format if raw_log_format is not None else "text").strip().lower()
+    if log_format not in ("text", "json"):
+        raise ValueError(
+            f"Invalid log_format: {raw_log_format!r} (expected 'text' or 'json')"
+        )
     live_preview_interval = max(
         3.0,
         min(
@@ -593,6 +475,8 @@ def load_config(path: str | Path, *, check_permissions: bool = True) -> GatewayC
     systemd_units: dict[str, bool] = {}
     profiles: set[str] = set()
     cookie_files: set[str] = set()
+    allowed_user_ids_by_account: dict[str, set[int]] = {}
+    allowed_chat_ids_by_account: dict[str, set[int]] = {}
     for index, item in enumerate(raw.get("accounts", [])):
         if not isinstance(item, dict):
             raise ValueError(f"accounts[{index}] must be an object")
@@ -638,6 +522,8 @@ def load_config(path: str | Path, *, check_permissions: bool = True) -> GatewayC
                 "Fail-Closed: refusing to start with empty allowed_user_ids and allowed_chat_ids; "
                 "configure at least one authorized Telegram user ID."
             )
+        allowed_user_ids_by_account[name] = set(eff_users)
+        allowed_chat_ids_by_account[name] = set(eff_chats)
         profile = item.get("web_wake_profile")
         binding = item.get("web_wake_vm_sha256", "")
         admin = item.get("web_wake_admin_id")
@@ -751,6 +637,23 @@ def load_config(path: str | Path, *, check_permissions: bool = True) -> GatewayC
                 acc.name,
             )
 
+    raw_scheduled_jobs = raw.get("scheduled_jobs")
+    if parse_scheduled_jobs is not None:
+        scheduled_jobs: tuple[Any, ...] = tuple(
+            parse_scheduled_jobs(
+                raw_scheduled_jobs,
+                allowed_accounts=set(names),
+                allowed_user_ids_by_account=allowed_user_ids_by_account,
+                allowed_chat_ids_by_account=allowed_chat_ids_by_account,
+            )
+        )
+    elif raw_scheduled_jobs is None or raw_scheduled_jobs == []:
+        scheduled_jobs = ()
+    else:
+        raise ValueError(
+            "scheduled_jobs requires the muse_scheduler module to validate and run jobs"
+        )
+
     return GatewayConfig(
         allowed_user_ids=allowed_users,
         allowed_chat_ids=allowed_chats,
@@ -803,6 +706,8 @@ def load_config(path: str | Path, *, check_permissions: bool = True) -> GatewayC
         enable_streaming_replies=global_enable_streaming,
         stream_edit_interval_sec=global_stream_interval,
         stt=global_stt,
+        log_format=log_format,
+        scheduled_jobs=scheduled_jobs,
     )
 
 
@@ -826,678 +731,6 @@ def make_session_id(chat_id: int, thread_id: int | None, epoch: int = 0) -> str:
 # any user-typed message starting with it is dropped (see _process_message).
 APPROVAL_RECEIPT_PREFIX = "[审批回执"
 
-
-def split_telegram_text(text: str, limit: int = TG_MAX_CHARS) -> list[str]:
-    """Split long replies into Telegram-safe chunks (code-fence-aware if telegram_bot.py is present)."""
-    text = text.strip()
-    if not text:
-        return ["(Muse 已完成，但没有返回文字内容)"]
-    if _FENCE_SPLIT_TEXT is not None:
-        return list(_FENCE_SPLIT_TEXT(text, limit=limit))
-    if len(text) <= limit:
-        return [text]
-    chunks: list[str] = []
-    remaining = text
-    while len(remaining) > limit:
-        cut = remaining.rfind("\n\n", 0, limit)
-        if cut < limit // 2:
-            cut = remaining.rfind("\n", 0, limit)
-        if cut < limit // 2:
-            cut = limit
-        chunks.append(remaining[:cut].rstrip())
-        remaining = remaining[cut:].lstrip("\n")
-    if remaining:
-        chunks.append(remaining)
-    return chunks
-
-
-def render_telegram_chunk(chunk: str, parse_mode: str) -> tuple[str, str | None]:
-    """Convert Markdown chunk to Telegram HTML when parse_mode == 'HTML' and helper is loaded."""
-    if parse_mode.upper() == "HTML" and _MD_TO_HTML is not None:
-        return _MD_TO_HTML(chunk), "HTML"
-    return chunk, None
-
-
-class TelegramAPIError(RuntimeError):
-    """RuntimeError subclass carrying HTTP status and optional Retry-After."""
-
-    def __init__(
-        self,
-        message: str,
-        *,
-        status_code: int | None = None,
-        retry_after: float | None = None,
-        method: str = "",
-    ) -> None:
-        super().__init__(message)
-        self.status_code = status_code
-        self.retry_after = retry_after
-        self.method = method
-
-
-class TelegramClient:
-    """Minimal async wrapper around Telegram Bot HTTP API with 429 backoff & HTML fallback."""
-
-    def __init__(
-        self,
-        token: str,
-        api_base: str = "https://api.telegram.org",
-        *,
-        allowed_hosts: Iterable[str] | None = None,
-        allow_insecure_localhost: bool = False,
-    ) -> None:
-        self.token = token
-        self.api_base = validate_telegram_api_base(
-            api_base,
-            allowed_hosts=allowed_hosts,
-            allow_insecure_localhost=allow_insecure_localhost,
-        )
-        self.base_url = f"{self.api_base}/bot{token}"
-        self.file_base_url = f"{self.api_base}/file/bot{token}"
-        self._opener = urllib.request.build_opener(
-            urllib.request.HTTPSHandler(context=ssl.create_default_context()),
-            _NoRedirectHandler(),
-        )
-        self._draft_unsupported_bot: bool = False
-        self._draft_unsupported_chats: set[int] = set()
-        self._stream_backoff_until: dict[int, float] = {}
-
-    def __repr__(self) -> str:
-        return f"TelegramClient(api_base={self.api_base!r})"
-
-    def _redact(self, text: str) -> str:
-        return redact_secrets(text, (self.token,))
-
-    def _post_sync(
-        self,
-        method: str,
-        payload: dict[str, Any],
-        timeout: float,
-        *,
-        max_attempts: int = 3,
-    ) -> Any:
-        url = f"{self.base_url}/{method}"
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        attempts = max(1, int(max_attempts))
-        for attempt in range(attempts):
-            req = urllib.request.Request(
-                url,
-                data=body,
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            try:
-                with self._opener.open(req, timeout=timeout) as resp:
-                    if 300 <= getattr(resp, "status", 200) < 400:
-                        raise RuntimeError(
-                            f"Telegram HTTP {resp.status} redirect rejected on {method}"
-                        )
-                    data = json.loads(resp.read().decode("utf-8"))
-                if not data.get("ok"):
-                    raise RuntimeError(self._redact(f"Telegram API {method} failed: {data}"))
-                return data["result"]
-            except urllib.error.HTTPError as exc:
-                err_body = ""
-                try:
-                    err_body = exc.read().decode("utf-8", "replace")
-                except Exception:
-                    err_body = str(exc.reason or "")
-                retry_after: float | None = None
-                if exc.code == 429:
-                    try:
-                        raw_ra = json.loads(err_body).get("parameters", {}).get("retry_after")
-                        if raw_ra is not None:
-                            retry_after = float(raw_ra)
-                    except Exception:
-                        pass
-                    if retry_after is None and getattr(exc, "headers", None) is not None:
-                        hdr_ra = exc.headers.get("Retry-After")
-                        if hdr_ra:
-                            try:
-                                retry_after = float(hdr_ra)
-                            except ValueError:
-                                pass
-                    if attempt < attempts - 1:
-                        time.sleep(min(retry_after if retry_after is not None else 3.0, 15.0))
-                        continue
-                raise TelegramAPIError(
-                    self._redact(f"Telegram HTTP {exc.code} on {method}: {err_body}"),
-                    status_code=exc.code,
-                    retry_after=retry_after,
-                    method=method,
-                ) from None
-            except urllib.error.URLError as exc:
-                raise RuntimeError(
-                    self._redact(f"Telegram network error on {method}: {exc.reason}")
-                ) from None
-            except RuntimeError:
-                raise
-            except Exception as exc:
-                raise RuntimeError(
-                    self._redact(f"Telegram API {method} error: {exc}")
-                ) from None
-        raise RuntimeError(f"Telegram API {method} exhausted retries")
-
-    @staticmethod
-    def _extract_http_error_info(exc: BaseException) -> tuple[int | None, float | None]:
-        status_code = getattr(exc, "status_code", None)
-        retry_after = getattr(exc, "retry_after", None)
-        text = str(exc)
-        if status_code is None:
-            m = re.search(r"Telegram HTTP (\d{3})\b", text)
-            if m:
-                status_code = int(m.group(1))
-        if retry_after is None:
-            m_ra = re.search(r'"?retry_after"?\s*[:=]\s*(\d+(?:\.\d+)?)', text, re.IGNORECASE)
-            if m_ra:
-                try:
-                    retry_after = float(m_ra.group(1))
-                except ValueError:
-                    retry_after = None
-        return status_code, retry_after
-
-    async def _call_streaming(
-        self, method: str, payload: dict[str, Any], timeout: float = 10.0
-    ) -> Any:
-        if getattr(self.call, "__func__", None) is TelegramClient.call:
-            return await asyncio.to_thread(
-                self._post_sync, method, payload, timeout, max_attempts=1
-            )
-        return await self.call(method, payload, timeout=timeout)
-
-    async def send_message_draft(
-        self,
-        chat_id: int,
-        text: str,
-        *,
-        draft_id: int = 1,
-        thread_id: int | None = None,
-        parse_mode: str | None = None,
-        fallback_message_id: int | None = None,
-        fallback_reply_markup: dict[str, Any] | None = None,
-    ) -> str:
-        """Stream incremental reply text via ``sendMessageDraft`` with automatic fallback.
-
-        On HTTP 404 (per-bot) or HTTP 400 (per-chat), falls back automatically to
-        throttled ``editMessageText`` on ``fallback_message_id`` (returning
-        ``"fallback_needed"`` if no status/preview message exists yet). Honors
-        HTTP 429 ``Retry-After`` per chat without blocking or raising.
-        """
-        now = time.monotonic()
-        if now < self._stream_backoff_until.get(chat_id, 0.0):
-            return "backoff"
-
-        clipped = str(text or "")
-        if len(clipped) > TG_MAX_CHARS:
-            clipped = "…" + clipped[-(TG_MAX_CHARS - 1):]
-        if not clipped.strip():
-            return "noop"
-
-        use_draft = not self._draft_unsupported_bot and chat_id not in self._draft_unsupported_chats
-        if use_draft:
-            payload: dict[str, Any] = {
-                "chat_id": chat_id,
-                "draft_id": max(1, int(draft_id)),
-                "text": clipped,
-            }
-            if thread_id is not None:
-                payload["message_thread_id"] = thread_id
-            if parse_mode:
-                payload["parse_mode"] = parse_mode
-            try:
-                await self._call_streaming("sendMessageDraft", payload, timeout=10.0)
-                return "draft"
-            except Exception as exc:
-                status_code, retry_after = self._extract_http_error_info(exc)
-                if status_code == 429:
-                    delay = max(1.0, min(float(retry_after or 3.0), 60.0))
-                    self._stream_backoff_until[chat_id] = time.monotonic() + delay
-                    log.debug("sendMessageDraft 429 backoff %.1fs for chat %s", delay, chat_id)
-                    return "backoff"
-                if status_code == 404:
-                    self._draft_unsupported_bot = True
-                    log.info(
-                        "sendMessageDraft returned HTTP 404; falling back to editMessageText for this bot"
-                    )
-                elif status_code == 400:
-                    self._draft_unsupported_chats.add(chat_id)
-                    log.debug(
-                        "sendMessageDraft returned HTTP 400 for chat %s; falling back to editMessageText",
-                        chat_id,
-                    )
-                else:
-                    log.debug(
-                        "sendMessageDraft non-fatal error: %s", self._redact(str(exc))[:160]
-                    )
-                    return "error"
-
-        if fallback_message_id is None:
-            return "fallback_needed"
-
-        edit_payload: dict[str, Any] = {
-            "chat_id": chat_id,
-            "message_id": fallback_message_id,
-            "text": clipped,
-            "disable_web_page_preview": True,
-        }
-        if fallback_reply_markup is not None:
-            edit_payload["reply_markup"] = fallback_reply_markup
-        try:
-            await self._call_streaming("editMessageText", edit_payload, timeout=10.0)
-            return "edit"
-        except Exception as exc:
-            status_code, retry_after = self._extract_http_error_info(exc)
-            if status_code == 429:
-                delay = max(1.0, min(float(retry_after or 3.0), 60.0))
-                self._stream_backoff_until[chat_id] = time.monotonic() + delay
-                log.debug("editMessageText stream 429 backoff %.1fs for chat %s", delay, chat_id)
-                return "backoff"
-            if "message is not modified" in str(exc).lower():
-                return "edit"
-            log.debug(
-                "editMessageText stream fallback error: %s", self._redact(str(exc))[:160]
-            )
-            return "error"
-
-    async def call(self, method: str, payload: dict[str, Any] | None = None, timeout: float = 20.0) -> Any:
-        return await asyncio.to_thread(self._post_sync, method, payload or {}, timeout)
-
-    async def get_me(self) -> dict[str, Any]:
-        return await self.call("getMe", timeout=15.0)
-
-    async def set_my_commands(self, commands: list[dict[str, str]]) -> bool:
-        """Register the bot's native Telegram '/' command menu."""
-        res = await self.call("setMyCommands", {"commands": commands}, timeout=15.0)
-        return bool(res)
-
-    async def get_updates(self, offset: int | None, timeout_sec: int) -> list[dict[str, Any]]:
-        payload: dict[str, Any] = {
-            "timeout": timeout_sec,
-            "allowed_updates": ["message", "callback_query"],
-        }
-        if offset is not None:
-            payload["offset"] = offset
-        return await self.call("getUpdates", payload, timeout=timeout_sec + 15.0)
-
-    async def send_chat_action(
-        self, chat_id: int, action: str = "typing", thread_id: int | None = None
-    ) -> None:
-        payload: dict[str, Any] = {"chat_id": chat_id, "action": action}
-        if thread_id is not None:
-            payload["message_thread_id"] = thread_id
-        try:
-            await self.call("sendChatAction", payload, timeout=10.0)
-        except Exception:
-            pass
-
-    @staticmethod
-    def _encode_multipart(
-        fields: dict[str, Any],
-        files: dict[str, tuple[str, bytes, str]],
-    ) -> tuple[bytes, str]:
-        boundary = f"----TMBBoundary{uuid.uuid4().hex}"
-        chunks: list[bytes] = []
-        for name, value in fields.items():
-            if value is None:
-                continue
-            val_str = (
-                json.dumps(value, ensure_ascii=False)
-                if isinstance(value, (dict, list))
-                else ("true" if value is True else "false" if value is False else str(value))
-            )
-            chunks.append(
-                (
-                    f"--{boundary}\r\n"
-                    f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
-                    f"{val_str}\r\n"
-                ).encode("utf-8")
-            )
-        for field_name, (filename, content, content_type) in files.items():
-            safe_name = sanitize_inbox_filename(filename, fallback="file.bin")
-            safe_ct = re.sub(r"[\r\n\"']+", "", str(content_type or "application/octet-stream"))
-            chunks.append(
-                (
-                    f"--{boundary}\r\n"
-                    f'Content-Disposition: form-data; name="{field_name}"; filename="{safe_name}"\r\n'
-                    f"Content-Type: {safe_ct}\r\n\r\n"
-                ).encode("utf-8")
-            )
-            chunks.append(bytes(content))
-            chunks.append(b"\r\n")
-        chunks.append(f"--{boundary}--\r\n".encode("utf-8"))
-        return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
-
-    def _post_multipart_sync(
-        self,
-        method: str,
-        fields: dict[str, Any],
-        files: dict[str, tuple[str, bytes, str]],
-        timeout: float,
-    ) -> Any:
-        url = f"{self.base_url}/{method}"
-        body, content_type = self._encode_multipart(fields, files)
-        for attempt in range(3):
-            req = urllib.request.Request(
-                url,
-                data=body,
-                headers={"Content-Type": content_type},
-                method="POST",
-            )
-            try:
-                with self._opener.open(req, timeout=timeout) as resp:
-                    if 300 <= getattr(resp, "status", 200) < 400:
-                        raise RuntimeError(
-                            f"Telegram HTTP {resp.status} redirect rejected on {method}"
-                        )
-                    data = json.loads(resp.read().decode("utf-8"))
-                if not data.get("ok"):
-                    raise RuntimeError(self._redact(f"Telegram API {method} failed: {data}"))
-                return data["result"]
-            except urllib.error.HTTPError as exc:
-                err_body = ""
-                try:
-                    err_body = exc.read().decode("utf-8", "replace")
-                except Exception:
-                    err_body = str(exc.reason or "")
-                if exc.code == 429 and attempt < 2:
-                    retry_after = 3
-                    try:
-                        retry_after = int(json.loads(err_body).get("parameters", {}).get("retry_after", 3))
-                    except Exception:
-                        pass
-                    time.sleep(min(retry_after, 15))
-                    continue
-                raise RuntimeError(
-                    self._redact(f"Telegram HTTP {exc.code} on {method}: {err_body}")
-                ) from None
-            except urllib.error.URLError as exc:
-                raise RuntimeError(
-                    self._redact(f"Telegram network error on {method}: {exc.reason}")
-                ) from None
-            except RuntimeError:
-                raise
-            except Exception as exc:
-                raise RuntimeError(
-                    self._redact(f"Telegram API {method} error: {exc}")
-                ) from None
-        raise RuntimeError(f"Telegram API {method} exhausted retries")
-
-    async def call_multipart(
-        self,
-        method: str,
-        fields: dict[str, Any],
-        files: dict[str, tuple[str, bytes, str]],
-        timeout: float = 45.0,
-    ) -> Any:
-        return await asyncio.to_thread(self._post_multipart_sync, method, fields, files, timeout)
-
-    async def send_message(
-        self,
-        chat_id: int,
-        text: str,
-        reply_to_message_id: int | None = None,
-        thread_id: int | None = None,
-        parse_mode: str | None = None,
-        reply_markup: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        payload: dict[str, Any] = {
-            "chat_id": chat_id,
-            "text": text,
-            "disable_web_page_preview": True,
-        }
-        if parse_mode:
-            payload["parse_mode"] = parse_mode
-        if reply_to_message_id is not None:
-            payload["reply_to_message_id"] = reply_to_message_id
-        if thread_id is not None:
-            payload["message_thread_id"] = thread_id
-        if reply_markup is not None:
-            payload["reply_markup"] = reply_markup
-        try:
-            return await self.call("sendMessage", payload, timeout=20.0)
-        except Exception as exc:
-            err_s = str(exc)
-            is_parse = (
-                _IS_PARSE_ERROR(err_s)
-                if _IS_PARSE_ERROR is not None
-                else ("can't parse entities" in err_s.lower() or "parse" in err_s.lower())
-            )
-            if parse_mode and is_parse:
-                log.warning("Telegram HTML parse error; retrying as plain text: %s", err_s[:200])
-                payload.pop("parse_mode", None)
-                return await self.call("sendMessage", payload, timeout=20.0)
-            raise
-
-    async def send_photo(
-        self,
-        chat_id: int,
-        photo_bytes: bytes,
-        *,
-        filename: str = "image.png",
-        content_type: str = "image/png",
-        caption: str | None = None,
-        reply_to_message_id: int | None = None,
-        thread_id: int | None = None,
-        parse_mode: str | None = None,
-        reply_markup: dict[str, Any] | None = None,
-        timeout: float = 45.0,
-    ) -> dict[str, Any]:
-        fields: dict[str, Any] = {"chat_id": chat_id}
-        if caption:
-            fields["caption"] = caption[:1024]
-        if parse_mode:
-            fields["parse_mode"] = parse_mode
-        if reply_to_message_id is not None:
-            fields["reply_to_message_id"] = reply_to_message_id
-        if thread_id is not None:
-            fields["message_thread_id"] = thread_id
-        if reply_markup is not None:
-            fields["reply_markup"] = reply_markup
-        files = {"photo": (filename, photo_bytes, content_type)}
-        try:
-            return await self.call_multipart("sendPhoto", fields, files, timeout=timeout)
-        except Exception as exc:
-            err_s = str(exc)
-            is_parse = (
-                _IS_PARSE_ERROR(err_s)
-                if _IS_PARSE_ERROR is not None
-                else ("can't parse entities" in err_s.lower() or "parse" in err_s.lower())
-            )
-            if parse_mode and is_parse:
-                log.warning("Telegram sendPhoto parse error; retrying as plain text: %s", err_s[:200])
-                fields.pop("parse_mode", None)
-                return await self.call_multipart("sendPhoto", fields, files, timeout=timeout)
-            raise
-
-    async def send_document(
-        self,
-        chat_id: int,
-        doc_bytes: bytes,
-        *,
-        filename: str = "file.bin",
-        content_type: str = "application/octet-stream",
-        caption: str | None = None,
-        reply_to_message_id: int | None = None,
-        thread_id: int | None = None,
-        parse_mode: str | None = None,
-        reply_markup: dict[str, Any] | None = None,
-        timeout: float = 60.0,
-    ) -> dict[str, Any]:
-        fields: dict[str, Any] = {"chat_id": chat_id}
-        if caption:
-            fields["caption"] = caption[:1024]
-        if parse_mode:
-            fields["parse_mode"] = parse_mode
-        if reply_to_message_id is not None:
-            fields["reply_to_message_id"] = reply_to_message_id
-        if thread_id is not None:
-            fields["message_thread_id"] = thread_id
-        if reply_markup is not None:
-            fields["reply_markup"] = reply_markup
-        files = {"document": (filename, doc_bytes, content_type)}
-        try:
-            return await self.call_multipart("sendDocument", fields, files, timeout=timeout)
-        except Exception as exc:
-            err_s = str(exc)
-            is_parse = (
-                _IS_PARSE_ERROR(err_s)
-                if _IS_PARSE_ERROR is not None
-                else ("can't parse entities" in err_s.lower() or "parse" in err_s.lower())
-            )
-            if parse_mode and is_parse:
-                log.warning("Telegram sendDocument parse error; retrying as plain text: %s", err_s[:200])
-                fields.pop("parse_mode", None)
-                return await self.call_multipart("sendDocument", fields, files, timeout=timeout)
-            raise
-
-    async def edit_message_media(
-        self,
-        chat_id: int,
-        message_id: int,
-        photo_bytes: bytes,
-        *,
-        filename: str = "frame.jpg",
-        content_type: str = "image/jpeg",
-        caption: str | None = None,
-        parse_mode: str | None = None,
-        reply_markup: dict[str, Any] | None = None,
-        timeout: float = 45.0,
-    ) -> dict[str, Any]:
-        media_obj: dict[str, Any] = {
-            "type": "photo",
-            "media": "attach://photo",
-        }
-        if caption:
-            media_obj["caption"] = caption[:1024]
-        if parse_mode:
-            media_obj["parse_mode"] = parse_mode
-        fields: dict[str, Any] = {
-            "chat_id": chat_id,
-            "message_id": message_id,
-            "media": media_obj,
-        }
-        if reply_markup is not None:
-            fields["reply_markup"] = reply_markup
-        files = {"photo": (filename, photo_bytes, content_type)}
-        return await self.call_multipart("editMessageMedia", fields, files, timeout=timeout)
-
-    async def edit_message_caption(
-        self,
-        chat_id: int,
-        message_id: int,
-        caption: str,
-        *,
-        reply_markup: dict[str, Any] | None = None,
-        timeout: float = 15.0,
-    ) -> None:
-        payload: dict[str, Any] = {
-            "chat_id": chat_id,
-            "message_id": message_id,
-            "caption": caption[:1024],
-        }
-        if reply_markup is not None:
-            payload["reply_markup"] = reply_markup
-        try:
-            await self.call("editMessageCaption", payload, timeout=timeout)
-        except Exception as exc:
-            if "message is not modified" not in str(exc).lower():
-                log.debug("editMessageCaption ignored: %s", str(exc)[:160])
-
-    async def delete_message(self, chat_id: int, message_id: int) -> None:
-        try:
-            await self.call(
-                "deleteMessage", {"chat_id": chat_id, "message_id": message_id}, timeout=10.0
-            )
-        except Exception:
-            pass
-
-    async def edit_message(
-        self,
-        chat_id: int,
-        message_id: int,
-        text: str,
-        *,
-        reply_markup: dict[str, Any] | None = None,
-    ) -> bool:
-        payload: dict[str, Any] = {
-            "chat_id": chat_id,
-            "message_id": message_id,
-            "text": text,
-            "disable_web_page_preview": True,
-        }
-        if reply_markup is not None:
-            payload["reply_markup"] = reply_markup
-        try:
-            await self.call("editMessageText", payload, timeout=10.0)
-            return True
-        except Exception as exc:
-            err = str(exc).lower()
-            if any(
-                marker in err
-                for marker in (
-                    "message is not modified",
-                    "message to edit not found",
-                    "message can't be edited",
-                )
-            ):
-                return True
-            log.debug("editMessageText failed: %s", str(exc)[:160])
-            return False
-
-    async def answer_callback_query(
-        self, callback_query_id: str, text: str | None = None, show_alert: bool = False
-    ) -> None:
-        """Acknowledge a button tap so the Telegram client stops its spinner."""
-        payload: dict[str, Any] = {"callback_query_id": callback_query_id}
-        if text:
-            payload["text"] = text
-            payload["show_alert"] = show_alert
-        try:
-            await self.call("answerCallbackQuery", payload, timeout=10.0)
-        except Exception as exc:
-            log.debug("answerCallbackQuery failed: %s", exc)
-
-    async def clear_inline_keyboard(self, chat_id: int, message_id: int) -> None:
-        """Remove the inline buttons from an already-sent message."""
-        try:
-            await self.call(
-                "editMessageReplyMarkup",
-                {"chat_id": chat_id, "message_id": message_id, "reply_markup": {"inline_keyboard": []}},
-                timeout=10.0,
-            )
-        except Exception as exc:
-            log.debug("editMessageReplyMarkup failed: %s", exc)
-
-    def _download_sync(self, file_path: str, timeout: float, limit: int = MAX_IMAGE_BYTES) -> bytes:
-        url = f"{self.file_base_url}/{urllib.parse.quote(file_path)}"
-        req = urllib.request.Request(url, method="GET")
-        try:
-            with self._opener.open(req, timeout=timeout) as resp:
-                if 300 <= getattr(resp, "status", 200) < 400:
-                    raise RuntimeError(f"Telegram HTTP {resp.status} redirect rejected on file download")
-                return resp.read(limit + 1)
-        except urllib.error.HTTPError as exc:
-            raise RuntimeError(
-                self._redact(f"Telegram HTTP {exc.code} on file download")
-            ) from None
-        except urllib.error.URLError as exc:
-            raise RuntimeError(
-                self._redact(f"Telegram network error on file download: {exc.reason}")
-            ) from None
-        except RuntimeError:
-            raise
-        except Exception as exc:
-            raise RuntimeError(
-                self._redact(f"Telegram file download error: {exc}")
-            ) from None
-
-    async def download_file_by_id(
-        self, file_id: str, max_bytes: int = MAX_IMAGE_BYTES
-    ) -> tuple[str, bytes]:
-        info = await self.call("getFile", {"file_id": file_id}, timeout=15.0)
-        file_path = info["file_path"]
-        data = await asyncio.to_thread(self._download_sync, file_path, 120.0, max_bytes)
-        return Path(file_path).name, data
 
 
 class MuseSocketClient:
@@ -2127,6 +1360,8 @@ class Gateway:
         self._open_browser_watch_session = open_browser_watch_session
         self._transcribe_audio = transcribe_audio
         self.alert_store: Any = None
+        self.scheduler_store: Any = None
+        self.scheduler: Any = None
         self.session_locks: dict[str, asyncio.Lock] = {}
         self._callback_claims: dict[tuple[str, str], str] = {}
         self._handler_tasks: set[asyncio.Task] = set()
@@ -4022,10 +3257,77 @@ class Gateway:
                      "outbox kept pending for sweep", rt.cfg.name,
                      existing["turn_id"][:8], state, status)
 
+    async def _run_scheduled_job(self, job: Any) -> None:
+        """Execute a scheduled cron job through the standard on-demand wake + TurnDriver pipeline."""
+        account_name = str(getattr(job, "account", "") or "")
+        job_id = str(getattr(job, "job_id", "") or "")
+        rt = next((r for r in self.runtimes if r.cfg.name == account_name), None)
+        if rt is None:
+            raise RuntimeError(f"Scheduled job {job_id!r} references unknown account {account_name!r}")
+
+        chat_id = int(job.chat_id)
+        thread_id = int(job.thread_id) if getattr(job, "thread_id", None) is not None else None
+        allowed_users, allowed_chats = self._effective_acl(rt)
+        if chat_id > 0:
+            authorized = chat_id in allowed_users
+        elif chat_id < 0:
+            authorized = chat_id in allowed_chats
+        else:
+            authorized = False
+        if not authorized:
+            raise PermissionError(
+                f"Scheduled job {job_id!r} target chat {chat_id} is not allowlisted for account {account_name!r}"
+            )
+
+        prompt = str(getattr(job, "prompt", "") or "").strip()
+        if not prompt:
+            raise ValueError(f"Scheduled job {job_id!r} has an empty prompt")
+        if prompt.startswith(APPROVAL_RECEIPT_PREFIX):
+            raise ValueError(
+                f"Scheduled job {job_id!r} prompt cannot start with reserved approval receipt prefix"
+            )
+
+        session_mode = str(getattr(job, "session_mode", "main") or "main").strip().lower()
+        if session_mode not in ("main", "side"):
+            raise ValueError(
+                f"Scheduled job {job_id!r} has invalid session_mode {session_mode!r}"
+            )
+
+        log.info(
+            "[%s] scheduled job %s triggered (chat=%s thread=%s session_mode=%s)",
+            rt.cfg.name,
+            job_id,
+            chat_id,
+            thread_id,
+            session_mode,
+        )
+        synthetic_msg: dict[str, Any] = {
+            "message_id": 0,
+            "chat": {
+                "id": chat_id,
+                "type": "private" if chat_id > 0 else "supergroup",
+            },
+            "from": {
+                "id": chat_id if chat_id > 0 else 0,
+                "username": "muse_scheduler",
+            },
+            "text": prompt,
+        }
+        if thread_id is not None:
+            synthetic_msg["message_thread_id"] = thread_id
+
+        await self._process_message(
+            rt,
+            synthetic_msg,
+            internal=True,
+            session_mode_override=session_mode,
+        )
+
     async def _process_message(
         self, rt: AccountRuntime, msg: dict[str, Any], internal: bool = False,
         upd_id: int | None = None, on_submitted=None, dedup_msg_id: int | None = None,
         callback_claim: tuple[str, str] | None = None,
+        session_mode_override: str | None = None,
     ) -> None:
         if not self._is_authorized(msg, rt):
             log.debug("[%s] DROP unauthorized message from %s", rt.cfg.name, msg.get("from", {}).get("id"))
@@ -4062,7 +3364,7 @@ class Gateway:
             self._confirm_update(rt.cfg.name, upd_id)
             return
 
-        if raw_text.startswith("/"):
+        if not internal and raw_text.startswith("/"):
             sender_uid = self._parse_int_id((msg.get("from") or {}).get("id"))
             if await self._handle_command(
                 rt,
@@ -4100,7 +3402,7 @@ class Gateway:
 
         # Buffered group ambient context is prepended later, once the final
         # prompt (which may include a saved file path) is known.
-        ambient_items = rt.pop_ambient_context(chat_id, thread_id)
+        ambient_items = [] if internal else rt.pop_ambient_context(chat_id, thread_id)
         outbound_text = cleaned_text
 
         # Dedup before any side effect (wake, download, queue notice): a
@@ -4134,7 +3436,14 @@ class Gateway:
             wake_progress_task: asyncio.Task | None = None
             turn_entry: dict[str, Any] | None = None
             try:
-                session_id = rt.resolve_session_id(chat_id, thread_id)
+                if session_mode_override == "main":
+                    session_id = None
+                elif session_mode_override == "side":
+                    pref = rt.chat_sessions.get(rt._chat_key(chat_id, thread_id))
+                    epoch = int(pref.get("epoch", 0)) if isinstance(pref, dict) else 0
+                    session_id = make_session_id(chat_id, thread_id, epoch)
+                else:
+                    session_id = rt.resolve_session_id(chat_id, thread_id)
                 turn_entry = self._register_active_turn(rt, chat_id, thread_id, session_id)
                 session_lock = self.get_session_lock(rt.cfg.name, session_id)
                 lease_store = rt.lease_store or self.lease_store
@@ -5579,6 +4888,32 @@ class Gateway:
         tasks.append(asyncio.create_task(self._redelivery_loop()))
         tasks.append(asyncio.create_task(self._native_approval_card_loop()))
 
+        # Optional On-Demand Wake Cron Scheduler (zero overhead when scheduled_jobs is empty).
+        if self.cfg.scheduled_jobs:
+            if (
+                CronScheduler is None
+                or SchedulerStore is None
+                or default_scheduler_db_path is None
+            ):
+                log.warning(
+                    "scheduled_jobs configured (%d job(s)) but muse_scheduler module is unavailable",
+                    len(self.cfg.scheduled_jobs),
+                )
+            else:
+                sched_db = default_scheduler_db_path(self.cfg.turn_db)
+                self.scheduler_store = SchedulerStore(sched_db)
+                self.scheduler = CronScheduler(
+                    self.cfg.scheduled_jobs,
+                    self.scheduler_store,
+                    self._run_scheduled_job,
+                )
+                tasks.append(asyncio.create_task(self.scheduler.run(self.stop_event)))
+                log.info(
+                    "Cron scheduler enabled (%d job(s), db=%s)",
+                    len(self.cfg.scheduled_jobs),
+                    sched_db,
+                )
+
         # Optional host-local voice entry module (explicitly opt-in via enable_voice_entry=true).
         if self.cfg.enable_voice_entry:
             try:
@@ -5615,6 +4950,11 @@ class Gateway:
                 self.alert_store.close()
             except Exception:
                 pass
+        if self.scheduler_store is not None and hasattr(self.scheduler_store, "close"):
+            try:
+                self.scheduler_store.close()
+            except Exception:
+                pass
 
 
 def main() -> int:
@@ -5622,16 +4962,19 @@ def main() -> int:
     parser.add_argument("--config", required=True, help="Path to JSON config file")
     parser.add_argument("--verbose", "-v", action="store_true", help="Enable debug logging")
     parser.add_argument(
+        "--log-format",
+        choices=("text", "json"),
+        default=None,
+        help="Log output format ('text' or 'json'; overrides config log_format when specified)",
+    )
+    parser.add_argument(
         "--check",
         action="store_true",
         help="Validate configuration, permissions, and SQLite ledger health, then exit",
     )
     args = parser.parse_args()
 
-    logging.basicConfig(
-        level=logging.DEBUG if args.verbose else logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    )
+    configure_logging(args.log_format or "text", verbose=args.verbose)
 
     cfg = load_config(args.config)
     if args.check:
@@ -5653,12 +4996,13 @@ def main() -> int:
         for acc in cfg.accounts:
             print(f"OK {acc.name} (socket={acc.socket_path})")
         raise SystemExit(0 if healthy else 1)
-    redactor = TokenRedactingFilter(acc.bot_token for acc in cfg.accounts)
-    root_logger = logging.getLogger()
-    root_logger.addFilter(redactor)
-    for handler in root_logger.handlers:
-        handler.addFilter(redactor)
-    log.addFilter(redactor)
+
+    effective_log_format = args.log_format or cfg.log_format
+    configure_logging(
+        effective_log_format,
+        verbose=args.verbose,
+        secrets=(acc.bot_token for acc in cfg.accounts),
+    )
     gw = Gateway(cfg)
 
     loop = asyncio.new_event_loop()
