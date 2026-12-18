@@ -7,10 +7,10 @@ import hashlib
 import logging
 import os
 import time
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any, Awaitable, Callable, Iterable, Mapping
 
 from channel_models import DeliveryStatus
-from muse_delivery import TaskStore
+from muse_delivery import MediaAttachment, TaskStore, format_media_fallback_notice
 
 from .context_store import ContextTokenStore
 from .ilink_client import ILinkClient
@@ -473,12 +473,14 @@ class WeChatNotifier:
         destination: str,
         turn_id: str,
         emit_status_messages: bool = False,
+        cloud_media_handler: Callable[[MediaAttachment], Awaitable[bool]] | None = None,
     ) -> None:
         self.manager = manager
         self.account = account
         self.destination = destination
         self.turn_id = turn_id
         self.emit_status_messages = emit_status_messages
+        self.cloud_media_handler = cloud_media_handler
         self._status_visible = False
 
     @property
@@ -555,6 +557,15 @@ class WeChatNotifier:
             turn_id=self.turn_id,
             muse_msg_id=message_id,
             idempotency_key=f"{self.turn_id}:{key_id}",
+        )
+
+    async def publish_cloud_media(self, attachment: MediaAttachment) -> bool:
+        if self.cloud_media_handler is not None:
+            return bool(await self.cloud_media_handler(attachment))
+        return await self.publish(
+            format_media_fallback_notice(attachment),
+            first=False,
+            message_id=f"media-fallback:{attachment.media_id}",
         )
 
     async def publish(

@@ -811,6 +811,51 @@ class TelegramClient:
                 return await self.call_multipart("sendDocument", fields, files, timeout=timeout)
             raise
 
+    async def send_video(
+        self,
+        chat_id: int,
+        video_bytes: bytes,
+        *,
+        filename: str = "video.mp4",
+        content_type: str = "video/mp4",
+        caption: str | None = None,
+        reply_to_message_id: int | None = None,
+        thread_id: int | None = None,
+        parse_mode: str | None = None,
+        reply_markup: dict[str, Any] | None = None,
+        supports_streaming: bool = True,
+        timeout: float = 120.0,
+    ) -> dict[str, Any]:
+        fields: dict[str, Any] = {
+            "chat_id": chat_id,
+            "supports_streaming": "true" if supports_streaming else "false",
+        }
+        if caption:
+            fields["caption"] = caption[:1024]
+        if parse_mode:
+            fields["parse_mode"] = parse_mode
+        if reply_to_message_id is not None:
+            fields["reply_to_message_id"] = reply_to_message_id
+        if thread_id is not None:
+            fields["message_thread_id"] = thread_id
+        if reply_markup is not None:
+            fields["reply_markup"] = reply_markup
+        files = {"video": (filename, video_bytes, content_type)}
+        try:
+            return await self.call_multipart("sendVideo", fields, files, timeout=timeout)
+        except Exception as exc:
+            err_s = str(exc)
+            is_parse = (
+                _IS_PARSE_ERROR(err_s)
+                if _IS_PARSE_ERROR is not None
+                else ("can't parse entities" in err_s.lower() or "parse" in err_s.lower())
+            )
+            if parse_mode and is_parse:
+                log.warning("Telegram sendVideo parse error; retrying as plain text: %s", err_s[:200])
+                fields.pop("parse_mode", None)
+                return await self.call_multipart("sendVideo", fields, files, timeout=timeout)
+            raise
+
     async def edit_message_media(
         self,
         chat_id: int,

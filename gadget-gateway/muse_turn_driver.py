@@ -25,6 +25,7 @@ from muse_delivery import (
     TaskStore,
     TurnView,
     ack_ids,
+    format_media_fallback_notice,
     send_without_wait,
 )
 from runtime_lease import LEASE_APPROVAL_PENDING
@@ -601,6 +602,7 @@ class TurnDriver:
                     and not self.view.busy
                     and not self.view.has_pending_approval
                     and not self.view.replies
+                    and not self.view.media_attachments
                     and now - self.view.last_activity >= 30.0
                 ):
                     return await self._finalize("empty", started)
@@ -776,6 +778,12 @@ class TurnDriver:
             if self.store.was_delivered(self.account, message_id, channel=self.channel):
                 continue
             return True
+        for media_id in self.view.media_attachments:
+            if media_id in self._delivered:
+                continue
+            if self.store.was_delivered(self.account, media_id, channel=self.channel):
+                continue
+            return True
         return False
 
     def _record(self, item: tuple) -> None:
@@ -917,6 +925,61 @@ class TurnDriver:
             self.store.event(
                 self.turn_id, "delivered",
                 {"id": message_id, "chars": len(out_text), "final": final},
+            )
+        await self._deliver_ready_media(final=final)
+
+    async def _deliver_ready_media(self, *, final: bool = False) -> None:
+        attachments = getattr(self.view, "media_attachments", None)
+        if not attachments:
+            return
+        publish_media = getattr(self.notifier, "publish_cloud_media", None)
+        for media_id, att in list(attachments.items()):
+            if media_id in self._delivered:
+                continue
+            if self.store.was_delivered(self.account, media_id, channel=self.channel):
+                self._delivered.add(media_id)
+                continue
+            try:
+                if callable(publish_media):
+                    delivered = await publish_media(att)
+                else:
+                    fallback = format_media_fallback_notice(att)
+                    delivered = await self.notifier.publish(
+                        fallback,
+                        first=not self._first_published,
+                        message_id=media_id,
+                    )
+                if delivered is False:
+                    continue
+            except Exception as exc:
+                self.store.event(
+                    self.turn_id,
+                    "deliver_media_failed",
+                    {"id": media_id, "kind": att.kind, "error": type(exc).__name__},
+                )
+                log.warning(
+                    "[%s] could not deliver media %s (%s): %s",
+                    self.account,
+                    media_id,
+                    att.kind,
+                    type(exc).__name__,
+                )
+                continue
+            self.store.note_delivered(
+                self.account, media_id, self.turn_id, channel=self.channel
+            )
+            self._first_published = True
+            self._delivered.add(media_id)
+            self.store.event(
+                self.turn_id,
+                "delivered_media",
+                {
+                    "id": media_id,
+                    "kind": att.kind,
+                    "filename": att.filename,
+                    "bytes": att.byte_len,
+                    "final": final,
+                },
             )
 
     async def _maybe_stream_draft(self, now: float) -> None:

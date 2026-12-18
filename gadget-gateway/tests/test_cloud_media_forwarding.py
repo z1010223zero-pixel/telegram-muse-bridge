@@ -1,0 +1,818 @@
+"""Offline pure-stdlib tests for cloud media attachment forwarding.
+
+Covers:
+1. Strict workspace sandbox path validation (traversal, hidden dotfiles,
+   sensitive secret extensions/filenames, non-workspace schemes).
+2. TurnView presentation handling for video/image/file payloads (exact Muse
+   wire schema), missing flags, deduplication, cap enforcement, media-only
+   turn completion, and sanitized INFO logging for unknown kinds.
+3. TurnDriver._deliver_ready_media idempotency via SQLite delivered_messages
+   ledger and non-silent fallback notice when direct forwarding is absent.
+4. muse_web_bridge.fetch_workspace_file framed JSON + binary stream protocol
+   (happy path, SHA-256 mismatch, truncated stream, oversized header, invalid
+   path fail-closed before spawn, worker error codes).
+5. TelegramClient.send_video multipart upload & parse-mode fallback.
+6. Gateway config parsing (default False, per-account override) and
+   _deliver_cloud_media dispatch (video -> send_video, <=10MiB image ->
+   send_photo, >10MiB image & generic file -> send_document, disabled/missing/
+   oversized/fetch-error/upload-error -> non-silent fallback notice).
+7. web_control_policy single source of truth for enable_cloud_media_forwarding.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+GATEWAY_DIR = Path(__file__).resolve().parent.parent
+if str(GATEWAY_DIR) not in sys.path:
+    sys.path.insert(0, str(GATEWAY_DIR))
+
+import muse_delivery as ledger
+import muse_turn_driver as driver_mod
+import muse_web_bridge as web_bridge
+import tg_api
+import tg_muse_ondemand_gateway as gw
+import web_control_policy as wc_policy
+
+
+class _FakeStdoutStream:
+    """Async byte stream simulating subprocess stdout with configurable chunking."""
+
+    def __init__(self, data: bytes, chunk_size: int = 4096) -> None:
+        self._buf = memoryview(data)
+        self._pos = 0
+        self._chunk_size = chunk_size
+
+    async def read(self, n: int = -1) -> bytes:
+        if self._pos >= len(self._buf):
+            return b""
+        take = self._chunk_size if n < 0 else min(n, self._chunk_size)
+        end = min(len(self._buf), self._pos + take)
+        out = bytes(self._buf[self._pos:end])
+        self._pos = end
+        return out
+
+
+class _FakeSubprocess:
+    def __init__(self, stdout_bytes: bytes, returncode: int = 0, chunk_size: int = 4096) -> None:
+        self.stdout = _FakeStdoutStream(stdout_bytes, chunk_size=chunk_size)
+        self.pid = 99999
+        self.returncode: int | None = None
+        self._final_rc = returncode
+
+    async def wait(self) -> int:
+        self.returncode = self._final_rc
+        return self._final_rc
+
+    def terminate(self) -> None:
+        self.returncode = -15
+
+    def kill(self) -> None:
+        self.returncode = -9
+
+
+class _FakeTelegramMedia:
+    def __init__(self) -> None:
+        self.messages: list[dict] = []
+        self.videos: list[dict] = []
+        self.photos: list[dict] = []
+        self.documents: list[dict] = []
+        self.fail_upload: Exception | None = None
+        self._mid = 500
+
+    async def send_message(
+        self,
+        chat_id: int,
+        text: str,
+        reply_to_message_id: int | None = None,
+        thread_id: int | None = None,
+        parse_mode: str | None = None,
+        reply_markup: dict | None = None,
+    ) -> dict:
+        self._mid += 1
+        self.messages.append(
+            {
+                "message_id": self._mid,
+                "chat_id": chat_id,
+                "text": text,
+                "reply_to_message_id": reply_to_message_id,
+                "thread_id": thread_id,
+            }
+        )
+        return {"message_id": self._mid}
+
+    async def send_video(
+        self,
+        chat_id: int,
+        video_bytes: bytes,
+        *,
+        filename: str = "video.mp4",
+        content_type: str = "video/mp4",
+        caption: str | None = None,
+        reply_to_message_id: int | None = None,
+        thread_id: int | None = None,
+        parse_mode: str | None = None,
+        supports_streaming: bool = True,
+    ) -> dict:
+        if self.fail_upload is not None:
+            raise self.fail_upload
+        self._mid += 1
+        self.videos.append(
+            {
+                "chat_id": chat_id,
+                "data": video_bytes,
+                "filename": filename,
+                "content_type": content_type,
+                "caption": caption,
+                "reply_to_message_id": reply_to_message_id,
+                "thread_id": thread_id,
+                "supports_streaming": supports_streaming,
+            }
+        )
+        return {"message_id": self._mid}
+
+    async def send_photo(
+        self,
+        chat_id: int,
+        photo_bytes: bytes,
+        *,
+        filename: str = "image.jpg",
+        content_type: str = "image/jpeg",
+        caption: str | None = None,
+        reply_to_message_id: int | None = None,
+        thread_id: int | None = None,
+        parse_mode: str | None = None,
+        reply_markup: dict | None = None,
+    ) -> dict:
+        if self.fail_upload is not None:
+            raise self.fail_upload
+        self._mid += 1
+        self.photos.append(
+            {
+                "chat_id": chat_id,
+                "data": photo_bytes,
+                "filename": filename,
+                "content_type": content_type,
+                "caption": caption,
+            }
+        )
+        return {"message_id": self._mid}
+
+    async def send_document(
+        self,
+        chat_id: int,
+        file_bytes: bytes,
+        *,
+        filename: str = "file.bin",
+        content_type: str = "application/octet-stream",
+        caption: str | None = None,
+        reply_to_message_id: int | None = None,
+        thread_id: int | None = None,
+        parse_mode: str | None = None,
+        reply_markup: dict | None = None,
+    ) -> dict:
+        if self.fail_upload is not None:
+            raise self.fail_upload
+        self._mid += 1
+        self.documents.append(
+            {
+                "chat_id": chat_id,
+                "data": file_bytes,
+                "filename": filename,
+                "content_type": content_type,
+                "caption": caption,
+            }
+        )
+        return {"message_id": self._mid}
+
+
+class WorkspacePathValidationTests(unittest.TestCase):
+    def test_accepts_valid_workspace_paths(self) -> None:
+        norm, http_path, filename = ledger.validate_workspace_sandbox_path(
+            "sandbox://workspace/output/ep01-duoji.mp4"
+        )
+        self.assertEqual(norm, "sandbox://workspace/output/ep01-duoji.mp4")
+        self.assertEqual(http_path, "/fs/raw/workspace/output/ep01-duoji.mp4")
+        self.assertEqual(filename, "ep01-duoji.mp4")
+
+        norm2, http_path2, fn2 = ledger.validate_workspace_sandbox_path(
+            "sandbox://workspace/发布包/封面 A.jpg"
+        )
+        self.assertEqual(norm2, "sandbox://workspace/发布包/封面 A.jpg")
+        self.assertIn("/fs/raw/workspace/", http_path2)
+        self.assertNotIn(" ", http_path2)
+        self.assertEqual(fn2, "封面 A.jpg")
+
+    def test_rejects_traversal_hidden_and_secret_paths(self) -> None:
+        bad_paths = [
+            "",
+            "file:///etc/passwd",
+            "sandbox://etc/passwd",
+            "sandbox://workspace/",
+            "sandbox://workspace/../etc/passwd",
+            "sandbox://workspace/foo/../../secret.txt",
+            "sandbox://workspace/./a.txt",
+            "sandbox://workspace/a\\b.txt",
+            "sandbox://workspace/.env",
+            "sandbox://workspace/.ssh/id_rsa",
+            "sandbox://workspace/dir/.hidden/a.mp4",
+            "sandbox://workspace/certs/server.pem",
+            "sandbox://workspace/private.key",
+            "sandbox://workspace/credentials.json",
+            "sandbox://workspace/bad\x00name.mp4",
+            "sandbox://workspace/" + ("a" * 600) + ".mp4",
+        ]
+        for bad in bad_paths:
+            with self.subTest(path=bad):
+                with self.assertRaises(ValueError):
+                    ledger.validate_workspace_sandbox_path(bad)
+
+
+class TurnViewAndDriverMediaTests(unittest.IsolatedAsyncioTestCase):
+    def test_turn_view_parses_video_image_file_and_logs_unknown(self) -> None:
+        view = ledger.TurnView(session_id="s1", channel="telegram")
+        view.acknowledge({"message_id": "u-1"})
+        # Video presentation (exact Muse wire schema)
+        view.feed(
+            {
+                "type": "event",
+                "event": "delta.presentation",
+                "seq": 10,
+                "payload": {
+                    "message_id": "m-vid",
+                    "kind": "video",
+                    "data": {
+                        "videos": [
+                            {
+                                "path": "sandbox://workspace/ep01-duoji.mp4",
+                                "mime": "video/mp4",
+                                "byte_len": 12_808_722,
+                                "duration_ms": 32_000,
+                                "label": "第1集成片",
+                                "missing": False,
+                            }
+                        ]
+                    },
+                },
+            }
+        )
+        # Image presentation (valid + unsafe path rejected)
+        view.feed(
+            {
+                "type": "event",
+                "event": "delta.presentation",
+                "seq": 11,
+                "payload": {
+                    "message_id": "m-img",
+                    "kind": "image",
+                    "data": {
+                        "images": [
+                            {
+                                "path": "sandbox://workspace/cover-a.jpg",
+                                "mime": "image/jpeg",
+                                "byte_len": 224_334,
+                                "label": "封面A",
+                            },
+                            {
+                                "path": "sandbox://workspace/.ssh/id_rsa",  # must be rejected
+                                "mime": "image/jpeg",
+                                "byte_len": 123,
+                            },
+                        ]
+                    },
+                },
+            }
+        )
+        # File presentation (single object; missing=True is skipped cleanly)
+        view.feed(
+            {
+                "type": "event",
+                "event": "delta.presentation",
+                "seq": 12,
+                "payload": {
+                    "message_id": "m-file",
+                    "kind": "file",
+                    "data": {
+                        "file": {
+                            "path": "sandbox://workspace/publish-pack.md",
+                            "mime": "text/markdown",
+                            "byte_len": 2_761,
+                            "label": "发布包",
+                            "missing": False,
+                        }
+                    },
+                },
+            }
+        )
+        view.feed(
+            {
+                "type": "event",
+                "event": "delta.presentation",
+                "seq": 13,
+                "payload": {
+                    "message_id": "m-missing",
+                    "kind": "file",
+                    "data": {
+                        "file": {
+                            "path": "sandbox://workspace/gone.md",
+                            "missing": True,
+                        }
+                    },
+                },
+            }
+        )
+        self.assertEqual(len(view.media_attachments), 3)
+        self.assertTrue(view.complete(now=view.last_activity + ledger.REPLY_QUIET_S + 1.0))
+        view.task_finished = True
+        self.assertTrue(view.settled(now=view.last_activity + ledger.EMPTY_REPLY_GRACE_S + 1.0))
+
+        atts = list(view.media_attachments.values())
+        self.assertEqual([a.kind for a in atts], ["video", "image", "file"])
+        self.assertEqual(atts[0].filename, "ep01-duoji.mp4")
+        self.assertEqual(atts[0].duration_ms, 32_000)
+        self.assertEqual(atts[1].filename, "cover-a.jpg")
+        self.assertEqual(atts[2].filename, "publish-pack.md")
+
+        # Unknown presentation kind emits sanitized INFO log (no secret values)
+        with self.assertLogs("tg_muse_gateway.delivery", level="INFO") as cm:
+            view.feed(
+                {
+                    "type": "event",
+                    "event": "delta.presentation",
+                    "seq": 14,
+                    "payload": {
+                        "message_id": "m-unk",
+                        "kind": "audio_card",
+                        "secret_field": "TOP_SECRET_VALUE_999",
+                    },
+                }
+            )
+        joined = "\n".join(cm.output)
+        self.assertIn("audio_card", joined)
+        self.assertIn("secret_field", joined)
+        self.assertNotIn("TOP_SECRET_VALUE_999", joined)
+
+    async def test_turn_driver_delivers_media_idempotently_and_falls_back(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "turns.sqlite3"
+            store = ledger.TaskStore(db_path)
+            turn_id = store.create_turn(
+                account="duoji",
+                chat_id=1001,
+                thread_id=None,
+                user_tg_msg_id=10,
+                session_id="s1",
+                session_key="duoji:1001",
+            )
+            view = ledger.TurnView(session_id="s1", channel="telegram")
+            view.acknowledge({"message_id": "u-1"})
+            view.feed(
+                {
+                    "type": "event",
+                    "event": "delta.presentation",
+                    "seq": 10,
+                    "payload": {
+                        "message_id": "m-vid",
+                        "kind": "video",
+                        "data": {
+                            "videos": [
+                                {
+                                    "path": "sandbox://workspace/ep01.mp4",
+                                    "mime": "video/mp4",
+                                    "byte_len": 1024,
+                                }
+                            ]
+                        },
+                    },
+                }
+            )
+
+            delivered_media: list[ledger.MediaAttachment] = []
+
+            class _NotifierWithMedia:
+                has_status = False
+
+                async def ensure_status(self, _text: str) -> None:
+                    pass
+
+                async def set_status(self, _text: str) -> None:
+                    pass
+
+                async def publish(self, _text: str, *, first: bool, message_id: str | None = None) -> bool:
+                    return True
+
+                async def publish_cloud_media(self, att: ledger.MediaAttachment) -> bool:
+                    delivered_media.append(att)
+                    return True
+
+            driver = driver_mod.TurnDriver(
+                account="duoji",
+                turn_id=turn_id,
+                session_id="s1",
+                socket_path="/tmp/unused.sock",
+                store=store,
+                hub=SimpleNamespace(),
+                view=view,
+                notifier=_NotifierWithMedia(),
+            )
+            await driver._deliver_ready(final=True)
+            await driver._deliver_ready(final=True)
+            self.assertEqual(len(delivered_media), 1)
+            self.assertTrue(
+                store.was_delivered("duoji", delivered_media[0].media_id)
+            )
+
+            # Without publish_cloud_media -> publishes fallback notice text
+            turn_id_2 = store.create_turn(
+                account="duoji",
+                chat_id=1001,
+                thread_id=None,
+                user_tg_msg_id=11,
+                session_id="s1",
+                session_key="duoji:1001",
+            )
+            view2 = ledger.TurnView(session_id="s1", channel="telegram")
+            view2.acknowledge({"message_id": "u-2"})
+            view2.feed(
+                {
+                    "type": "event",
+                    "event": "delta.presentation",
+                    "seq": 20,
+                    "payload": {
+                        "message_id": "m-vid-2",
+                        "kind": "video",
+                        "data": {
+                            "videos": [
+                                {
+                                    "path": "sandbox://workspace/ep01.mp4",
+                                    "mime": "video/mp4",
+                                    "byte_len": 1024,
+                                }
+                            ]
+                        },
+                    },
+                }
+            )
+            published_texts: list[str] = []
+
+            class _PlainNotifier:
+                has_status = False
+
+                async def ensure_status(self, _text: str) -> None:
+                    pass
+
+                async def set_status(self, _text: str) -> None:
+                    pass
+
+                async def publish(self, text: str, *, first: bool, message_id: str | None = None) -> bool:
+                    published_texts.append(text)
+                    return True
+
+            driver2 = driver_mod.TurnDriver(
+                account="duoji",
+                turn_id=turn_id_2,
+                session_id="s1",
+                socket_path="/tmp/unused.sock",
+                store=store,
+                hub=SimpleNamespace(),
+                view=view2,
+                notifier=_PlainNotifier(),
+            )
+            await driver2._deliver_ready(final=True)
+            self.assertEqual(len(published_texts), 1)
+            self.assertIn("ep01.mp4", published_texts[0])
+            self.assertIn("Muse", published_texts[0])
+            store.close()
+
+
+class FetchWorkspaceFileBridgeTests(unittest.IsolatedAsyncioTestCase):
+    SHA = "a" * 64
+
+    async def test_rejects_invalid_workspace_path_before_spawn(self) -> None:
+        with patch.object(asyncio, "create_subprocess_exec", new_callable=AsyncMock) as spawn:
+            data, meta = await web_bridge.fetch_workspace_file(
+                "duoji",
+                "muse-wake-duoji",
+                self.SHA,
+                "sandbox://workspace/../.ssh/id_rsa",
+            )
+            self.assertIsNone(data)
+            self.assertEqual(meta.get("code"), "invalid_workspace_path")
+            spawn.assert_not_called()
+
+    async def test_framed_binary_happy_path_and_integrity_checks(self) -> None:
+        payload = b"\x00\x00\x00\x20ftypmp42" + (b"video-data-" * 300)
+        digest = hashlib.sha256(payload).hexdigest()
+        header = (
+            json.dumps(
+                {
+                    "ok": True,
+                    "path": "sandbox://workspace/ep01.mp4",
+                    "filename": "ep01.mp4",
+                    "byte_len": len(payload),
+                    "sha256": digest,
+                }
+            ).encode("utf-8")
+            + b"\n"
+        )
+        fake_proc = _FakeSubprocess(header + payload, returncode=0, chunk_size=257)
+        with (
+            patch.object(web_bridge, "_validate_worker_identity", return_value=(1000, 1000, "/tmp")),
+            patch.object(web_bridge, "_resolve_worker_python", return_value=sys.executable),
+            patch.object(asyncio, "create_subprocess_exec", AsyncMock(return_value=fake_proc)),
+        ):
+            data, meta = await web_bridge.fetch_workspace_file(
+                "duoji",
+                "muse-wake-duoji",
+                self.SHA,
+                "sandbox://workspace/ep01.mp4",
+            )
+            self.assertEqual(data, payload)
+            self.assertTrue(meta.get("ok"))
+            self.assertEqual(meta.get("filename"), "ep01.mp4")
+
+        # SHA-256 mismatch -> fail-closed
+        bad_header = (
+            json.dumps(
+                {
+                    "ok": True,
+                    "path": "sandbox://workspace/ep01.mp4",
+                    "filename": "ep01.mp4",
+                    "byte_len": len(payload),
+                    "sha256": "0" * 64,
+                }
+            ).encode("utf-8")
+            + b"\n"
+        )
+        with (
+            patch.object(web_bridge, "_validate_worker_identity", return_value=(1000, 1000, "/tmp")),
+            patch.object(web_bridge, "_resolve_worker_python", return_value=sys.executable),
+            patch.object(
+                asyncio,
+                "create_subprocess_exec",
+                AsyncMock(return_value=_FakeSubprocess(bad_header + payload)),
+            ),
+        ):
+            data, meta = await web_bridge.fetch_workspace_file(
+                "duoji", "muse-wake-duoji", self.SHA, "sandbox://workspace/ep01.mp4"
+            )
+            self.assertIsNone(data)
+            self.assertEqual(meta.get("code"), "sha256_mismatch")
+
+        # Truncated binary stream -> fail-closed
+        with (
+            patch.object(web_bridge, "_validate_worker_identity", return_value=(1000, 1000, "/tmp")),
+            patch.object(web_bridge, "_resolve_worker_python", return_value=sys.executable),
+            patch.object(
+                asyncio,
+                "create_subprocess_exec",
+                AsyncMock(return_value=_FakeSubprocess(header + payload[:-10])),
+            ),
+        ):
+            data, meta = await web_bridge.fetch_workspace_file(
+                "duoji", "muse-wake-duoji", self.SHA, "sandbox://workspace/ep01.mp4"
+            )
+            self.assertIsNone(data)
+            self.assertEqual(meta.get("code"), "truncated_stream")
+
+        # Worker error JSON line (vm_sleeping)
+        err_line = json.dumps({"ok": False, "code": "vm_sleeping"}).encode("utf-8") + b"\n"
+        with (
+            patch.object(web_bridge, "_validate_worker_identity", return_value=(1000, 1000, "/tmp")),
+            patch.object(web_bridge, "_resolve_worker_python", return_value=sys.executable),
+            patch.object(
+                asyncio,
+                "create_subprocess_exec",
+                AsyncMock(return_value=_FakeSubprocess(err_line, returncode=1)),
+            ),
+        ):
+            data, meta = await web_bridge.fetch_workspace_file(
+                "duoji", "muse-wake-duoji", self.SHA, "sandbox://workspace/ep01.mp4"
+            )
+            self.assertIsNone(data)
+            self.assertEqual(meta.get("code"), "vm_sleeping")
+
+
+class TelegramSendVideoAndGatewayTests(unittest.IsolatedAsyncioTestCase):
+    async def test_send_video_multipart(self) -> None:
+        client = tg_api.TelegramClient("123456:FAKE_TOKEN_FOR_TEST")
+        captured: list[tuple[str, dict, dict]] = []
+
+        async def _fake_multipart(method: str, fields: dict, files: dict, timeout: float = 120.0) -> dict:
+            captured.append((method, dict(fields), dict(files)))
+            return {"message_id": 777}
+
+        client.call_multipart = _fake_multipart  # type: ignore[method-assign]
+        res = await client.send_video(
+            42,
+            b"mp4bytes",
+            filename="ep01.mp4",
+            content_type="video/mp4",
+            caption="第1集",
+            reply_to_message_id=9,
+            thread_id=3,
+        )
+        self.assertEqual(res["message_id"], 777)
+        self.assertEqual(len(captured), 1)
+        method, fields, files = captured[0]
+        self.assertEqual(method, "sendVideo")
+        self.assertEqual(fields["chat_id"], 42)
+        self.assertEqual(fields["supports_streaming"], "true")
+        self.assertEqual(fields["caption"], "第1集")
+        self.assertEqual(fields["reply_to_message_id"], 9)
+        self.assertEqual(fields["message_thread_id"], 3)
+        self.assertEqual(files["video"], ("ep01.mp4", b"mp4bytes", "video/mp4"))
+
+    def _make_gateway(
+        self,
+        tmp: Path,
+        *,
+        enable_forwarding: bool = False,
+        profile: str | None = "muse-wake-duoji",
+        sha: str = "a" * 64,
+        max_bytes: int = 20 * 1024 * 1024,
+    ) -> tuple[gw.Gateway, gw.AccountRuntime, _FakeTelegramMedia]:
+        cfg_path = tmp / "config.json"
+        cfg_path.write_text(
+            json.dumps(
+                {
+                    "allowed_user_ids": [1001],
+                    "state_file": str(tmp / "state.json"),
+                    "inbox_dir": str(tmp / "inbox"),
+                    "turn_db": str(tmp / "turns.sqlite3"),
+                    "max_cloud_media_bytes": max_bytes,
+                    "defaults": {
+                        "enable_cloud_media_forwarding": False,
+                    },
+                    "accounts": [
+                        {
+                            "name": "duoji",
+                            "bot_token": "123456:FAKE_TOKEN_FOR_TEST",
+                            "socket_path": str(tmp / "muse.sock"),
+                            "systemd_unit": "musegadget@duoji.service",
+                            "web_wake_profile": profile,
+                            "web_wake_vm_sha256": sha if profile else "",
+                            "enable_cloud_media_forwarding": enable_forwarding,
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        cfg_path.chmod(0o600)
+        cfg = gw.load_config(cfg_path)
+        gateway = gw.Gateway(cfg)
+        fake_tg = _FakeTelegramMedia()
+        rt = gw.AccountRuntime(
+            cfg=cfg.accounts[0],
+            tg=fake_tg,  # type: ignore[arg-type]
+            sock=gw.MuseSocketClient(cfg.accounts[0].socket_path),
+            lease_store=gateway.lease_store,
+            turn_store=gateway.store,
+        )
+        gateway.runtimes = [rt]
+        return gateway, rt, fake_tg
+
+    async def test_gateway_deliver_cloud_media_modes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            video_att = ledger.MediaAttachment(
+                media_id="media:m1:0",
+                kind="video",
+                sandbox_path="sandbox://workspace/ep01.mp4",
+                filename="ep01.mp4",
+                mime="video/mp4",
+                byte_len=2048,
+                duration_ms=32_000,
+                label="第1集",
+            )
+            image_att = ledger.MediaAttachment(
+                media_id="media:m2:0",
+                kind="image",
+                sandbox_path="sandbox://workspace/cover-a.jpg",
+                filename="cover-a.jpg",
+                mime="image/jpeg",
+                byte_len=1024,
+                label="封面A",
+            )
+            doc_att = ledger.MediaAttachment(
+                media_id="media:m3:0",
+                kind="file",
+                sandbox_path="sandbox://workspace/publish-pack.md",
+                filename="publish-pack.md",
+                mime="text/markdown",
+                byte_len=512,
+                label="发布包",
+            )
+
+            # 1. Disabled by default -> sends fallback notice, never calls worker
+            off_dir = tmp_path / "off"
+            off_dir.mkdir(parents=True, exist_ok=True)
+            gateway_off, rt_off, tg_off = self._make_gateway(off_dir, enable_forwarding=False)
+            gateway_off._fetch_workspace_file = AsyncMock()
+            self.assertFalse(gateway_off._cloud_media_forwarding_enabled(rt_off))
+            await gateway_off._deliver_cloud_media(rt_off, 1001, None, 5, video_att)
+            gateway_off._fetch_workspace_file.assert_not_called()
+            self.assertEqual(len(tg_off.messages), 1)
+            self.assertIn("ep01.mp4", tg_off.messages[0]["text"])
+            gateway_off.store.close()
+
+            # 2. Enabled -> video/image/file dispatch + oversized & error fallbacks
+            on_dir = tmp_path / "on"
+            on_dir.mkdir(parents=True, exist_ok=True)
+            gateway_on, rt_on, tg_on = self._make_gateway(
+                on_dir, enable_forwarding=True, max_bytes=2 * 1024 * 1024
+            )
+            self.assertTrue(gateway_on._cloud_media_forwarding_enabled(rt_on))
+
+            async def _fake_fetch(_acct, _prof, _sha, spath, **_kw):
+                if spath.endswith(".mp4"):
+                    return b"MP4DATA", {"ok": True, "filename": "ep01.mp4"}
+                if spath.endswith(".jpg"):
+                    return b"\xff\xd8\xffJPG", {"ok": True, "filename": "cover-a.jpg"}
+                return b"# Publish Pack\n", {"ok": True, "filename": "publish-pack.md"}
+
+            gateway_on._fetch_workspace_file = _fake_fetch
+            await gateway_on._deliver_cloud_media(rt_on, 1001, None, 5, video_att)
+            await gateway_on._deliver_cloud_media(rt_on, 1001, None, 5, image_att)
+            await gateway_on._deliver_cloud_media(rt_on, 1001, None, 5, doc_att)
+
+            self.assertEqual(len(tg_on.videos), 1)
+            self.assertEqual(tg_on.videos[0]["filename"], "ep01.mp4")
+            self.assertEqual(len(tg_on.photos), 1)
+            self.assertEqual(tg_on.photos[0]["filename"], "cover-a.jpg")
+            self.assertEqual(len(tg_on.documents), 1)
+            self.assertEqual(tg_on.documents[0]["filename"], "publish-pack.md")
+
+            # Oversized attachment -> fallback notice without fetch
+            big_att = ledger.MediaAttachment(
+                media_id="media:m4:0",
+                kind="video",
+                sandbox_path="sandbox://workspace/huge.mp4",
+                filename="huge.mp4",
+                mime="video/mp4",
+                byte_len=40 * 1024 * 1024,
+            )
+            gateway_on._fetch_workspace_file = AsyncMock()
+            await gateway_on._deliver_cloud_media(rt_on, 1001, None, 5, big_att)
+            gateway_on._fetch_workspace_file.assert_not_called()
+            self.assertEqual(len(tg_on.messages), 1)
+            self.assertIn("huge.mp4", tg_on.messages[0]["text"])
+
+            # Upload exception -> non-silent fallback notice
+            gateway_on._fetch_workspace_file = _fake_fetch
+            tg_on.fail_upload = RuntimeError("telegram 502")
+            await gateway_on._deliver_cloud_media(rt_on, 1001, None, 5, doc_att)
+            self.assertEqual(len(tg_on.messages), 2)
+            self.assertIn("publish-pack.md", tg_on.messages[1]["text"])
+            gateway_on.store.close()
+
+
+class WebControlPolicyCloudMediaTests(unittest.TestCase):
+    def test_cloud_media_forwarding_triggers_web_control_policy(self) -> None:
+        tg_cfg = SimpleNamespace(
+            enable_native_approvals=False,
+            enable_browser_screenshots=False,
+            enable_live_browser_preview=False,
+            enable_cloud_media_forwarding=False,
+            accounts=(
+                SimpleNamespace(name="plain", enable_cloud_media_forwarding=None),
+                SimpleNamespace(name="media-on", enable_cloud_media_forwarding=True),
+            ),
+        )
+        tg_wc = wc_policy.tg_web_control_accounts(tg_cfg)
+        self.assertEqual([a.name for a in tg_wc], ["media-on"])
+
+        wx_cfg = SimpleNamespace(
+            enable_native_approvals=False,
+            enable_browser_screenshots=False,
+            enable_cloud_media_forwarding=False,
+            accounts=(
+                SimpleNamespace(
+                    name="wx-plain",
+                    notify_native_approvals=True,
+                    enable_cloud_media_forwarding=None,
+                    web_wake_profile=None,
+                ),
+                SimpleNamespace(
+                    name="wx-media",
+                    notify_native_approvals=False,
+                    enable_cloud_media_forwarding=True,
+                    web_wake_profile=None,
+                ),
+            ),
+        )
+        wx_wc = wc_policy.wechat_web_control_accounts(wx_cfg)
+        self.assertEqual([a.name for a in wx_wc], ["wx-media"])
+
+
+if __name__ == "__main__":
+    unittest.main()

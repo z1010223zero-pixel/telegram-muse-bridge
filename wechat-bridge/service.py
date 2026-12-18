@@ -35,18 +35,22 @@ from channel_alerts import ChannelAlertStore, default_alert_db_path, sanitize_al
 from channel_models import InboundEventStatus
 from muse_artifacts import ArtifactStore
 from muse_delivery import (
+    MediaAttachment,
     STATE_APPROVAL_CONFIRMED,
     STATE_APPROVAL_DENIED,
     STATE_APPROVAL_EXPIRED,
     SubscriptionHub,
     TaskStore,
     TurnView,
+    format_media_fallback_notice,
     submit_outcome,
 )
 from muse_native_approvals import format_approval_notice
 from muse_turn_driver import TurnDriver
 from muse_web_bridge import (
+    DEFAULT_WORKSPACE_FILE_MAX_BYTES,
     capture_browser_screenshot,
+    fetch_workspace_file,
     list_native_approvals,
     submit_native_approval,
 )
@@ -339,6 +343,7 @@ class WeChatService:
         self._recovery_queue: deque[tuple[WeChatRuntime, dict[str, Any]]] = deque()
         self._initialized = False
         self._closed = False
+        self._fetch_workspace_file = fetch_workspace_file
 
     def initialize(self) -> None:
         if self._initialized:
@@ -1291,6 +1296,147 @@ class WeChatService:
             return bool(runtime.cfg.enable_browser_screenshots)
         return bool(self.cfg.enable_browser_screenshots)
 
+    def _cloud_media_forwarding_enabled(self, runtime: WeChatRuntime) -> bool:
+        if runtime.cfg.enable_cloud_media_forwarding is not None:
+            return bool(runtime.cfg.enable_cloud_media_forwarding)
+        return bool(self.cfg.enable_cloud_media_forwarding)
+
+    def _stage_cloud_media_file(self, account: str, filename: str, data: bytes) -> Path:
+        safe_account = hashlib.sha256(account.encode("utf-8")).hexdigest()[:16]
+        raw_name = Path(filename or "attachment.bin").name
+        safe_chars = "".join(
+            ch if (ch.isalnum() or ch in "._-") else "_"
+            for ch in raw_name
+        ).strip("._-")
+        if not safe_chars:
+            safe_chars = "attachment.bin"
+        if len(safe_chars) > 96:
+            stem = Path(safe_chars).stem[:64] or "attachment"
+            suffix = Path(safe_chars).suffix[:24]
+            safe_chars = f"{stem}{suffix}"
+        acct_dir = ensure_private_directory(self.artifact_store.root / f"cloud-{safe_account}")
+        nonce = hashlib.sha256(
+            f"{time.time_ns()}:{len(data)}:{safe_chars}".encode("utf-8")
+        ).hexdigest()[:12]
+        target = acct_dir / f"{int(time.time())}-{nonce}-{safe_chars}"
+        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(target), flags, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                fd = -1
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(target, 0o600)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        _fsync_directory(acct_dir)
+        return target
+
+    async def _deliver_cloud_media(
+        self,
+        runtime: WeChatRuntime,
+        notifier: WeChatNotifier,
+        attachment: MediaAttachment,
+    ) -> bool:
+        async def _fallback(reason: str | None = None) -> bool:
+            return await notifier.publish(
+                format_media_fallback_notice(attachment, reason=reason),
+                first=False,
+                message_id=f"media-fallback:{attachment.media_id}",
+            )
+
+        if not self._cloud_media_forwarding_enabled(runtime):
+            return await _fallback()
+        if not runtime.cfg.web_wake_profile or not runtime.cfg.web_wake_vm_sha256:
+            return await _fallback("未配置隔离 Web Profile")
+        max_bytes = min(int(self.cfg.inbox_max_bytes), DEFAULT_WORKSPACE_FILE_MAX_BYTES)
+        if attachment.byte_len and attachment.byte_len > max_bytes:
+            return await _fallback(
+                f"文件大小 {attachment.byte_len / (1024 * 1024):.1f} MB 超过直传上限 {max_bytes / (1024 * 1024):.0f} MB"
+            )
+        extra_kw: dict[str, Any] = {}
+        if self.cfg.web_control_python:
+            extra_kw["worker_python"] = self.cfg.web_control_python
+        try:
+            raw, meta = await self._fetch_workspace_file(
+                runtime.cfg.muse_account,
+                runtime.cfg.web_wake_profile,
+                runtime.cfg.web_wake_vm_sha256,
+                attachment.sandbox_path,
+                max_bytes=max_bytes,
+                **extra_kw,
+            )
+        except Exception as exc:
+            log.warning(
+                "[%s] WeChat cloud media fetch failed (%s): %s",
+                runtime.cfg.muse_account,
+                attachment.filename,
+                type(exc).__name__,
+            )
+            return await _fallback(f"拉取失败：{type(exc).__name__}")
+        if raw is None or not isinstance(raw, (bytes, bytearray)):
+            code = str((meta or {}).get("code") or "unavailable")
+            reason_map = {
+                "vm_sleeping": "Muse VM 当前休眠",
+                "file_too_large": "文件超过直传大小上限",
+                "too_large": "文件超过直传大小上限",
+                "file_not_found": "云端文件已不存在",
+                "http_404": "云端文件已不存在",
+                "timeout": "拉取云端文件超时",
+            }
+            return await _fallback(reason_map.get(code, f"拉取失败：{code}"))
+        data = bytes(raw)
+        filename = str((meta or {}).get("filename") or attachment.filename or "attachment.bin")
+        mime = (attachment.mime or "").lower()
+        try:
+            staged_path = await asyncio.to_thread(
+                self._stage_cloud_media_file,
+                runtime.cfg.muse_account,
+                filename,
+                data,
+            )
+        except Exception as exc:
+            log.warning(
+                "[%s] WeChat cloud media stage failed (%s): %s",
+                runtime.cfg.muse_account,
+                filename,
+                type(exc).__name__,
+            )
+            return await _fallback(f"暂存失败：{type(exc).__name__}")
+        msg_id = f"media:{attachment.media_id}"
+        try:
+            if attachment.kind == "video" or mime.startswith("video/"):
+                ok = await notifier.publish_video(str(staged_path), message_id=msg_id)
+            elif attachment.kind == "image" or mime.startswith("image/"):
+                ok = await notifier.publish_image(str(staged_path), message_id=msg_id)
+            else:
+                ok = await notifier.publish_file(str(staged_path), message_id=msg_id)
+        except Exception as exc:
+            log.warning(
+                "[%s] WeChat cloud media publish failed (%s): %s",
+                runtime.cfg.muse_account,
+                filename,
+                type(exc).__name__,
+            )
+            return await _fallback(f"微信发送失败：{type(exc).__name__}")
+        if not ok:
+            row = (
+                self.store.get_outbound_delivery(
+                    "wechat",
+                    runtime.cfg.muse_account,
+                    notifier.destination,
+                    f"{notifier.turn_id}:{msg_id}",
+                )
+                if self.store is not None
+                else None
+            )
+            if row is not None and row.get("status") == "pending_refresh":
+                return True
+            return await _fallback("微信暂未能完成发送，请检查状态或到 Muse Web 下载")
+        return True
+
     def _notify_approvals_enabled(self, runtime: WeChatRuntime) -> bool:
         if runtime.cfg.notify_native_approvals is not None:
             return bool(runtime.cfg.notify_native_approvals)
@@ -1836,6 +1982,9 @@ class WeChatService:
                         turn_id=turn_id,
                         emit_status_messages=self.cfg.emit_status_messages,
                     )
+                    notifier.cloud_media_handler = (
+                        lambda att, _rt=runtime, _n=notifier: self._deliver_cloud_media(_rt, _n, att)
+                    )
                     on_approval = None
                     if self._notify_approvals_enabled(runtime) or self._native_approvals_enabled(runtime):
                         async def _notify_approval(
@@ -1965,6 +2114,9 @@ class WeChatService:
                         destination=destination,
                         turn_id=row["turn_id"],
                         emit_status_messages=self.cfg.emit_status_messages,
+                    )
+                    resumed_notifier.cloud_media_handler = (
+                        lambda att, _rt=runtime, _n=resumed_notifier: self._deliver_cloud_media(_rt, _n, att)
                     )
                     resumed_on_approval = None
                     if self.cfg.notify_native_approvals:

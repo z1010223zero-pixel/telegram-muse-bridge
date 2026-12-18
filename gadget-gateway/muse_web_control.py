@@ -41,6 +41,7 @@ if _THIS_DIR not in sys.path:
     sys.path.insert(0, _THIS_DIR)
 
 from muse_artifacts import DEFAULT_MAX_ARTIFACT_BYTES, ArtifactError, inspect_image_bytes
+from muse_delivery import validate_workspace_sandbox_path
 from muse_native_approvals import (
     ALLOWED_NATIVE_DECISIONS,
     parse_approval_item,
@@ -48,6 +49,8 @@ from muse_native_approvals import (
 )
 
 NOISE_HOST = "hatch.metaaivm.com"
+DEFAULT_MAX_WORKSPACE_FILE_BYTES = 20 * 1024 * 1024
+HARD_MAX_WORKSPACE_FILE_BYTES = 50 * 1024 * 1024
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _SLEEPING_STATES = frozenset({"OFF", "STOPPED", "SUSPENDED", "DISABLED"})
@@ -1277,6 +1280,61 @@ async def cmd_watch_browser(
         await _close_noise_session(stop, runner)
 
 
+async def cmd_fetch_workspace_file(
+    expected_sha256: str,
+    sandbox_path: str,
+    *,
+    max_bytes: int = DEFAULT_MAX_WORKSPACE_FILE_BYTES,
+) -> tuple[dict[str, Any], bytes]:
+    """Stream an allowlisted ``sandbox://workspace/...`` file from the Muse VM over Noise."""
+    try:
+        norm_path, encoded_http_path, filename = validate_workspace_sandbox_path(sandbox_path)
+    except ValueError:
+        return {"ok": False, "code": "invalid_workspace_path"}, b""
+
+    cap = max(1024, min(HARD_MAX_WORKSPACE_FILE_BYTES, int(max_bytes)))
+    sess_info = await _fetch_web_session(expected_sha256, need_token=True)
+    if not sess_info.get("ok"):
+        return sess_info, b""
+    if sess_info["vm_state"] in _SLEEPING_STATES:
+        return {"ok": False, "code": "vm_sleeping", "vm_state": sess_info["vm_state"]}, b""
+
+    try:
+        session, stop, runner = await _open_noise_session(
+            sess_info["vm_id"], sess_info["vm_name"], sess_info["token"]
+        )
+    except (ConnectionError, TimeoutError):
+        return {"ok": False, "code": "vm_sleeping", "vm_state": sess_info["vm_state"]}, b""
+
+    try:
+        status, raw = await _stream_binary_media(session, encoded_http_path, max_bytes=cap)
+    except ArtifactError:
+        return {"ok": False, "code": "file_too_large", "max_bytes": cap}, b""
+    except (ConnectionError, TimeoutError):
+        return {"ok": False, "code": "stream_error"}, b""
+    finally:
+        await _close_noise_session(stop, runner)
+
+    if status == 404:
+        return {"ok": False, "code": "file_not_found", "status": status}, b""
+    if status != 200:
+        return {"ok": False, "code": f"daemon_http_{status}", "status": status}, b""
+    if not raw:
+        return {"ok": False, "code": "empty_file"}, b""
+
+    digest = hashlib.sha256(raw).hexdigest()
+    return (
+        {
+            "ok": True,
+            "path": norm_path,
+            "filename": filename,
+            "byte_len": len(raw),
+            "sha256": digest,
+        },
+        raw,
+    )
+
+
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Isolated Muse Web Noise control worker")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -1303,6 +1361,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_watch.add_argument("expected_sha256")
     p_watch.add_argument("--max-duration-sec", type=float, default=120.0)
     p_watch.add_argument("--idle-timeout-sec", type=float, default=45.0)
+
+    p_fetch = sub.add_parser("fetch-workspace-file")
+    p_fetch.add_argument("expected_sha256")
+    p_fetch.add_argument("sandbox_path")
+    p_fetch.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_WORKSPACE_FILE_BYTES)
     return p
 
 
@@ -1354,6 +1417,45 @@ async def _dispatch(args: argparse.Namespace) -> int:
             return 1
         finally:
             sys.stdout = proto_stdout
+
+    if args.cmd == "fetch-workspace-file":
+        raw_fd = os.dup(1)
+        proto_bin = os.fdopen(raw_fd, "wb")
+        try:
+            os.dup2(2, 1)
+        except OSError:
+            pass
+        sys.stdout = sys.stderr
+
+        def _write_framed(meta: dict[str, Any], payload: bytes = b"") -> None:
+            try:
+                header = (json.dumps(meta, ensure_ascii=False) + "\n").encode("utf-8")
+                proto_bin.write(header)
+                if payload:
+                    proto_bin.write(payload)
+                proto_bin.flush()
+            except BrokenPipeError:
+                pass
+
+        try:
+            meta, raw_bytes = await cmd_fetch_workspace_file(
+                args.expected_sha256,
+                args.sandbox_path,
+                max_bytes=int(args.max_bytes),
+            )
+            _write_framed(meta, raw_bytes if meta.get("ok") else b"")
+            return 0 if meta.get("ok") else 1
+        except asyncio.CancelledError:
+            _write_framed({"ok": False, "code": "cancelled"})
+            return 130
+        except Exception as exc:
+            _write_framed({"ok": False, "code": type(exc).__name__})
+            return 1
+        finally:
+            try:
+                proto_bin.close()
+            except OSError:
+                pass
 
     try:
         if args.cmd == "list-approvals":

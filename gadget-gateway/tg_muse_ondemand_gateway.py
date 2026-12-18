@@ -50,9 +50,11 @@ from typing import Any, Iterable
 from muse_delivery import (
     DEFAULT_NO_EVENT_STALE_SEC,
     DEFAULT_TURN_MAX_SEC,
+    MediaAttachment,
     SubscriptionHub,
     StaleCallbackClaim,
     approval_dedup_id,
+    format_media_fallback_notice,
     submit_outcome,
     TaskStore,
     TurnView,
@@ -68,7 +70,10 @@ from muse_native_approvals import (
 )
 from muse_turn_driver import TurnDriver
 from muse_web_bridge import (
+    DEFAULT_WORKSPACE_FILE_MAX_BYTES,
+    HARD_WORKSPACE_FILE_MAX_BYTES,
     capture_browser_screenshot,
+    fetch_workspace_file,
     list_native_approvals,
     open_browser_watch_session,
     submit_native_approval,
@@ -242,6 +247,7 @@ class AccountConfig:
     enable_native_approvals: bool | None = None
     enable_browser_screenshots: bool | None = None
     enable_live_browser_preview: bool | None = None
+    enable_cloud_media_forwarding: bool | None = None
     enable_streaming_replies: bool | None = None
     stream_edit_interval_sec: float | None = None
     stt: Any = None
@@ -282,6 +288,8 @@ class GatewayConfig:
     enable_native_approvals: bool = False
     enable_browser_screenshots: bool = False
     enable_live_browser_preview: bool = False
+    enable_cloud_media_forwarding: bool = False
+    max_cloud_media_bytes: int = DEFAULT_WORKSPACE_FILE_MAX_BYTES
     live_preview_interval_sec: float = 5.0
     live_preview_max_duration_sec: int = 60
     web_control_python: str | None = None
@@ -424,6 +432,20 @@ def load_config(path: str | Path, *, check_permissions: bool = True) -> GatewayC
             defaults.get("enable_live_browser_preview", False),
         )
     )
+    global_enable_cloud_media = bool(
+        raw.get(
+            "enable_cloud_media_forwarding",
+            defaults.get("enable_cloud_media_forwarding", False),
+        )
+    )
+    raw_max_cloud_media = raw.get(
+        "max_cloud_media_bytes",
+        defaults.get("max_cloud_media_bytes", DEFAULT_WORKSPACE_FILE_MAX_BYTES),
+    )
+    max_cloud_media_bytes = max(
+        1024 * 1024,
+        min(HARD_WORKSPACE_FILE_MAX_BYTES, int(raw_max_cloud_media or DEFAULT_WORKSPACE_FILE_MAX_BYTES)),
+    )
     global_enable_streaming = bool(
         raw.get(
             "enable_streaming_replies",
@@ -546,6 +568,7 @@ def load_config(path: str | Path, *, check_permissions: bool = True) -> GatewayC
         item_enable_native = item.get("enable_native_approvals")
         item_enable_screen = item.get("enable_browser_screenshots")
         item_enable_live_preview = item.get("enable_live_browser_preview")
+        item_enable_cloud_media = item.get("enable_cloud_media_forwarding")
         item_enable_streaming = item.get("enable_streaming_replies")
         item_stream_interval = item.get("stream_edit_interval_sec")
         item_stt = _parse_stt_config(item["stt"]) if "stt" in item and item["stt"] is not None else None
@@ -608,6 +631,11 @@ def load_config(path: str | Path, *, check_permissions: bool = True) -> GatewayC
                     None
                     if item_enable_live_preview is None
                     else bool(item_enable_live_preview)
+                ),
+                enable_cloud_media_forwarding=(
+                    None
+                    if item_enable_cloud_media is None
+                    else bool(item_enable_cloud_media)
                 ),
                 enable_streaming_replies=(
                     None if item_enable_streaming is None else bool(item_enable_streaming)
@@ -699,6 +727,8 @@ def load_config(path: str | Path, *, check_permissions: bool = True) -> GatewayC
         enable_native_approvals=global_enable_native_approvals,
         enable_browser_screenshots=global_enable_browser_screenshots,
         enable_live_browser_preview=global_enable_live_preview,
+        enable_cloud_media_forwarding=global_enable_cloud_media,
+        max_cloud_media_bytes=max_cloud_media_bytes,
         live_preview_interval_sec=live_preview_interval,
         live_preview_max_duration_sec=live_preview_max_duration,
         web_control_python=(str(raw.get("web_control_python") or "").strip() or None),
@@ -1165,6 +1195,7 @@ class TelegramNotifier:
         parse_mode: str = "HTML",
         cancel_callback_data: str | None = None,
         draft_id: int | None = None,
+        cloud_media_handler: Any = None,
     ) -> None:
         self.rt = rt
         self.chat_id = chat_id
@@ -1174,6 +1205,7 @@ class TelegramNotifier:
         self.parse_mode = parse_mode
         self.cancel_callback_data = cancel_callback_data
         self.draft_id = int(draft_id) if draft_id else (secrets.randbelow(2**31 - 1) + 1)
+        self.cloud_media_handler = cloud_media_handler
         self._status_text = ""
         self._using_status_for_stream = False
         self._last_preview_text = ""
@@ -1336,6 +1368,16 @@ class TelegramNotifier:
                 parse_mode=mode,
             )
 
+    async def publish_cloud_media(self, att: MediaAttachment) -> bool:
+        if self.cloud_media_handler is not None:
+            return bool(await self.cloud_media_handler(att))
+        await self.publish(
+            format_media_fallback_notice(att),
+            first=False,
+            message_id=att.media_id,
+        )
+        return True
+
 
 class Gateway:
     def __init__(self, cfg: GatewayConfig) -> None:
@@ -1358,6 +1400,7 @@ class Gateway:
         self._submit_native_approval = submit_native_approval
         self._capture_browser_screenshot = capture_browser_screenshot
         self._open_browser_watch_session = open_browser_watch_session
+        self._fetch_workspace_file = fetch_workspace_file
         self._transcribe_audio = transcribe_audio
         self.alert_store: Any = None
         self.scheduler_store: Any = None
@@ -1865,6 +1908,121 @@ class Gateway:
         if rt.cfg.enable_live_browser_preview is not None:
             return bool(rt.cfg.enable_live_browser_preview)
         return bool(self.cfg.enable_live_browser_preview)
+
+    def _cloud_media_forwarding_enabled(self, rt: AccountRuntime) -> bool:
+        if rt.cfg.enable_cloud_media_forwarding is not None:
+            return bool(rt.cfg.enable_cloud_media_forwarding)
+        return bool(self.cfg.enable_cloud_media_forwarding)
+
+    async def _deliver_cloud_media(
+        self,
+        rt: AccountRuntime,
+        chat_id: int,
+        thread_id: int | None,
+        reply_to: int | None,
+        att: MediaAttachment,
+    ) -> bool:
+        if (
+            not self._cloud_media_forwarding_enabled(rt)
+            or not rt.cfg.web_wake_profile
+            or not rt.cfg.web_wake_vm_sha256
+        ):
+            await rt.tg.send_message(
+                chat_id,
+                format_media_fallback_notice(att),
+                reply_to_message_id=reply_to,
+                thread_id=thread_id,
+            )
+            return True
+
+        max_bytes = int(getattr(self.cfg, "max_cloud_media_bytes", DEFAULT_WORKSPACE_FILE_MAX_BYTES))
+        if att.byte_len > max_bytes:
+            limit_mb = max(1, max_bytes // (1024 * 1024))
+            await rt.tg.send_message(
+                chat_id,
+                format_media_fallback_notice(att, reason=f"文件超过直传上限 {limit_mb} MB"),
+                reply_to_message_id=reply_to,
+                thread_id=thread_id,
+            )
+            return True
+
+        extra_kw = {"worker_python": self.cfg.web_control_python} if self.cfg.web_control_python else {}
+        try:
+            raw, meta = await self._fetch_workspace_file(
+                rt.cfg.name,
+                rt.cfg.web_wake_profile,
+                rt.cfg.web_wake_vm_sha256,
+                att.sandbox_path,
+                max_bytes=max_bytes,
+                **extra_kw,
+            )
+        except (PermissionError, FileNotFoundError, OSError, ValueError) as exc:
+            log.warning("[%s] Cloud media fetch failed (%s)", rt.cfg.name, type(exc).__name__)
+            raw, meta = None, {"ok": False, "code": type(exc).__name__}
+
+        if raw is None:
+            code = str((meta or {}).get("code") or "unavailable")
+            await rt.tg.send_message(
+                chat_id,
+                format_media_fallback_notice(att, reason=code),
+                reply_to_message_id=reply_to,
+                thread_id=thread_id,
+            )
+            return True
+
+        caption = (
+            f"📎 {att.label}"
+            if att.label and att.label != att.filename
+            else f"📎 {att.filename}"
+        )[:1024]
+        mime = att.mime or "application/octet-stream"
+        try:
+            if att.kind == "video" and (
+                mime.lower().startswith("video/mp4") or att.filename.lower().endswith(".mp4")
+            ):
+                await rt.tg.send_video(
+                    chat_id,
+                    raw,
+                    filename=att.filename or "video.mp4",
+                    content_type="video/mp4",
+                    caption=caption,
+                    reply_to_message_id=reply_to,
+                    thread_id=thread_id,
+                )
+            elif att.kind == "image" and len(raw) <= 10 * 1024 * 1024:
+                await rt.tg.send_photo(
+                    chat_id,
+                    raw,
+                    filename=att.filename or "image.jpg",
+                    content_type=mime if mime.lower().startswith("image/") else "image/jpeg",
+                    caption=caption,
+                    reply_to_message_id=reply_to,
+                    thread_id=thread_id,
+                )
+            else:
+                await rt.tg.send_document(
+                    chat_id,
+                    raw,
+                    filename=att.filename or "file.bin",
+                    content_type=mime,
+                    caption=caption,
+                    reply_to_message_id=reply_to,
+                    thread_id=thread_id,
+                )
+            return True
+        except Exception as exc:
+            log.warning(
+                "[%s] Telegram cloud media upload failed (%s); falling back to notice",
+                rt.cfg.name,
+                type(exc).__name__,
+            )
+            await rt.tg.send_message(
+                chat_id,
+                format_media_fallback_notice(att, reason=f"Telegram 上传失败: {type(exc).__name__}"),
+                reply_to_message_id=reply_to,
+                thread_id=thread_id,
+            )
+            return True
 
     @staticmethod
     def _parse_watch_callback_data(data: str) -> tuple[str, str] | None:
@@ -3608,6 +3766,9 @@ class Gateway:
                                 rt, chat_id, thread_id, reply_to, wake_notice_id,
                                 parse_mode=rt.cfg.parse_mode,
                                 cancel_callback_data=cancel_cb_data,
+                                cloud_media_handler=lambda att, _rt=rt, _cid=chat_id, _tid=thread_id, _rto=reply_to: (
+                                    self._deliver_cloud_media(_rt, _cid, _tid, _rto, att)
+                                ),
                             )
                             driver = TurnDriver(
                                 account=rt.cfg.name,
@@ -4328,6 +4489,9 @@ class Gateway:
                 parse_mode=rt.cfg.parse_mode,
                 cancel_callback_data=(
                     f"tc:{resumed_entry['token']}" if resumed_entry is not None else None
+                ),
+                cloud_media_handler=lambda att, _rt=rt, _cid=chat_id, _tid=thread_id: (
+                    self._deliver_cloud_media(_rt, _cid, _tid, None, att)
                 ),
             )
             driver = TurnDriver(

@@ -27,12 +27,14 @@ def tg_web_control_accounts(cfg: Any) -> list[Any]:
     global_native = bool(getattr(cfg, "enable_native_approvals", False))
     global_screen = bool(getattr(cfg, "enable_browser_screenshots", False))
     global_preview = bool(getattr(cfg, "enable_live_browser_preview", False))
+    global_media = bool(getattr(cfg, "enable_cloud_media_forwarding", False))
     return [
         acct
         for acct in accounts
         if effective_flag(getattr(acct, "enable_native_approvals", None), global_native)
         or effective_flag(getattr(acct, "enable_browser_screenshots", None), global_screen)
         or effective_flag(getattr(acct, "enable_live_browser_preview", None), global_preview)
+        or effective_flag(getattr(acct, "enable_cloud_media_forwarding", None), global_media)
     ]
 
 
@@ -47,11 +49,13 @@ def wechat_web_control_accounts(wcfg: Any) -> list[Any]:
     accounts = getattr(wcfg, "accounts", None) or ()
     global_native = bool(getattr(wcfg, "enable_native_approvals", False))
     global_screen = bool(getattr(wcfg, "enable_browser_screenshots", False))
+    global_media = bool(getattr(wcfg, "enable_cloud_media_forwarding", False))
     return [
         acct
         for acct in accounts
         if effective_flag(getattr(acct, "enable_native_approvals", None), global_native)
         or effective_flag(getattr(acct, "enable_browser_screenshots", None), global_screen)
+        or effective_flag(getattr(acct, "enable_cloud_media_forwarding", None), global_media)
         or bool(str(getattr(acct, "web_wake_profile", None) or "").strip())
     ]
 

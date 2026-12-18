@@ -52,6 +52,7 @@ import sqlite3
 import stat
 import threading
 import time
+import urllib.parse
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -90,6 +91,13 @@ STATUS_EVENTS = ("agent.status", "task.status")
 APPROVAL_EVENTS = ("approvals.snapshot",)
 PRESENTATION_EVENTS = ("delta.presentation",)
 RENDERABLE_PRESENTATION_KINDS = frozenset(("external_link", "file_link", "download_link", "link"))
+MEDIA_PRESENTATION_KINDS = frozenset(("video", "image", "file"))
+MAX_MEDIA_ATTACHMENTS_PER_TURN = 16
+_SENSITIVE_WORKSPACE_SEGMENTS = frozenset((
+    ".ssh", ".aws", ".gnupg", ".config", ".git", ".kube", ".docker",
+    ".npmrc", ".netrc", ".pypirc", "credentials.json", "cookies.json",
+))
+_SENSITIVE_WORKSPACE_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".kdbx")
 MESSAGE_EVENTS = (
     "delta.message_start",
     "delta.text_append",
@@ -138,6 +146,101 @@ def _cap_utf8_bytes(text: str, max_bytes: int, suffix: str = "\n…[truncated]")
 # Turn state: the part that mirrors MuseTurn
 # ---------------------------------------------------------------------------
 
+def validate_workspace_sandbox_path(sandbox_path: str) -> tuple[str, str, str]:
+    """Validate a Muse ``sandbox://workspace/...`` path and map it to ``/fs/raw/workspace/...``.
+
+    Returns ``(normalized_sandbox_path, encoded_raw_http_path, safe_filename)``.
+    Raises ``ValueError`` on traversal, control characters, or sensitive dotfiles/keys.
+    """
+    if not isinstance(sandbox_path, str):
+        raise ValueError("sandbox path must be a string")
+    raw = sandbox_path.strip().split("?", 1)[0].split("#", 1)[0]
+    prefix = "sandbox://workspace/"
+    if not raw.startswith(prefix) or len(raw) > 512:
+        raise ValueError("path must be within sandbox://workspace/")
+    rel = raw[len(prefix):]
+    if not rel or "\\" in rel or "\x00" in rel or any(ord(ch) < 32 or ord(ch) == 127 for ch in rel):
+        raise ValueError("invalid characters in workspace path")
+    segments = rel.split("/")
+    if len(segments) > 16:
+        raise ValueError("workspace path depth limit exceeded")
+    for seg in segments:
+        if not seg or seg in (".", ".."):
+            raise ValueError("path traversal segment rejected")
+        if seg.startswith("."):
+            raise ValueError("hidden workspace path segment rejected")
+        low = seg.lower()
+        if low in _SENSITIVE_WORKSPACE_SEGMENTS:
+            raise ValueError("sensitive workspace path rejected")
+    filename = segments[-1]
+    if filename.lower().endswith(_SENSITIVE_WORKSPACE_SUFFIXES):
+        raise ValueError("sensitive workspace file extension rejected")
+    normalized = prefix + "/".join(segments)
+    encoded_http = "/fs/raw/workspace/" + "/".join(
+        urllib.parse.quote(seg, safe="._-~") for seg in segments
+    )
+    return normalized, encoded_http, filename
+
+
+def _format_human_bytes(num_bytes: int) -> str:
+    if num_bytes <= 0:
+        return ""
+    if num_bytes >= 1024 * 1024:
+        return f"{num_bytes / (1024 * 1024):.1f} MB"
+    if num_bytes >= 1024:
+        return f"{num_bytes / 1024:.1f} KB"
+    return f"{num_bytes} B"
+
+
+@dataclass(frozen=True)
+class MediaAttachment:
+    """One cloud workspace media attachment announced via ``delta.presentation``."""
+
+    media_id: str
+    kind: str  # "video" | "image" | "file"
+    sandbox_path: str
+    filename: str
+    mime: str = ""
+    byte_len: int = 0
+    label: str = ""
+    duration_ms: int = 0
+    width: int = 0
+    height: int = 0
+
+    def as_safe_dict(self) -> dict[str, Any]:
+        return {
+            "media_id": self.media_id,
+            "kind": self.kind,
+            "sandbox_path": self.sandbox_path,
+            "filename": self.filename,
+            "mime": self.mime,
+            "byte_len": self.byte_len,
+            "label": self.label,
+            "duration_ms": self.duration_ms,
+            "width": self.width,
+            "height": self.height,
+        }
+
+
+def format_media_fallback_notice(
+    att: MediaAttachment, *, reason: str | None = None
+) -> str:
+    """Human-readable fallback text when a Muse cloud attachment cannot be forwarded directly."""
+    kind_label = {"video": "视频", "image": "图片", "file": "文件"}.get(att.kind, "附件")
+    size_str = _format_human_bytes(att.byte_len)
+    display_name = att.filename or att.label or kind_label
+    meta = f"（{size_str}）" if size_str else ""
+    if reason:
+        return (
+            f"📎 Muse 附带了{kind_label} `{display_name}`{meta}，直传失败（{reason}），"
+            "可回复让 Muse 生成临时下载链接。"
+        )
+    return (
+        f"📎 Muse 附带了{kind_label} `{display_name}`{meta}，当前未开启云端附件直传，"
+        "可回复让 Muse 生成临时下载链接。"
+    )
+
+
 @dataclass
 class Reply:
     """One assistant message answering the request, as it stands now."""
@@ -173,6 +276,7 @@ class TurnView:
         self.acknowledged = False
         self.pending: list[dict[str, Any]] = []
         self.replies: dict[str, Reply] = {}
+        self.media_attachments: dict[str, MediaAttachment] = {}
         self.task_finished = False
         self.task_result: str | None = None
         self.task_id: str | None = None
@@ -451,9 +555,17 @@ class TurnView:
         return [("reply", reply)]
 
     def _presentation(self, event: dict, payload: dict) -> list[tuple]:
-        """Convert renderable Muse presentation cards (e.g. external_link) into plain replies."""
+        """Convert Muse presentation cards (links + cloud video/image/file attachments)."""
         kind = str(payload.get("kind") or "").strip().lower()
+        if kind in MEDIA_PRESENTATION_KINDS:
+            return self._media_presentation(kind, event, payload)
         if kind not in RENDERABLE_PRESENTATION_KINDS:
+            if kind and kind != "option":
+                log.info(
+                    "Ignoring unsupported delta.presentation kind=%r keys=%s",
+                    kind,
+                    sorted(str(k) for k in payload.keys())[:12],
+                )
             return []
         message_id = payload.get("message_id") or event.get("message_id") or payload.get("id")
         if not isinstance(message_id, str) or not message_id:
@@ -509,9 +621,112 @@ class TurnView:
         self.changed.set()
         return [("reply", reply)]
 
+    def _media_presentation(
+        self, kind: str, event: dict, payload: dict
+    ) -> list[tuple]:
+        """Extract cloud workspace video/image/file attachments from ``delta.presentation``."""
+        message_id = payload.get("message_id") or event.get("message_id") or payload.get("id")
+        if not isinstance(message_id, str) or not message_id:
+            return []
+        parent = payload.get("reply_to_message_id") or payload.get("parent_message_id")
+        if parent and not self._linked(parent):
+            return []
+        if parent is None and not self.only_turn_on_session:
+            return []
+
+        data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+        raw_items: list[dict[str, Any]] = []
+        if kind == "video":
+            vids = data.get("videos")
+            if isinstance(vids, list):
+                raw_items = [x for x in vids if isinstance(x, dict)]
+            elif isinstance(data.get("video"), dict):
+                raw_items = [data["video"]]
+        elif kind == "image":
+            imgs = data.get("images")
+            if isinstance(imgs, list):
+                raw_items = [x for x in imgs if isinstance(x, dict)]
+            elif isinstance(data.get("image"), dict):
+                raw_items = [data["image"]]
+        elif kind == "file":
+            if isinstance(data.get("file"), dict):
+                raw_items = [data["file"]]
+            elif isinstance(data.get("files"), list):
+                raw_items = [x for x in data["files"] if isinstance(x, dict)]
+
+        if not raw_items:
+            return []
+
+        raw_id = payload.get("id")
+        raw_pres_id = (
+            str(raw_id).strip()
+            if isinstance(raw_id, (str, int)) and not isinstance(raw_id, bool)
+            else ""
+        )
+        base_key = (
+            f"media:{message_id}:{raw_pres_id}"
+            if raw_pres_id and raw_pres_id != message_id
+            else f"media:{message_id}"
+        )
+
+        out: list[tuple] = []
+        for idx, item in enumerate(raw_items):
+            if item.get("missing") is True:
+                continue
+            raw_path = str(item.get("path") or "").strip()
+            if not raw_path:
+                continue
+            try:
+                norm_path, _http_path, filename = validate_workspace_sandbox_path(raw_path)
+            except ValueError:
+                log.info(
+                    "Skipping non-workspace or unsafe media presentation path for kind=%s",
+                    kind,
+                )
+                continue
+            media_id = f"{base_key}:{idx}" if len(raw_items) > 1 else base_key
+            if media_id in self.media_attachments:
+                continue
+            if len(self.media_attachments) >= MAX_MEDIA_ATTACHMENTS_PER_TURN:
+                log.warning(
+                    "Muse returned >%d media attachments for one turn; ignoring %s",
+                    MAX_MEDIA_ATTACHMENTS_PER_TURN,
+                    media_id,
+                )
+                break
+            def _safe_int(val: Any) -> int:
+                if isinstance(val, bool) or val is None:
+                    return 0
+                try:
+                    return max(0, int(val))
+                except (TypeError, ValueError):
+                    return 0
+
+            att = MediaAttachment(
+                media_id=media_id,
+                kind=kind,
+                sandbox_path=norm_path,
+                filename=strip_controls(filename)[:200],
+                mime=strip_controls(str(item.get("mime") or item.get("mime_type") or "")).strip()[:120],
+                byte_len=_safe_int(item.get("byte_len") or item.get("size")),
+                label=strip_controls(str(item.get("label") or payload.get("display_text") or "")).strip()[:200],
+                duration_ms=_safe_int(item.get("duration_ms")),
+                width=_safe_int(item.get("width")),
+                height=_safe_int(item.get("height")),
+            )
+            self.media_attachments[media_id] = att
+            self.seen_message_ids.add(media_id)
+            out.append(("media", att.as_safe_dict()))
+
+        if out:
+            self.last_activity = time.monotonic()
+            self.changed.set()
+        return out
+
     # -- completion rules (MuseTurn.complete / settled) ----------------------
     def complete(self, now: float | None = None) -> bool:
         now = time.monotonic() if now is None else now
+        has_output = bool(self.replies) or bool(self.media_attachments)
         return (
             self.acknowledged
             and not self.busy
@@ -519,12 +734,13 @@ class TurnView:
             and all(reply.done for reply in self.replies.values())
             and (
                 self.task_finished
-                or (bool(self.replies) and now - self.last_activity >= REPLY_QUIET_S)
+                or (has_output and now - self.last_activity >= REPLY_QUIET_S)
             )
         )
 
     def settled(self, now: float | None = None) -> bool:
         now = time.monotonic() if now is None else now
+        has_output = bool(self.replies) or bool(self.media_attachments)
         return (
             self.acknowledged
             and self.task_finished
@@ -532,7 +748,7 @@ class TurnView:
             and not self.has_pending_approval
             and all(reply.done for reply in self.replies.values())
             and now - self.last_activity
-            >= (EMPTY_REPLY_GRACE_S if self.replies else REPLY_QUIET_S)
+            >= (EMPTY_REPLY_GRACE_S if has_output else REPLY_QUIET_S)
         )
 
     def joined_text(self) -> str:

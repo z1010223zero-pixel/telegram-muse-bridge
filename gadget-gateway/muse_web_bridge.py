@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import logging
 import os
@@ -18,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from muse_artifacts import ArtifactError, ArtifactRecord, ArtifactStore
+from muse_delivery import validate_workspace_sandbox_path
 from muse_native_approvals import ALLOWED_NATIVE_DECISIONS
 
 log = logging.getLogger("tg_muse_gateway.web_bridge")
@@ -637,3 +639,150 @@ async def open_browser_watch_session(
     except BaseException:
         await session.close()
         raise
+
+
+DEFAULT_WORKSPACE_FILE_MAX_BYTES = 20 * 1024 * 1024
+HARD_WORKSPACE_FILE_MAX_BYTES = 50 * 1024 * 1024
+_MAX_FRAMED_HEADER_BYTES = 64 * 1024
+
+
+async def fetch_workspace_file(
+    account: str,
+    user: str,
+    expected_sha256: str,
+    sandbox_path: str,
+    *,
+    max_bytes: int = DEFAULT_WORKSPACE_FILE_MAX_BYTES,
+    timeout_sec: float = 60.0,
+    worker_python: str | None = None,
+    extra_pythonpath: str | None = None,
+) -> tuple[bytes | None, dict[str, Any]]:
+    """Fetch an allowlisted ``sandbox://workspace/...`` file via the isolated Noise worker."""
+    try:
+        norm_path, _http_path, _filename = validate_workspace_sandbox_path(sandbox_path)
+    except ValueError:
+        return None, {"ok": False, "code": "invalid_workspace_path"}
+
+    cap = max(1024, min(HARD_WORKSPACE_FILE_MAX_BYTES, int(max_bytes)))
+    uid, gid, home_dir = _validate_worker_identity(user, expected_sha256)
+    script_path = str(_WEB_CONTROL_SCRIPT)
+    env = {
+        "HOME": home_dir,
+        "PATH": "/usr/bin:/bin",
+        "LANG": "C.UTF-8",
+        "PYTHONPATH": _discover_extra_pythonpath(extra_pythonpath),
+    }
+    args = [
+        "fetch-workspace-file",
+        expected_sha256,
+        norm_path,
+        "--max-bytes",
+        str(cap),
+    ]
+    proc = await asyncio.create_subprocess_exec(
+        _resolve_worker_python(worker_python),
+        "-s",
+        script_path,
+        *args,
+        user=uid,
+        group=gid,
+        extra_groups=[],
+        umask=0o077,
+        cwd=home_dir,
+        env=env,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    try:
+        assert proc.stdout is not None
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + float(timeout_sec)
+        header_buf = bytearray()
+        body_buf = bytearray()
+
+        # 1. Read the single newline-terminated JSON header line
+        while True:
+            nl = header_buf.find(b"\n")
+            if nl >= 0:
+                raw_header = bytes(header_buf[:nl])
+                leftover = bytes(header_buf[nl + 1:])
+                if leftover:
+                    body_buf.extend(leftover)
+                break
+            if len(header_buf) > _MAX_FRAMED_HEADER_BYTES:
+                return None, {"ok": False, "code": "header_overflow"}
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise asyncio.TimeoutError
+            chunk = await asyncio.wait_for(proc.stdout.read(65536), timeout=remaining)
+            if not chunk:
+                raw_header = bytes(header_buf)
+                break
+            header_buf.extend(chunk)
+
+        text = raw_header.decode("utf-8", "replace").strip()
+        if not text:
+            await asyncio.wait_for(proc.wait(), timeout=5.0)
+            return None, {"ok": False, "code": f"empty_exit_{proc.returncode}"}
+        try:
+            meta = json.loads(text)
+        except (ValueError, json.JSONDecodeError):
+            return None, {"ok": False, "code": "malformed_json"}
+        if not isinstance(meta, dict):
+            return None, {"ok": False, "code": "invalid_json_type"}
+        if not meta.get("ok"):
+            return None, meta
+
+        expected_len = int(meta.get("byte_len") or 0)
+        expected_digest = str(meta.get("sha256") or "").strip().lower()
+        if expected_len <= 0 or expected_len > cap or not _SHA256_RE.fullmatch(expected_digest):
+            return None, {"ok": False, "code": "invalid_file_metadata"}
+
+        # 2. Read exact expected_len raw bytes
+        while len(body_buf) < expected_len:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise asyncio.TimeoutError
+            need = min(65536, expected_len - len(body_buf))
+            chunk = await asyncio.wait_for(proc.stdout.read(need), timeout=remaining)
+            if not chunk:
+                break
+            body_buf.extend(chunk)
+
+        if len(body_buf) != expected_len:
+            return None, {"ok": False, "code": "truncated_stream"}
+
+        data = bytes(body_buf)
+        if hashlib.sha256(data).hexdigest() != expected_digest:
+            return None, {"ok": False, "code": "sha256_mismatch"}
+
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=5.0)
+        except asyncio.TimeoutError:
+            pass
+        return data, meta
+    except asyncio.TimeoutError:
+        log.warning("[%s] Web control workspace file fetch timed out", account)
+        return None, {"ok": False, "code": "timeout"}
+    finally:
+        if proc.returncode is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError, OSError):
+                try:
+                    proc.terminate()
+                except ProcessLookupError:
+                    pass
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=5.0)
+            except asyncio.TimeoutError:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
+                await proc.wait()

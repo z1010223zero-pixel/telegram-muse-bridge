@@ -32,7 +32,8 @@
     "ambient_window_sec": 86400,
     "allow_legacy_text_approvals": false,
     "enable_streaming_replies": true,
-    "stream_edit_interval_sec": 1.5
+    "stream_edit_interval_sec": 1.5,
+    "enable_cloud_media_forwarding": false
   },
   "accounts": [
     {

@@ -42,6 +42,7 @@ class WeChatAccountConfig:
     notify_native_approvals: bool | None = None
     enable_native_approvals: bool | None = None
     enable_browser_screenshots: bool | None = None
+    enable_cloud_media_forwarding: bool | None = None
 
     def get_start_cmd(self) -> list[str]:
         return self.start_cmd or ["systemctl", "start", self.systemd_unit]
@@ -79,6 +80,7 @@ class WeChatGatewayConfig:
     notify_native_approvals: bool = False
     enable_native_approvals: bool = False
     enable_browser_screenshots: bool = False
+    enable_cloud_media_forwarding: bool = False
     web_control_python: str | None = None
     accounts: tuple[WeChatAccountConfig, ...] = ()
 
@@ -292,6 +294,9 @@ def load_wechat_config(path: str | Path) -> WeChatGatewayConfig:
         item_enable_screen = item.get("enable_browser_screenshots")
         if item_enable_screen is not None and not isinstance(item_enable_screen, bool):
             raise ValueError(f"accounts[{index}].enable_browser_screenshots must be a boolean")
+        item_enable_cloud_media = item.get("enable_cloud_media_forwarding")
+        if item_enable_cloud_media is not None and not isinstance(item_enable_cloud_media, bool):
+            raise ValueError(f"accounts[{index}].enable_cloud_media_forwarding must be a boolean")
 
         accounts.append(
             WeChatAccountConfig(
@@ -314,6 +319,7 @@ def load_wechat_config(path: str | Path) -> WeChatGatewayConfig:
                 notify_native_approvals=item_notify_native,
                 enable_native_approvals=item_enable_native,
                 enable_browser_screenshots=item_enable_screen,
+                enable_cloud_media_forwarding=item_enable_cloud_media,
             )
         )
 
@@ -338,6 +344,9 @@ def load_wechat_config(path: str | Path) -> WeChatGatewayConfig:
     enable_browser_screenshots = raw.get("enable_browser_screenshots", False)
     if not isinstance(enable_browser_screenshots, bool):
         raise ValueError("enable_browser_screenshots must be a boolean")
+    enable_cloud_media_forwarding = raw.get("enable_cloud_media_forwarding", False)
+    if not isinstance(enable_cloud_media_forwarding, bool):
+        raise ValueError("enable_cloud_media_forwarding must be a boolean")
     web_control_python = str(raw.get("web_control_python") or "").strip() or None
     burst_idle_reset = raw.get("burst_idle_reset", True)
     if not isinstance(burst_idle_reset, bool):
@@ -415,6 +424,7 @@ def load_wechat_config(path: str | Path) -> WeChatGatewayConfig:
         notify_native_approvals=notify_native_approvals,
         enable_native_approvals=enable_native_approvals,
         enable_browser_screenshots=enable_browser_screenshots,
+        enable_cloud_media_forwarding=enable_cloud_media_forwarding,
         web_control_python=web_control_python,
         accounts=tuple(accounts),
     )

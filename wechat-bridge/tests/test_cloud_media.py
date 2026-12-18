@@ -1,0 +1,201 @@
+"""Offline tests for WeChat cloud media attachment forwarding."""
+
+from __future__ import annotations
+
+import _bootstrap  # noqa: F401
+
+import json
+import os
+import stat
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+import httpx
+
+from muse_delivery import MediaAttachment
+from wechat_bridge.models import Credentials
+from wechat_bridge.notifier import WeChatNotifier
+from wechat_bridge.security import CredentialStore
+from wechat_bridge.service import WeChatService
+from wechat_bridge.service_config import (
+    WeChatAccountConfig,
+    WeChatGatewayConfig,
+    load_wechat_config,
+)
+
+
+class WeChatCloudMediaTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="wechat-cloud-media-")
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        dns = patch(
+            "wechat_bridge.security.resolve_public_addresses",
+            return_value=["93.184.216.34"],
+        )
+        dns.start()
+        self.addCleanup(dns.stop)
+
+    def _make_service(self, *, enable_forwarding: bool = False) -> WeChatService:
+        cred_dir = self.root / "creds"
+        CredentialStore(cred_dir / "wx1").save(
+            Credentials(
+                token="tok-secret-1",
+                bot_id="bot-1",
+                user_id="owner-1",
+                baseurl="https://ilinkai.weixin.qq.com",
+            )
+        )
+        cfg = WeChatGatewayConfig(
+            turn_db=str(self.root / "turns.sqlite3"),
+            state_file=str(self.root / "state.json"),
+            credential_dir=str(cred_dir),
+            inbox_dir=str(self.root / "inbox"),
+            enable_cloud_media_forwarding=False,
+            accounts=(
+                WeChatAccountConfig(
+                    name="wx1",
+                    muse_account="duoji",
+                    socket_path=str(self.root / "muse.sock"),
+                    systemd_unit="musegadget@duoji.service",
+                    web_wake_profile="muse-wake-duoji",
+                    web_wake_vm_sha256="a" * 64,
+                    enable_cloud_media_forwarding=enable_forwarding,
+                ),
+            ),
+        )
+        transport = httpx.MockTransport(lambda _req: httpx.Response(200, json={"ret": 0}))
+        svc = WeChatService(cfg, transports={"wx1": transport})
+        svc.initialize()
+        self.addCleanup(self._cleanup_service, svc)
+        return svc
+
+    def _cleanup_service(self, svc: WeChatService) -> None:
+        if svc.store is not None:
+            svc.store.close()
+        if svc.lease_store is not None:
+            svc.lease_store.close()
+        if svc.alert_store is not None:
+            svc.alert_store.close()
+
+    def test_load_wechat_config_parses_cloud_media_flag(self) -> None:
+        cfg_file = self.root / "config.json"
+        base = {
+            "turn_db": str(self.root / "turns.sqlite3"),
+            "state_file": str(self.root / "state.json"),
+            "credential_dir": str(self.root / "creds"),
+            "inbox_dir": str(self.root / "inbox"),
+            "accounts": [
+                {
+                    "name": "wx1",
+                    "muse_account": "duoji",
+                    "socket_path": str(self.root / "muse.sock"),
+                    "systemd_unit": "musegadget@duoji.service",
+                }
+            ],
+        }
+        cfg_file.write_text(json.dumps(base), encoding="utf-8")
+        loaded = load_wechat_config(cfg_file)
+        self.assertFalse(loaded.enable_cloud_media_forwarding)
+        self.assertIsNone(loaded.accounts[0].enable_cloud_media_forwarding)
+
+        base["accounts"][0]["enable_cloud_media_forwarding"] = True
+        cfg_file.write_text(json.dumps(base), encoding="utf-8")
+        loaded2 = load_wechat_config(cfg_file)
+        self.assertTrue(loaded2.accounts[0].enable_cloud_media_forwarding)
+
+        base["accounts"][0]["enable_cloud_media_forwarding"] = "yes"
+        cfg_file.write_text(json.dumps(base), encoding="utf-8")
+        with self.assertRaises(ValueError):
+            load_wechat_config(cfg_file)
+
+    async def test_deliver_cloud_media_disabled_and_enabled(self) -> None:
+        video_att = MediaAttachment(
+            media_id="media:m1:0",
+            kind="video",
+            sandbox_path="sandbox://workspace/ep01.mp4",
+            filename="ep01.mp4",
+            mime="video/mp4",
+            byte_len=2048,
+            label="第1集",
+        )
+        image_att = MediaAttachment(
+            media_id="media:m2:0",
+            kind="image",
+            sandbox_path="sandbox://workspace/cover-a.jpg",
+            filename="cover-a.jpg",
+            mime="image/jpeg",
+            byte_len=1024,
+            label="封面A",
+        )
+        file_att = MediaAttachment(
+            media_id="media:m3:0",
+            kind="file",
+            sandbox_path="sandbox://workspace/publish-pack.md",
+            filename="publish-pack.md",
+            mime="text/markdown",
+            byte_len=256,
+            label="发布包",
+        )
+
+        # 1. Disabled -> fallback notice, no worker fetch
+        svc_off = self._make_service(enable_forwarding=False)
+        rt_off = svc_off.runtimes["duoji"]
+        assert svc_off.outbox is not None
+        notifier_off = WeChatNotifier(
+            svc_off.outbox, account="duoji", destination="owner-1", turn_id="t-off"
+        )
+        notifier_off.publish = AsyncMock(return_value=True)  # type: ignore[method-assign]
+        svc_off._fetch_workspace_file = AsyncMock()
+        ok = await svc_off._deliver_cloud_media(rt_off, notifier_off, video_att)
+        self.assertTrue(ok)
+        svc_off._fetch_workspace_file.assert_not_called()
+        notifier_off.publish.assert_awaited_once()
+        self.assertIn("ep01.mp4", notifier_off.publish.await_args.args[0])
+
+        # 2. Enabled -> stages 0600 files under artifact_store.root and dispatches video/image/file
+        svc_on = self._make_service(enable_forwarding=True)
+        rt_on = svc_on.runtimes["duoji"]
+        assert svc_on.outbox is not None
+        notifier_on = WeChatNotifier(
+            svc_on.outbox, account="duoji", destination="owner-1", turn_id="t-on"
+        )
+        notifier_on.publish = AsyncMock(return_value=True)  # type: ignore[method-assign]
+        notifier_on.publish_video = AsyncMock(return_value=True)  # type: ignore[method-assign]
+        notifier_on.publish_image = AsyncMock(return_value=True)  # type: ignore[method-assign]
+        notifier_on.publish_file = AsyncMock(return_value=True)  # type: ignore[method-assign]
+
+        async def _fake_fetch(_acct, _prof, _sha, spath, **_kw):
+            if spath.endswith(".mp4"):
+                return b"MP4BYTES", {"ok": True, "filename": "ep01.mp4"}
+            if spath.endswith(".jpg"):
+                return b"\xff\xd8\xffJPG", {"ok": True, "filename": "cover-a.jpg"}
+            return b"# pack\n", {"ok": True, "filename": "publish-pack.md"}
+
+        svc_on._fetch_workspace_file = _fake_fetch
+
+        self.assertTrue(await svc_on._deliver_cloud_media(rt_on, notifier_on, video_att))
+        self.assertTrue(await svc_on._deliver_cloud_media(rt_on, notifier_on, image_att))
+        self.assertTrue(await svc_on._deliver_cloud_media(rt_on, notifier_on, file_att))
+
+        notifier_on.publish_video.assert_awaited_once()
+        notifier_on.publish_image.assert_awaited_once()
+        notifier_on.publish_file.assert_awaited_once()
+
+        staged_video = Path(notifier_on.publish_video.await_args.args[0])
+        self.assertTrue(staged_video.is_file())
+        self.assertIn(svc_on.artifact_store.root.resolve(), staged_video.resolve().parents)
+        self.assertEqual(stat.S_IMODE(os.stat(staged_video).st_mode), 0o600)
+        self.assertEqual(staged_video.read_bytes(), b"MP4BYTES")
+
+        # 3. Fetch error -> graceful fallback notice
+        svc_on._fetch_workspace_file = AsyncMock(return_value=(None, {"ok": False, "code": "vm_sleeping"}))
+        self.assertTrue(await svc_on._deliver_cloud_media(rt_on, notifier_on, video_att))
+        notifier_on.publish.assert_awaited_once()
+        self.assertIn("休眠", notifier_on.publish.await_args.args[0])
+
+
+if __name__ == "__main__":
+    unittest.main()
