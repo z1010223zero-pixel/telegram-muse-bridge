@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "telegram-muse-bridge"
-version = "3.6.3"
+version = "3.6.4"
 description = "Telegram and WeChat iLink on-demand bridge and ops diagnostics for Meta Muse"
 readme = "README.md"
 license = { text = "MIT" }
@@ -39,11 +39,13 @@ py-modules = [
     "muse_delivery",
     "muse_doctor",
     "muse_native_approvals",
+    "muse_profile",
     "muse_scheduler",
     "muse_stt",
     "muse_turn_driver",
     "muse_web_bridge",
     "muse_web_control",
+    "muse_web_wake",
     "runtime_lease",
     "tg_api",
     "tg_muse_ondemand_gateway",

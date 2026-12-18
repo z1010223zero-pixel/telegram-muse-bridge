@@ -73,6 +73,7 @@ def validate_service_url(
     require_path_root: bool = False,
     allow_query: bool = False,
     allow_fake_ip_dns: bool = False,
+    resolve_dns: bool = True,
 ) -> str:
     """Validate a service URL before every request.
 
@@ -113,19 +114,22 @@ def validate_service_url(
         raise SecurityError("service host is not allowlisted")
     if require_path_root and parsed.path not in ("", "/"):
         raise SecurityError("redirect host must not include a path")
+    if host == "localhost" or host.endswith((".localhost", ".local", ".internal", ".arpa")):
+        raise SecurityError("reserved local service hostname is not allowed")
     try:
         literal = ipaddress.ip_address(host)
     except ValueError:
         literal = None
-    if literal is not None and not literal.is_global:
+    if literal is not None and (not literal.is_global or literal.is_multicast):
         raise SecurityError("non-public IP is not allowed")
     # Reject unusual numeric host forms even if they somehow appear in an
     # injected test allowlist (127.1, 2130706433, 0x7f000001, ...).
     if literal is None and not any(c.isalpha() for c in host):
         raise SecurityError("numeric service hosts are not allowed")
-    resolve_public_addresses(
-        host, 443, resolver=resolver, allow_fake_ip_dns=allow_fake_ip_dns
-    )
+    if resolve_dns:
+        resolve_public_addresses(
+            host, 443, resolver=resolver, allow_fake_ip_dns=allow_fake_ip_dns
+        )
     return url
 
 

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import ipaddress
 import json
 import re
 from dataclasses import dataclass, field
@@ -131,12 +130,10 @@ def validate_alert_webhook_url(
 ) -> str | None:
     """Validate optional alert webhook URL with HTTPS + SSRF checks.
 
-    When ``resolve_dns=False`` (used at config-load / offline healthcheck time),
-    performs strict static validation (HTTPS, port 443, no credentials/fragment,
-    no localhost/.local/.internal, no literal private/loopback/link-local IPs)
-    without live DNS resolution so offline healthchecks and cold boots cannot
-    fail on transient DNS outages. Delivery-time calls keep ``resolve_dns=True``
-    for full DNS SSRF checks and IP pinning.
+    Delegates to ``security.validate_service_url`` so config-load validation
+    (``resolve_dns=False``) and delivery-time validation (``resolve_dns=True``)
+    share the exact same static URL, host, port, and numeric-IP rules.
+    Never includes the raw URL in error text.
     """
     if raw is None or raw == "":
         return None
@@ -152,31 +149,6 @@ def validate_alert_webhook_url(
     host = (parsed.hostname or "").strip().lower()
     if not host:
         raise ValueError("alert_webhook_url must include a hostname")
-    if not resolve_dns and resolver is None:
-        if (
-            parsed.scheme.lower() != "https"
-            or parsed.username is not None
-            or parsed.password is not None
-            or parsed.fragment
-            or parsed.port not in (None, 443)
-        ):
-            raise ValueError(
-                "alert_webhook_url must be HTTPS on port 443 without credentials or fragment"
-            )
-        bare_host = host.rstrip(".")
-        if (
-            not bare_host
-            or bare_host == "localhost"
-            or bare_host.endswith((".localhost", ".local", ".internal", ".arpa"))
-        ):
-            raise ValueError("alert_webhook_url host is not allowed")
-        try:
-            literal_ip = ipaddress.ip_address(bare_host)
-        except ValueError:
-            literal_ip = None
-        if literal_ip is not None and not literal_ip.is_global:
-            raise ValueError("alert_webhook_url must not target a non-public IP address")
-        return value
     validate_service_url = _load_validate_service_url()
     return validate_service_url(
         value,
@@ -184,6 +156,7 @@ def validate_alert_webhook_url(
         resolver=resolver,
         allow_query=True,
         allow_fake_ip_dns=allow_fake_ip_dns,
+        resolve_dns=resolve_dns,
     )
 
 

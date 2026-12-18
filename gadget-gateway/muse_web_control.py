@@ -1310,7 +1310,9 @@ async def cmd_fetch_workspace_file(
         status, raw = await _stream_binary_media(session, encoded_http_path, max_bytes=cap)
     except ArtifactError:
         return {"ok": False, "code": "file_too_large", "max_bytes": cap}, b""
-    except (ConnectionError, TimeoutError):
+    except asyncio.CancelledError:
+        raise
+    except Exception:
         return {"ok": False, "code": "stream_error"}, b""
     finally:
         await _close_noise_session(stop, runner)

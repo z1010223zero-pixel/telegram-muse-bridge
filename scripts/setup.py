@@ -1246,6 +1246,12 @@ def run_wizard(
                 web_wake_profile
                 or enable_native_approvals
                 or enable_browser_screenshots
+                or bool(wx_cfg.get("enable_cloud_media_forwarding"))
+                or any(
+                    bool(acct.get("enable_cloud_media_forwarding"))
+                    for acct in wx_cfg.get("accounts", [])
+                    if isinstance(acct, dict)
+                )
             )
             wx_unit = render_wechat_systemd_unit(
                 install_dir=args.install_dir,

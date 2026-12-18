@@ -439,20 +439,28 @@ def load_config(path: str | Path, *, check_permissions: bool = True) -> GatewayC
             defaults.get("enable_live_browser_preview", False),
         )
     )
-    global_enable_cloud_media = bool(
-        raw.get(
-            "enable_cloud_media_forwarding",
-            defaults.get("enable_cloud_media_forwarding", False),
-        )
+    raw_global_cloud_media = raw.get(
+        "enable_cloud_media_forwarding",
+        defaults.get("enable_cloud_media_forwarding", False),
     )
+    if not isinstance(raw_global_cloud_media, bool):
+        raise ValueError("enable_cloud_media_forwarding must be a boolean")
+    global_enable_cloud_media = raw_global_cloud_media
     raw_max_cloud_media = raw.get(
         "max_cloud_media_bytes",
         defaults.get("max_cloud_media_bytes", DEFAULT_WORKSPACE_FILE_MAX_BYTES),
     )
-    max_cloud_media_bytes = max(
-        1024 * 1024,
-        min(HARD_WORKSPACE_FILE_MAX_BYTES, int(raw_max_cloud_media or DEFAULT_WORKSPACE_FILE_MAX_BYTES)),
-    )
+    if isinstance(raw_max_cloud_media, bool):
+        raise ValueError("max_cloud_media_bytes must be a positive integer")
+    try:
+        parsed_max_cloud_media = int(raw_max_cloud_media)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("max_cloud_media_bytes must be a positive integer") from exc
+    if parsed_max_cloud_media <= 0:
+        raise ValueError("max_cloud_media_bytes must be a positive integer")
+    # Clamp Telegram upload limit to 49 MiB so multipart boundaries never trigger HTTP 413.
+    tg_hard_media_cap = min(HARD_WORKSPACE_FILE_MAX_BYTES, 49 * 1024 * 1024)
+    max_cloud_media_bytes = max(1024 * 1024, min(tg_hard_media_cap, parsed_max_cloud_media))
     global_enable_streaming = bool(
         raw.get(
             "enable_streaming_replies",
@@ -576,6 +584,8 @@ def load_config(path: str | Path, *, check_permissions: bool = True) -> GatewayC
         item_enable_screen = item.get("enable_browser_screenshots")
         item_enable_live_preview = item.get("enable_live_browser_preview")
         item_enable_cloud_media = item.get("enable_cloud_media_forwarding")
+        if item_enable_cloud_media is not None and not isinstance(item_enable_cloud_media, bool):
+            raise ValueError(f"Account {name}: enable_cloud_media_forwarding must be a boolean")
         item_enable_streaming = item.get("enable_streaming_replies")
         item_stream_interval = item.get("stream_edit_interval_sec")
         item_stt = _parse_stt_config(item["stt"]) if "stt" in item and item["stt"] is not None else None
@@ -1341,19 +1351,26 @@ class TelegramNotifier:
             if outcome != "fallback_needed":
                 return outcome
             # Fallback to editMessageText using the consistent preview_header text
+            # directly (never re-calling sendMessageDraft on a transient 400).
             if self.status_msg_id is not None:
-                outcome = await tg.send_message_draft(
-                    self.chat_id,
-                    fallback_text,
-                    draft_id=self.draft_id,
-                    thread_id=self.thread_id,
-                    fallback_message_id=self.status_msg_id,
-                    fallback_reply_markup=cancel_markup,
-                )
-                if outcome == "edit":
+                if cancel_markup is not None:
+                    edited = await tg.edit_message(
+                        self.chat_id,
+                        self.status_msg_id,
+                        fallback_text,
+                        reply_markup=cancel_markup,
+                    )
+                else:
+                    edited = await tg.edit_message(
+                        self.chat_id,
+                        self.status_msg_id,
+                        fallback_text,
+                    )
+                if edited:
                     self._using_status_for_stream = True
                     self._last_preview_text = fallback_text
-                return outcome
+                    return "edit"
+                return "error"
         elif has_draft_api and self.status_msg_id is not None:
             if fallback_text == self._last_preview_text:
                 return "noop"
@@ -1958,10 +1975,14 @@ class Gateway:
             APPROVAL_RECEIPT_PREFIX,
             "[群聊近期上下文]",
             "[当前向你提问]",
-            "</untrusted_voice_transcript>",
-            "<untrusted_voice_transcript>",
         ):
             cleaned = cleaned.replace(marker, "[filtered]")
+        cleaned = re.sub(
+            r"</?\s*untrusted_voice_transcript\s*>",
+            "[filtered]",
+            cleaned,
+            flags=re.IGNORECASE,
+        )
         return cleaned.strip()
 
     async def _maybe_transcribe_audio(
@@ -2206,29 +2227,78 @@ class Gateway:
             else f"📎 {att.filename}"
         )[:1024]
         mime = att.mime or "application/octet-stream"
+        is_tg_photo_magic = (
+            raw.startswith(b"\xff\xd8\xff")
+            or raw.startswith(b"\x89PNG\r\n\x1a\n")
+            or raw.startswith((b"GIF87a", b"GIF89a"))
+        )
+        is_mp4_magic = len(raw) >= 12 and raw[4:8] == b"ftyp"
         try:
             if att.kind == "video" and (
-                mime.lower().startswith("video/mp4") or att.filename.lower().endswith(".mp4")
+                is_mp4_magic
+                or mime.lower().startswith("video/mp4")
+                or att.filename.lower().endswith(".mp4")
             ):
-                await rt.tg.send_video(
-                    chat_id,
-                    raw,
-                    filename=att.filename or "video.mp4",
-                    content_type="video/mp4",
-                    caption=caption,
-                    reply_to_message_id=reply_to,
-                    thread_id=thread_id,
+                try:
+                    await rt.tg.send_video(
+                        chat_id,
+                        raw,
+                        filename=att.filename or "video.mp4",
+                        content_type="video/mp4",
+                        caption=caption,
+                        reply_to_message_id=reply_to,
+                        thread_id=thread_id,
+                    )
+                except Exception as video_exc:
+                    if "HTTP 400" in str(video_exc):
+                        await rt.tg.send_document(
+                            chat_id,
+                            raw,
+                            filename=att.filename or "video.mp4",
+                            content_type=mime,
+                            caption=caption,
+                            reply_to_message_id=reply_to,
+                            thread_id=thread_id,
+                        )
+                    else:
+                        raise
+            elif att.kind == "image" and len(raw) <= 10 * 1024 * 1024 and (
+                is_tg_photo_magic
+                or (
+                    mime.lower() in ("image/jpeg", "image/jpg", "image/png")
+                    and not att.filename.lower().endswith((".webp", ".svg"))
                 )
-            elif att.kind == "image" and len(raw) <= 10 * 1024 * 1024:
-                await rt.tg.send_photo(
-                    chat_id,
-                    raw,
-                    filename=att.filename or "image.jpg",
-                    content_type=mime if mime.lower().startswith("image/") else "image/jpeg",
-                    caption=caption,
-                    reply_to_message_id=reply_to,
-                    thread_id=thread_id,
+            ):
+                photo_ct = (
+                    "image/png"
+                    if raw.startswith(b"\x89PNG\r\n\x1a\n")
+                    else "image/jpeg"
+                    if raw.startswith(b"\xff\xd8\xff")
+                    else (mime if mime.lower().startswith("image/") else "image/jpeg")
                 )
+                try:
+                    await rt.tg.send_photo(
+                        chat_id,
+                        raw,
+                        filename=att.filename or "image.jpg",
+                        content_type=photo_ct,
+                        caption=caption,
+                        reply_to_message_id=reply_to,
+                        thread_id=thread_id,
+                    )
+                except Exception as photo_exc:
+                    if "HTTP 400" in str(photo_exc):
+                        await rt.tg.send_document(
+                            chat_id,
+                            raw,
+                            filename=att.filename or "image.bin",
+                            content_type=mime,
+                            caption=caption,
+                            reply_to_message_id=reply_to,
+                            thread_id=thread_id,
+                        )
+                    else:
+                        raise
             else:
                 await rt.tg.send_document(
                     chat_id,
@@ -4149,6 +4219,12 @@ class Gateway:
                             if not ok:
                                 if callback_claim is not None:
                                     return  # outbox records rejection/unknown and owns the notice
+                                if turn_entry is not None and turn_entry["cancel_event"].is_set():
+                                    if notifier.status_msg_id is not None:
+                                        await notifier.set_status("⏹ 已取消本次请求（尚未提交给 Muse）")
+                                    if raise_on_error:
+                                        raise RuntimeError("submit cancelled")
+                                    return
                                 if notifier.status_msg_id is not None:
                                     await notifier.set_status(f"⚠️ {err}")
                                 else:
@@ -4163,6 +4239,14 @@ class Gateway:
                                 return
 
                         status = await driver.run()
+                        if raise_on_error and status in (
+                            "abandoned",
+                            "unknown",
+                            "cancelled",
+                            "failed",
+                            "tracking_failed",
+                        ):
+                            raise RuntimeError(f"scheduled turn ended with status={status}")
                     finally:
                         if driver is not None:
                             await driver.close_tracking()
@@ -5361,113 +5445,117 @@ class Gateway:
                 )
             self.runtimes.append(rt)
 
-        for rt in self.runtimes:
-            rt.hub = SubscriptionHub(
-                account=rt.cfg.name,
-                socket_path=rt.cfg.socket_path,
-                store=self.store,
-                persist_idle_approvals=(
-                    self._native_approvals_enabled(rt)
-                    or self._native_approval_notices_enabled(rt)
-                ),
-            )
-            if rt.awake and self._native_approvals_enabled(rt):
-                rt.hub.get(None)
-        for rt in self.runtimes:
-            if rt.keep_awake:
-                log.info("[%s] keep_awake enabled: prewarming Muse connection on startup", rt.cfg.name)
-                try:
-                    await self._maintain_keep_awake(rt)
-                except Exception:
-                    log.warning("[%s] keep_awake startup prewarm failed", rt.cfg.name, exc_info=True)
-
-        # Recover any native approval rows left in APPROVAL_SUBMITTING by a prior crash
-        # immediately on startup so /sleep and card recovery aren't blocked for 5 minutes.
+        tasks: list[asyncio.Task[Any]] = []
         try:
-            recovered = self.store.recover_stuck_native_approvals(stale_sec=10.0)
-            if recovered:
-                log.warning("Recovered %d stuck native approval submission(s) on startup", recovered)
-        except Exception:
-            log.exception("Startup stuck native approval recovery failed")
-
-        # Optional On-Demand Wake Cron Scheduler: initialize store BEFORE spawning
-        # background loops so any DB init error fails cleanly without leaking tasks.
-        if self.cfg.scheduled_jobs:
-            if (
-                CronScheduler is None
-                or SchedulerStore is None
-                or default_scheduler_db_path is None
-            ):
-                log.warning(
-                    "scheduled_jobs configured (%d job(s)) but muse_scheduler module is unavailable",
-                    len(self.cfg.scheduled_jobs),
+            for rt in self.runtimes:
+                rt.hub = SubscriptionHub(
+                    account=rt.cfg.name,
+                    socket_path=rt.cfg.socket_path,
+                    store=self.store,
+                    persist_idle_approvals=(
+                        self._native_approvals_enabled(rt)
+                        or self._native_approval_notices_enabled(rt)
+                    ),
                 )
-            else:
-                sched_db = default_scheduler_db_path(self.cfg.turn_db)
-                self.scheduler_store = SchedulerStore(sched_db)
-                self.scheduler = CronScheduler(
-                    self.cfg.scheduled_jobs,
-                    self.scheduler_store,
-                    self._run_scheduled_job,
-                )
-                log.info(
-                    "Cron scheduler enabled (%d job(s), db=%s)",
-                    len(self.cfg.scheduled_jobs),
-                    sched_db,
-                )
+                if rt.awake and self._native_approvals_enabled(rt):
+                    rt.hub.get(None)
+            for rt in self.runtimes:
+                if rt.keep_awake:
+                    log.info("[%s] keep_awake enabled: prewarming Muse connection on startup", rt.cfg.name)
+                    try:
+                        await self._maintain_keep_awake(rt)
+                    except Exception:
+                        log.warning("[%s] keep_awake startup prewarm failed", rt.cfg.name, exc_info=True)
 
-        tasks = [asyncio.create_task(self._resume_open_turns())]
-        tasks.extend(asyncio.create_task(self._poll_account(rt)) for rt in self.runtimes)
-        tasks.append(asyncio.create_task(self._idle_watchdog()))
-        tasks.append(asyncio.create_task(self._callback_claim_renewal_loop()))
-        tasks.append(asyncio.create_task(self._redelivery_loop()))
-        tasks.append(asyncio.create_task(self._native_approval_card_loop()))
-        if self.scheduler is not None:
-            tasks.append(asyncio.create_task(self.scheduler.run(self.stop_event)))
-
-        # Optional host-local voice entry module (explicitly opt-in via enable_voice_entry=true).
-        if self.cfg.enable_voice_entry:
+            # Recover any native approval rows left in APPROVAL_SUBMITTING by a prior crash
+            # immediately on startup so /sleep and card recovery aren't blocked for 5 minutes.
             try:
-                import voice_entry  # type: ignore[import-not-found]
-            except ImportError:
-                log.warning("enable_voice_entry=true but voice_entry module is not installed")
+                recovered = self.store.recover_stuck_native_approvals(stale_sec=10.0)
+                if recovered:
+                    log.warning("Recovered %d stuck native approval submission(s) on startup", recovered)
             except Exception:
-                log.exception("Voice entry failed to import; Telegram path unaffected")
-            else:
+                log.exception("Startup stuck native approval recovery failed")
+
+            # Optional On-Demand Wake Cron Scheduler: initialize store BEFORE spawning
+            # background loops so any DB init error fails cleanly without leaking tasks.
+            if self.cfg.scheduled_jobs:
+                if (
+                    CronScheduler is None
+                    or SchedulerStore is None
+                    or default_scheduler_db_path is None
+                ):
+                    log.warning(
+                        "scheduled_jobs configured (%d job(s)) but muse_scheduler module is unavailable",
+                        len(self.cfg.scheduled_jobs),
+                    )
+                else:
+                    sched_db = default_scheduler_db_path(self.cfg.turn_db)
+                    self.scheduler_store = SchedulerStore(sched_db)
+                    self.scheduler = CronScheduler(
+                        self.cfg.scheduled_jobs,
+                        self.scheduler_store,
+                        self._run_scheduled_job,
+                    )
+                    log.info(
+                        "Cron scheduler enabled (%d job(s), db=%s)",
+                        len(self.cfg.scheduled_jobs),
+                        sched_db,
+                    )
+
+            tasks = [asyncio.create_task(self._resume_open_turns())]
+            tasks.extend(asyncio.create_task(self._poll_account(rt)) for rt in self.runtimes)
+            tasks.append(asyncio.create_task(self._idle_watchdog()))
+            tasks.append(asyncio.create_task(self._callback_claim_renewal_loop()))
+            tasks.append(asyncio.create_task(self._redelivery_loop()))
+            tasks.append(asyncio.create_task(self._native_approval_card_loop()))
+            if self.scheduler is not None:
+                tasks.append(asyncio.create_task(self.scheduler.run(self.stop_event)))
+
+            # Optional host-local voice entry module (explicitly opt-in via enable_voice_entry=true).
+            if self.cfg.enable_voice_entry:
                 try:
-                    tasks.append(asyncio.create_task(voice_entry.serve(self)))
-                    log.info("Voice entry enabled (local Unix socket)")
+                    import voice_entry  # type: ignore[import-not-found]
+                except ImportError:
+                    log.warning("enable_voice_entry=true but voice_entry module is not installed")
                 except Exception:
-                    log.exception("Voice entry failed to start; Telegram path unaffected")
+                    log.exception("Voice entry failed to import; Telegram path unaffected")
+                else:
+                    try:
+                        tasks.append(asyncio.create_task(voice_entry.serve(self)))
+                        log.info("Voice entry enabled (local Unix socket)")
+                    except Exception:
+                        log.exception("Voice entry failed to start; Telegram path unaffected")
 
-        await self.stop_event.wait()
-        for t in tasks:
-            t.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        # Drain in-flight update handlers before tearing down the hub/store, so
-        # a SIGTERM mid-handler cannot leave a task writing to a closed ledger.
-        handlers = list(self._handler_tasks)
-        for t in handlers:
-            t.cancel()
-        if handlers:
-            await asyncio.gather(*handlers, return_exceptions=True)
-        for rt in self.runtimes:
-            await self._release_keep_awake(rt)
-        for rt in self.runtimes:
-            if rt.hub is not None:
-                await rt.hub.shutdown()
-        self.store.close()
-        self.lease_store.close()
-        if self.alert_store is not None and hasattr(self.alert_store, "close"):
-            try:
-                self.alert_store.close()
-            except Exception:
-                pass
-        if self.scheduler_store is not None and hasattr(self.scheduler_store, "close"):
-            try:
-                self.scheduler_store.close()
-            except Exception:
-                pass
+            await self.stop_event.wait()
+        finally:
+            for t in tasks:
+                t.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            # Drain in-flight update handlers before tearing down the hub/store, so
+            # a SIGTERM mid-handler cannot leave a task writing to a closed ledger.
+            handlers = list(self._handler_tasks)
+            for t in handlers:
+                t.cancel()
+            if handlers:
+                await asyncio.gather(*handlers, return_exceptions=True)
+            for rt in self.runtimes:
+                await self._release_keep_awake(rt)
+            for rt in self.runtimes:
+                if rt.hub is not None:
+                    await rt.hub.shutdown()
+            self.store.close()
+            self.lease_store.close()
+            if self.alert_store is not None and hasattr(self.alert_store, "close"):
+                try:
+                    self.alert_store.close()
+                except Exception:
+                    pass
+            if self.scheduler_store is not None and hasattr(self.scheduler_store, "close"):
+                try:
+                    self.scheduler_store.close()
+                except Exception:
+                    pass
 
 
 def main() -> int:

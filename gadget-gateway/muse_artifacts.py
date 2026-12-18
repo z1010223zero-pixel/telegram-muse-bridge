@@ -23,7 +23,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 DEFAULT_MAX_ARTIFACT_BYTES = 10 * 1024 * 1024       # 10 MiB (Telegram sendPhoto limit)
 DEFAULT_MAX_IMAGE_DIMENSION = 8192
@@ -412,10 +412,27 @@ class ArtifactStore:
                 raise ArtifactError("artifact SHA-256 mismatch")
         return data
 
-    def cleanup_expired(self, *, now: float | None = None) -> int:
-        """Delete expired regular files under ``self.root`` without following symlinks."""
+    def cleanup_expired(
+        self,
+        *,
+        now: float | None = None,
+        protected_paths: Iterable[str | Path] | None = None,
+    ) -> int:
+        """Delete expired regular files under ``self.root`` without following symlinks.
+
+        Any file whose resolved path is listed in ``protected_paths`` (e.g. a
+        staged WeChat media file still queued in ``outbound_deliveries``) is
+        preserved so retries never lose their payload.
+        """
         if not self.root.exists() or self.root.is_symlink():
             return 0
+        protected: set[Path] = set()
+        if protected_paths:
+            for p in protected_paths:
+                try:
+                    protected.add(Path(p).resolve())
+                except OSError:
+                    continue
         cutoff = (time.time() if now is None else float(now)) - self.ttl_sec
         removed = 0
         for acct_entry in os.scandir(self.root):
@@ -427,6 +444,12 @@ class ArtifactStore:
                         try:
                             if item.is_symlink():
                                 continue
+                            if protected:
+                                try:
+                                    if Path(item.path).resolve() in protected:
+                                        continue
+                                except OSError:
+                                    continue
                             st = item.stat(follow_symlinks=False)
                             if stat.S_ISREG(st.st_mode) and st.st_mtime < cutoff:
                                 os.unlink(item.path)

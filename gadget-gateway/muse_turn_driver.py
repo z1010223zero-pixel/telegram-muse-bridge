@@ -178,6 +178,9 @@ class TurnDriver:
     ) -> tuple[bool, str]:
         self._started_at = time.monotonic()
         sub = await self.hub.ensure_ready(self.session_id, min(ready_timeout, 8.0))
+        if self._is_cancel_requested():
+            self.store.update(self.turn_id, status="cancelled", submit_state="rejected")
+            return False, "cancelled"
         pre_ready = sub is not None
         if sub is None:
             sub = self.hub.get(self.session_id)
@@ -194,10 +197,16 @@ class TurnDriver:
             # baseline has been established, and do not turn it into rejection.
             deadline = time.monotonic() + 900.0
             if await self._wait_for_arm(sub, "submit", deadline, before_send=True) is not True:
+                if self._is_cancel_requested():
+                    return False, "cancelled"
                 return False, self._arm_error or "订阅基线建立失败，消息未发送。"
         # If not ready, keep the hold: releasing now would leave seq_floor=0
         # (fail-open) and let the reconnect snapshot be claimed as this turn.
         # The floor is armed after wait_ready below (or on reconnect).
+        if self._is_cancel_requested():
+            self._detach_subscription(sub)
+            self.store.update(self.turn_id, status="cancelled", submit_state="rejected")
+            return False, "cancelled"
 
         try:
             self._send_started = True
@@ -322,6 +331,14 @@ class TurnDriver:
                 full = saved.get("text") or ""
                 if prefix and full.startswith(prefix):
                     self._partial_sent[mid] = prefix
+        # Rehydrate persisted cloud media attachments so restarts never drop undelivered media.
+        load_media = getattr(self.store, "load_turn_media", None)
+        if callable(load_media):
+            for att in load_media(self.turn_id):
+                self.view.media_attachments[att.media_id] = att
+                self.view.seen_message_ids.add(att.media_id)
+                if self.store.was_delivered(self.account, att.media_id, channel=self.channel):
+                    self._delivered.add(att.media_id)
         if row.get("task_id"):
             self.view.task_id = row["task_id"]
         # A resumed view has no activity clock. Without this reset the quiet
@@ -978,6 +995,8 @@ class TurnDriver:
             return
         publish_media = getattr(self.notifier, "publish_cloud_media", None)
         for media_id, att in list(attachments.items()):
+            if self._is_cancel_requested():
+                break
             if media_id in self._delivered:
                 continue
             if self.store.was_delivered(self.account, media_id, channel=self.channel):

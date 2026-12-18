@@ -569,10 +569,17 @@ class TelegramClient:
                     err_lower = str(exc).lower()
                     # Only permanently disable per-chat drafts when Telegram signals
                     # the feature/method is unsupported for this chat type; transient
-                    # 400s (e.g. text/entity issues) fall back for this frame only.
+                    # 400s (e.g. text/entity/length issues) fall back for this frame only.
                     if any(
                         hint in err_lower
-                        for hint in ("not supported", "method not found", "bad request", "chat", "draft")
+                        for hint in (
+                            "not supported",
+                            "method not found",
+                            "chat not found",
+                            "can't be used",
+                            "draft",
+                            "topic",
+                        )
                     ) and "too long" not in err_lower and "parse" not in err_lower:
                         self._draft_unsupported_chats.add(chat_id)
                     log.debug(

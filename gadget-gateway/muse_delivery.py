@@ -96,8 +96,12 @@ MAX_MEDIA_ATTACHMENTS_PER_TURN = 16
 _SENSITIVE_WORKSPACE_SEGMENTS = frozenset((
     ".ssh", ".aws", ".gnupg", ".config", ".git", ".kube", ".docker",
     ".npmrc", ".netrc", ".pypirc", "credentials.json", "cookies.json",
+    "secrets.json", "token.json", "id_rsa", "id_ed25519", "id_ecdsa",
 ))
 _SENSITIVE_WORKSPACE_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".kdbx")
+_BIDI_CONTROL_CHARS = frozenset(
+    "\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
+)
 MESSAGE_EVENTS = (
     "delta.message_start",
     "delta.text_append",
@@ -159,21 +163,37 @@ def validate_workspace_sandbox_path(sandbox_path: str) -> tuple[str, str, str]:
     if not raw.startswith(prefix) or len(raw) > 512:
         raise ValueError("path must be within sandbox://workspace/")
     rel = raw[len(prefix):]
-    if not rel or "\\" in rel or "\x00" in rel or any(ord(ch) < 32 or ord(ch) == 127 for ch in rel):
+    if (
+        not rel
+        or "\\" in rel
+        or "\x00" in rel
+        or any(ord(ch) < 32 or ord(ch) == 127 or ch in _BIDI_CONTROL_CHARS for ch in rel)
+    ):
         raise ValueError("invalid characters in workspace path")
     segments = rel.split("/")
     if len(segments) > 16:
         raise ValueError("workspace path depth limit exceeded")
     for seg in segments:
-        if not seg or seg in (".", ".."):
-            raise ValueError("path traversal segment rejected")
-        if seg.startswith("."):
-            raise ValueError("hidden workspace path segment rejected")
-        low = seg.lower()
-        if low in _SENSITIVE_WORKSPACE_SEGMENTS:
-            raise ValueError("sensitive workspace path rejected")
+        decoded_seg = urllib.parse.unquote(seg)
+        for candidate in (seg, decoded_seg):
+            if (
+                not candidate
+                or candidate in (".", "..")
+                or "/" in candidate
+                or "\\" in candidate
+                or "\x00" in candidate
+                or any(ord(ch) < 32 or ord(ch) == 127 or ch in _BIDI_CONTROL_CHARS for ch in candidate)
+            ):
+                raise ValueError("path traversal segment rejected")
+            if candidate.startswith("."):
+                raise ValueError("hidden workspace path segment rejected")
+            if candidate.lower() in _SENSITIVE_WORKSPACE_SEGMENTS:
+                raise ValueError("sensitive workspace path rejected")
     filename = segments[-1]
-    if filename.lower().endswith(_SENSITIVE_WORKSPACE_SUFFIXES):
+    if (
+        filename.lower().endswith(_SENSITIVE_WORKSPACE_SUFFIXES)
+        or urllib.parse.unquote(filename).lower().endswith(_SENSITIVE_WORKSPACE_SUFFIXES)
+    ):
         raise ValueError("sensitive workspace file extension rejected")
     normalized = prefix + "/".join(segments)
     encoded_http = "/fs/raw/workspace/" + "/".join(
@@ -631,7 +651,7 @@ class TurnView:
         parent = payload.get("reply_to_message_id") or payload.get("parent_message_id")
         if parent and not self._linked(parent):
             return []
-        if parent is None and not self.only_turn_on_session:
+        if not parent and not self.only_turn_on_session:
             return []
 
         data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
@@ -684,7 +704,8 @@ class TurnView:
                     kind,
                 )
                 continue
-            media_id = f"{base_key}:{idx}" if len(raw_items) > 1 else base_key
+            path_hash = hashlib.sha256(norm_path.encode("utf-8")).hexdigest()[:12]
+            media_id = f"{base_key}:{kind}:{path_hash}"
             if media_id in self.media_attachments:
                 continue
             if len(self.media_attachments) >= MAX_MEDIA_ATTACHMENTS_PER_TURN:
@@ -3259,6 +3280,52 @@ class TaskStore:
                 args,
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def load_turn_media(self, turn_id: str) -> list[MediaAttachment]:
+        """Reconstruct persisted cloud media attachments recorded for ``turn_id``."""
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT detail FROM turn_events WHERE turn_id = ? AND kind = 'media' ORDER BY id ASC",
+                (turn_id,),
+            ).fetchall()
+        out: list[MediaAttachment] = []
+        seen: set[str] = set()
+        for row in rows:
+            raw_detail = row["detail"]
+            try:
+                parsed = json.loads(raw_detail)
+            except (TypeError, ValueError):
+                continue
+            item = parsed[0] if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict) else parsed
+            if not isinstance(item, dict):
+                continue
+            media_id = str(item.get("media_id") or "").strip()
+            kind = str(item.get("kind") or "").strip().lower()
+            sandbox_path = str(item.get("sandbox_path") or "").strip()
+            if not media_id or media_id in seen or kind not in MEDIA_PRESENTATION_KINDS:
+                continue
+            try:
+                norm_path, _http_path, safe_filename = validate_workspace_sandbox_path(sandbox_path)
+            except ValueError:
+                continue
+            seen.add(media_id)
+            out.append(
+                MediaAttachment(
+                    media_id=media_id,
+                    kind=kind,
+                    sandbox_path=norm_path,
+                    filename=str(item.get("filename") or safe_filename)[:200],
+                    mime=str(item.get("mime") or "")[:120],
+                    byte_len=max(0, int(item.get("byte_len") or 0)),
+                    label=str(item.get("label") or "")[:200],
+                    duration_ms=max(0, int(item.get("duration_ms") or 0)),
+                    width=max(0, int(item.get("width") or 0)),
+                    height=max(0, int(item.get("height") or 0)),
+                )
+            )
+            if len(out) >= MAX_MEDIA_ATTACHMENTS_PER_TURN:
+                break
+        return out
 
     def has_replies(self, turn_id: str, *, channel: str = "telegram") -> bool:
         table = "turn_replies" if channel == "telegram" else "channel_turn_replies"

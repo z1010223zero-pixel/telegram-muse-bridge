@@ -219,17 +219,48 @@ class WeChatCloudMediaTests(unittest.IsolatedAsyncioTestCase):
         notifier_on.publish_image.assert_awaited_once()
         notifier_on.publish_file.assert_awaited_once()
 
+        # Note: after confirmed publish_video succeeds, staged file is immediately cleaned up
         staged_video = Path(notifier_on.publish_video.await_args.args[0])
-        self.assertTrue(staged_video.is_file())
         self.assertIn(svc_on.artifact_store.root.resolve(), staged_video.resolve().parents)
-        self.assertEqual(stat.S_IMODE(os.stat(staged_video).st_mode), 0o600)
-        self.assertEqual(staged_video.read_bytes(), b"MP4BYTES")
+        self.assertFalse(staged_video.exists())
 
         # 3. Fetch error -> graceful fallback notice
         svc_on._fetch_workspace_file = AsyncMock(return_value=(None, {"ok": False, "code": "vm_sleeping"}))
         self.assertTrue(await svc_on._deliver_cloud_media(rt_on, notifier_on, video_att))
         notifier_on.publish.assert_awaited_once()
         self.assertIn("休眠", notifier_on.publish.await_args.args[0])
+
+    async def test_fallback_pending_refresh_returns_true_and_cleanup_protects_pending_file(self) -> None:
+        svc = self._make_service(enable_forwarding=True)
+        rt = svc.runtimes["duoji"]
+        assert svc.outbox is not None and svc.store is not None
+        # Real WeChatNotifier with NO context token -> outbox queues as pending_refresh & returns False
+        notifier = WeChatNotifier(
+            svc.outbox, account="duoji", destination="owner-1", turn_id="t-pending"
+        )
+        video_att = MediaAttachment(
+            media_id="media:m9:video:1234567890ab",
+            kind="video",
+            sandbox_path="sandbox://workspace/ep01.mp4",
+            filename="ep01.mp4",
+            mime="video/mp4",
+            byte_len=1024,
+        )
+        # 1. Fetch fails -> _fallback() queues pending_refresh and MUST return True (no Chromium loop!)
+        svc._fetch_workspace_file = AsyncMock(return_value=(None, {"ok": False, "code": "vm_sleeping"}))
+        handled = await svc._deliver_cloud_media(rt, notifier, video_att)
+        self.assertTrue(handled)
+
+        # 2. Staged file referenced by pending_refresh outbox row is preserved by cleanup_expired
+        staged = svc._stage_cloud_media_file("duoji", "keep.mp4", b"DATA")
+        self.assertEqual(stat.S_IMODE(os.stat(staged).st_mode), 0o600)
+        os.utime(staged, (1.0, 1.0))  # artificially expired
+        removed = svc.artifact_store.cleanup_expired(protected_paths={staged})
+        self.assertEqual(removed, 0)
+        self.assertTrue(staged.exists())
+        removed2 = svc.artifact_store.cleanup_expired()
+        self.assertEqual(removed2, 1)
+        self.assertFalse(staged.exists())
 
 
 if __name__ == "__main__":

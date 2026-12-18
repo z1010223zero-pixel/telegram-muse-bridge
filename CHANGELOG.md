@@ -1,5 +1,36 @@
 # Telegram Muse Bridge Plus
 
+## v3.6.4 · 2026-12-18
+
+### English
+
+- **WeChat Cloud Media Stability & Staged Lifecycle (P0 / P1)**:
+  - Fixed `_deliver_cloud_media` `_fallback()` to recognize `pending_refresh` outbox rows (matching `publish_*`), preventing `TurnDriver` from repeatedly respawning headless Chromium on `-14` / missing `context_token`.
+  - Immediately unlinks staged cloud media files upon confirmed delivery or terminal failure; preserves files still referenced by `pending`/`pending_refresh` outbox rows during `ArtifactStore.cleanup_expired(protected_paths=...)`; enforces account/global quotas, symlink checks, `os.fchmod(fd, 0o600)`, and atomic `os.replace`.
+- **Cloud Media Crash Recovery, Concurrency & Validation**:
+  - Added `TaskStore.load_turn_media()` and `TurnDriver.resume()` rehydration so restarts never drop undelivered cloud media attachments.
+  - Serialized workspace file fetches per profile with bounded `profile_busy` retries, safe metadata parsing, `asyncio.shield` subprocess reaping, and `ConnectionClosed` handling.
+  - Enforced strict boolean validation on Telegram `enable_cloud_media_forwarding` and positive-int validation on `max_cloud_media_bytes` (clamped to 49 MiB for multipart headroom); added magic-byte image/MP4 sniffing with automatic HTTP 400 fallback to `sendDocument`; hardened `validate_workspace_sandbox_path` (`unquote` + bidi + key filenames) and collision-free `media_id` keys.
+- **STT, Packaging, `/cancel` & Diagnostics Hardening**:
+  - Fixed `muse_stt.py` to split timeouts strictly for TCP/TLS `connect()`, restoring the full remaining timeout for POST/transcription and forbidding cross-IP re-uploads after connect; switched to `WeakKeyDictionary` + bounded STT thread pool.
+  - Added missing `"muse_profile"` and `"muse_web_wake"` to `pyproject.toml` `py-modules`; imported `Iterable` in `channel_alerts.py`.
+  - Added `/cancel` checks inside `TurnDriver._submit()` (after `ensure_ready()` and before `send_without_wait()`) and `_deliver_ready_media()`; suppressed misleading failure notices when cancelled.
+  - Unified `validate_alert_webhook_url(..., resolve_dns=False)` via `security.validate_service_url`; tightened `sendMessageDraft` HTTP 400 heuristics; added case-insensitive STT boundary filtering, symlink checks in `muse_doctor._inspect_ledger()`/`run_health()`, `Gateway.run()` `try/finally` cleanup, scheduled turn terminal-status checks, and `setup.py` `enable_cloud_media_forwarding` awareness.
+
+### 中文
+
+- **微信云端媒体直传 P0 防死循环与暂存生命周期修复**：
+  - 修复 `_deliver_cloud_media` 的 `_fallback()` 未识别 `pending_refresh` 导致 `TurnDriver` 每秒反复拉起 Chromium 的风暴风险。
+  - 发送成功或终态失败后立即清理暂存文件；`ArtifactStore.cleanup_expired(protected_paths=...)` 保护仍在 `pending`/`pending_refresh` 队列中的待重发媒体文件；补齐账号/全局配额校验、符号链接检查、原子 `mkstemp + fchmod(0600) + os.replace`。
+- **云端媒体崩溃恢复、并发与校验加固**：
+  - 新增 `TaskStore.load_turn_media()` 与 `TurnDriver.resume()` 附件恢复，重启不丢未投递附件。
+  - 按 `web_wake_profile` 串行化拉取并对 `profile_busy` 做有界重试，补齐异常 metadata、`asyncio.shield` 回收与 WebSocket 断连容错。
+  - Telegram 端对齐严格布尔校验与 49 MiB multipart 上限、增加图片/MP4 magic-byte 嗅探与 HTTP 400 降级 `sendDocument`；加固 `validate_workspace_sandbox_path`（URL 解码穿越、bidi 控制符、密钥名）及无碰撞 `media_id`。
+- **STT、打包、`/cancel` 与健康检查收口**：
+  - 修复 `muse_stt.py` 超时分摊误伤 POST 上传与跨 IP 重复上传（仅分摊 `connect()` 超时、建连后恢复剩余总预算并禁止 POST 后切 IP 重试），改用 `WeakKeyDictionary` 与独立有界线程池。
+  - `pyproject.toml` 补齐 `"muse_profile"` 与 `"muse_web_wake"`；`channel_alerts.py` 补齐 `Iterable` 导入。
+  - `TurnDriver._submit()` 与 `_deliver_ready_media()` 补齐 `/cancel` 检查；统一 `validate_alert_webhook_url` 复用 `security.validate_service_url(..., resolve_dns=False)`；收紧 `sendMessageDraft` 400 降级、STT 大小写无关边界清理、`muse_doctor` 符号链接检查、`Gateway.run()` `try/finally`、定时任务终态检查与 `setup.py` 云端媒体权限联动。
+
 ## v3.6.3 · 2026-12-18
 
 ### English

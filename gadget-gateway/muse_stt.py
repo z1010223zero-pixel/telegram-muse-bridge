@@ -15,6 +15,7 @@ Default disabled and fail-closed:
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import http.client
 import ipaddress
 import json
@@ -28,6 +29,7 @@ import socket
 import ssl
 import stat
 import time
+import weakref
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
@@ -733,11 +735,13 @@ def _transcribe_openai_sync(path: Path, cfg: STTConfig) -> str | None:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise _STTProviderError("timeout")
-        # Split the budget across multiple resolved IPs so a blackholed IPv6
-        # address cannot consume the entire timeout before IPv4 fallback runs.
+        # Split ONLY the TCP/TLS connect timeout across multiple resolved IPs so
+        # a blackholed IPv6 address cannot consume the entire timeout before IPv4
+        # fallback runs, while preserving the full remaining budget for POST upload
+        # and transcription once connected.
         ips_left = max(1, total_ips - idx)
-        attempt_timeout = (
-            min(remaining, max(5.0, remaining / ips_left))
+        connect_timeout = (
+            min(remaining, max(1.0, min(5.0, remaining / ips_left)))
             if ips_left > 1
             else remaining
         )
@@ -745,11 +749,24 @@ def _transcribe_openai_sync(path: Path, cfg: STTConfig) -> str | None:
             validated.host,
             validated.port,
             resolved_ip,
-            timeout=attempt_timeout,
+            timeout=connect_timeout,
             context=ssl_context,
         )
+        post_started = False
         try:
+            connect_fn = getattr(conn, "connect", None)
+            if callable(connect_fn):
+                connect_fn()
+                io_remaining = max(0.5, deadline - time.monotonic())
+                conn.timeout = io_remaining
+                sock_obj = getattr(conn, "sock", None)
+                if sock_obj is not None and hasattr(sock_obj, "settimeout"):
+                    sock_obj.settimeout(io_remaining)
+                # Once TCP+TLS connect succeeded and POST is about to be sent,
+                # never switch IP and re-upload audio (prevents duplicate billing).
+                post_started = True
             conn.request("POST", validated.request_target, body=body, headers=headers)
+            post_started = True
             resp = conn.getresponse()
             status = int(resp.status)
             if 300 <= status < 400:
@@ -766,7 +783,7 @@ def _transcribe_openai_sync(path: Path, cfg: STTConfig) -> str | None:
             raise
         except OSError as exc:
             last_os_error = exc
-            if idx + 1 < total_ips:
+            if not post_started and idx + 1 < total_ips:
                 continue
             raise
         finally:
@@ -866,19 +883,29 @@ async def _terminate_process(proc: asyncio.subprocess.Process) -> None:
 
 
 MAX_CONCURRENT_STT = 4
-_STT_SEMAPHORE_BY_LOOP: dict[int, asyncio.Semaphore] = {}
+_STT_SEMAPHORE_BY_LOOP: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = (
+    weakref.WeakKeyDictionary()
+)
+_STT_EXECUTOR: concurrent.futures.ThreadPoolExecutor | None = None
 
 
 def _get_stt_semaphore() -> asyncio.Semaphore:
     loop = asyncio.get_running_loop()
-    key = id(loop)
-    sem = _STT_SEMAPHORE_BY_LOOP.get(key)
+    sem = _STT_SEMAPHORE_BY_LOOP.get(loop)
     if sem is None:
-        if len(_STT_SEMAPHORE_BY_LOOP) > 16:
-            _STT_SEMAPHORE_BY_LOOP.clear()
         sem = asyncio.Semaphore(MAX_CONCURRENT_STT)
-        _STT_SEMAPHORE_BY_LOOP[key] = sem
+        _STT_SEMAPHORE_BY_LOOP[loop] = sem
     return sem
+
+
+def _get_stt_executor() -> concurrent.futures.ThreadPoolExecutor:
+    global _STT_EXECUTOR
+    if _STT_EXECUTOR is None:
+        _STT_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+            max_workers=MAX_CONCURRENT_STT,
+            thread_name_prefix="muse-stt",
+        )
+    return _STT_EXECUTOR
 
 
 async def transcribe_audio(path: Path, cfg: STTConfig) -> str | None:
@@ -905,8 +932,11 @@ async def transcribe_audio(path: Path, cfg: STTConfig) -> str | None:
     try:
         async with sem:
             if provider == "openai_compatible":
+                loop = asyncio.get_running_loop()
                 return await asyncio.wait_for(
-                    asyncio.to_thread(_transcribe_openai_sync, audio_path, cfg),
+                    loop.run_in_executor(
+                        _get_stt_executor(), _transcribe_openai_sync, audio_path, cfg
+                    ),
                     timeout=float(cfg.timeout_sec) + 2.0,
                 )
             if provider == "local_cmd":

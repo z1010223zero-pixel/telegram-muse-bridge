@@ -568,7 +568,20 @@ class WeChatService:
                     log.warning("[%s] inbox cleanup failed", runtime.cfg.name)
             try:
                 if getattr(self, "artifact_store", None) is not None:
-                    self.artifact_store.cleanup_expired()
+                    protected: set[str] = set()
+                    if self.store is not None:
+                        try:
+                            for row in self.store.pending_outbound_deliveries(
+                                limit=1000,
+                                channel="wechat",
+                                statuses=("pending", "pending_refresh"),
+                            ):
+                                mp = str(row.get("media_path") or "").strip()
+                                if mp:
+                                    protected.add(mp)
+                        except Exception:
+                            log.debug("failed to query protected artifact paths", exc_info=True)
+                    self.artifact_store.cleanup_expired(protected_paths=protected)
             except Exception:
                 log.warning("artifact cleanup failed", exc_info=True)
             try:
@@ -1305,7 +1318,35 @@ class WeChatService:
             return bool(runtime.cfg.enable_cloud_media_forwarding)
         return bool(self.cfg.enable_cloud_media_forwarding)
 
+    def _dir_regular_bytes(self, root: Path, *, recursive: bool = True) -> int:
+        if not root.exists() or root.is_symlink() or not root.is_dir():
+            return 0
+        total = 0
+        stack = [root]
+        while stack:
+            current = stack.pop()
+            try:
+                with os.scandir(current) as entries:
+                    for entry in entries:
+                        try:
+                            if entry.is_symlink():
+                                continue
+                            st = entry.stat(follow_symlinks=False)
+                            if stat.S_ISDIR(st.st_mode):
+                                if recursive:
+                                    stack.append(Path(entry.path))
+                            elif stat.S_ISREG(st.st_mode):
+                                total += int(st.st_size)
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+        return total
+
     def _stage_cloud_media_file(self, account: str, filename: str, data: bytes) -> Path:
+        root = self.artifact_store.root
+        if root.is_symlink():
+            raise SecurityError("artifact root must not be a symlink")
         safe_account = hashlib.sha256(account.encode("utf-8")).hexdigest()[:16]
         raw_name = Path(filename or "attachment.bin").name
         safe_chars = "".join(
@@ -1318,23 +1359,42 @@ class WeChatService:
             stem = Path(safe_chars).stem[:64] or "attachment"
             suffix = Path(safe_chars).suffix[:24]
             safe_chars = f"{stem}{suffix}"
-        acct_dir = ensure_private_directory(self.artifact_store.root / f"cloud-{safe_account}")
+        acct_dir = ensure_private_directory(root / f"cloud-{safe_account}")
+        if acct_dir.is_symlink():
+            raise SecurityError("artifact account directory must not be a symlink")
+
+        # Enforce account & global quotas so outbound cloud staging cannot exhaust
+        # disk or starve inbound WeChat media quotas under inbox_dir.
+        acct_used = self._dir_regular_bytes(acct_dir, recursive=False)
+        if acct_used + len(data) > int(self.cfg.inbox_account_quota_bytes):
+            raise OSError("cloud media account quota exceeded")
+        global_used = self._dir_regular_bytes(Path(self.cfg.inbox_dir), recursive=True)
+        if global_used + len(data) > int(self.cfg.inbox_global_quota_bytes):
+            raise OSError("cloud media global quota exceeded")
+
         nonce = hashlib.sha256(
             f"{time.time_ns()}:{len(data)}:{safe_chars}".encode("utf-8")
         ).hexdigest()[:12]
         target = acct_dir / f"{int(time.time())}-{nonce}-{safe_chars}"
-        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(str(target), flags, 0o600)
+        if target.is_symlink():
+            raise SecurityError("staged media target must not be a symlink")
+
+        fd, tmp_name = tempfile.mkstemp(prefix=".cloud-media-", dir=str(acct_dir))
         try:
+            os.fchmod(fd, 0o600)
             with os.fdopen(fd, "wb") as handle:
                 fd = -1
                 handle.write(data)
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.chmod(target, 0o600)
+            os.replace(tmp_name, target)
+            tmp_name = ""
         finally:
             if fd >= 0:
                 os.close(fd)
+            if tmp_name:
+                with suppress(OSError):
+                    os.unlink(tmp_name)
         _fsync_directory(acct_dir)
         return target
 
@@ -1345,11 +1405,35 @@ class WeChatService:
         attachment: MediaAttachment,
     ) -> bool:
         async def _fallback(reason: str | None = None) -> bool:
-            return await notifier.publish(
+            fb_msg_id = f"media-fallback:{attachment.media_id}"
+            ok_fb = await notifier.publish(
                 format_media_fallback_notice(attachment, reason=reason),
                 first=False,
-                message_id=f"media-fallback:{attachment.media_id}",
+                message_id=fb_msg_id,
             )
+            if ok_fb:
+                return True
+            # If the fallback notice was durably queued as pending_refresh (e.g. -14
+            # / missing context_token), treat it as handed off to the outbox so
+            # TurnDriver never loops re-spawning Chromium every ~1s.
+            if self.store is not None:
+                prefix = f"{notifier.turn_id}:{fb_msg_id}:"
+                try:
+                    pending = self.store.pending_outbound_deliveries(
+                        limit=200,
+                        channel="wechat",
+                        account=runtime.cfg.muse_account,
+                        statuses=("pending", "pending_refresh"),
+                    )
+                    if any(
+                        str(r.get("idempotency_key") or "").startswith(prefix)
+                        and str(r.get("destination") or "") == notifier.destination
+                        for r in pending
+                    ):
+                        return True
+                except Exception:
+                    pass
+            return False
 
         if not self._cloud_media_forwarding_enabled(runtime):
             return await _fallback()
@@ -1389,9 +1473,11 @@ class WeChatService:
                 "file_not_found": "云端文件已不存在",
                 "http_404": "云端文件已不存在",
                 "timeout": "拉取云端文件超时",
+                "profile_busy": "浏览器会话正忙",
             }
             return await _fallback(reason_map.get(code, f"拉取失败：{code}"))
         data = bytes(raw)
+        del raw
         filename = str((meta or {}).get("filename") or attachment.filename or "attachment.bin")
         mime = (attachment.mime or "").lower()
         try:
@@ -1409,6 +1495,8 @@ class WeChatService:
                 type(exc).__name__,
             )
             return await _fallback(f"暂存失败：{type(exc).__name__}")
+        finally:
+            del data
         msg_id = f"media:{attachment.media_id}"
         try:
             if attachment.kind == "video" or mime.startswith("video/"):
@@ -1418,6 +1506,8 @@ class WeChatService:
             else:
                 ok = await notifier.publish_file(str(staged_path), message_id=msg_id)
         except Exception as exc:
+            with suppress(OSError):
+                staged_path.unlink()
             log.warning(
                 "[%s] WeChat cloud media publish failed (%s): %s",
                 runtime.cfg.muse_account,
@@ -1425,21 +1515,26 @@ class WeChatService:
                 type(exc).__name__,
             )
             return await _fallback(f"微信发送失败：{type(exc).__name__}")
-        if not ok:
-            row = (
-                self.store.get_outbound_delivery(
-                    "wechat",
-                    runtime.cfg.muse_account,
-                    notifier.destination,
-                    f"{notifier.turn_id}:{msg_id}",
-                )
-                if self.store is not None
-                else None
+        if ok:
+            with suppress(OSError):
+                staged_path.unlink()
+            return True
+        row = (
+            self.store.get_outbound_delivery(
+                "wechat",
+                runtime.cfg.muse_account,
+                notifier.destination,
+                f"{notifier.turn_id}:{msg_id}",
             )
-            if row is not None and row.get("status") == "pending_refresh":
-                return True
-            return await _fallback("微信暂未能完成发送，请检查状态或到 Muse Web 下载")
-        return True
+            if self.store is not None
+            else None
+        )
+        if row is not None and row.get("status") in ("pending", "pending_refresh"):
+            # Keep staged_path on disk for the outbox retry loop; protected from TTL cleanup.
+            return True
+        with suppress(OSError):
+            staged_path.unlink()
+        return await _fallback("微信暂未能完成发送，请检查状态或到 Muse Web 下载")
 
     def _notify_approvals_enabled(self, runtime: WeChatRuntime) -> bool:
         if runtime.cfg.notify_native_approvals is not None:

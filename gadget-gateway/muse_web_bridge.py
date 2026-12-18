@@ -15,6 +15,7 @@ import logging
 import os
 import re
 import signal
+import weakref
 from pathlib import Path
 from typing import Any
 
@@ -646,6 +647,24 @@ HARD_WORKSPACE_FILE_MAX_BYTES = 50 * 1024 * 1024
 _MAX_FRAMED_HEADER_BYTES = 64 * 1024
 
 
+_PROFILE_FETCH_SEMAPHORES: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Semaphore]]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _profile_fetch_semaphore(profile_user: str) -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    per_loop = _PROFILE_FETCH_SEMAPHORES.get(loop)
+    if per_loop is None:
+        per_loop = {}
+        _PROFILE_FETCH_SEMAPHORES[loop] = per_loop
+    sem = per_loop.get(profile_user)
+    if sem is None:
+        sem = asyncio.Semaphore(1)
+        per_loop[profile_user] = sem
+    return sem
+
+
 async def fetch_workspace_file(
     account: str,
     user: str,
@@ -656,13 +675,57 @@ async def fetch_workspace_file(
     timeout_sec: float = 60.0,
     worker_python: str | None = None,
     extra_pythonpath: str | None = None,
+    busy_retries: int = 3,
 ) -> tuple[bytes | None, dict[str, Any]]:
-    """Fetch an allowlisted ``sandbox://workspace/...`` file via the isolated Noise worker."""
+    """Fetch an allowlisted ``sandbox://workspace/...`` file via the isolated Noise worker.
+
+    Serializes fetches per profile user via an in-process semaphore and retries
+    transient ``profile_busy`` lock contention with bounded backoff so concurrent
+    media items or ``/screen``/``/watch`` calls do not drop attachments.
+    """
     try:
         norm_path, _http_path, _filename = validate_workspace_sandbox_path(sandbox_path)
     except ValueError:
         return None, {"ok": False, "code": "invalid_workspace_path"}
 
+    sem = _profile_fetch_semaphore(user)
+    retry_delays = (0.5, 1.5, 3.0)
+    max_attempts = 1 + max(0, min(int(busy_retries), len(retry_delays)))
+    last_meta: dict[str, Any] = {"ok": False, "code": "unavailable"}
+
+    for attempt in range(max_attempts):
+        async with sem:
+            data, meta = await _fetch_workspace_file_once(
+                account,
+                user,
+                expected_sha256,
+                norm_path,
+                max_bytes=max_bytes,
+                timeout_sec=timeout_sec,
+                worker_python=worker_python,
+                extra_pythonpath=extra_pythonpath,
+            )
+        if data is not None:
+            return data, meta
+        last_meta = meta
+        if str(meta.get("code") or "") == "profile_busy" and attempt + 1 < max_attempts:
+            await asyncio.sleep(retry_delays[attempt])
+            continue
+        return None, meta
+    return None, last_meta
+
+
+async def _fetch_workspace_file_once(
+    account: str,
+    user: str,
+    expected_sha256: str,
+    norm_path: str,
+    *,
+    max_bytes: int = DEFAULT_WORKSPACE_FILE_MAX_BYTES,
+    timeout_sec: float = 60.0,
+    worker_python: str | None = None,
+    extra_pythonpath: str | None = None,
+) -> tuple[bytes | None, dict[str, Any]]:
     cap = max(1024, min(HARD_WORKSPACE_FILE_MAX_BYTES, int(max_bytes)))
     uid, gid, home_dir = _validate_worker_identity(user, expected_sha256)
     script_path = str(_WEB_CONTROL_SCRIPT)
@@ -735,7 +798,13 @@ async def fetch_workspace_file(
         if not meta.get("ok"):
             return None, meta
 
-        expected_len = int(meta.get("byte_len") or 0)
+        raw_len = meta.get("byte_len")
+        if isinstance(raw_len, bool):
+            return None, {"ok": False, "code": "invalid_file_metadata"}
+        try:
+            expected_len = int(raw_len or 0)
+        except (TypeError, ValueError):
+            return None, {"ok": False, "code": "invalid_file_metadata"}
         expected_digest = str(meta.get("sha256") or "").strip().lower()
         if expected_len <= 0 or expected_len > cap or not _SHA256_RE.fullmatch(expected_digest):
             return None, {"ok": False, "code": "invalid_file_metadata"}
@@ -776,8 +845,8 @@ async def fetch_workspace_file(
                 except ProcessLookupError:
                     pass
             try:
-                await asyncio.wait_for(proc.wait(), timeout=5.0)
-            except asyncio.TimeoutError:
+                await asyncio.wait_for(asyncio.shield(proc.wait()), timeout=5.0)
+            except (asyncio.TimeoutError, asyncio.CancelledError):
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
                 except (ProcessLookupError, PermissionError, OSError):
@@ -785,4 +854,7 @@ async def fetch_workspace_file(
                         proc.kill()
                     except ProcessLookupError:
                         pass
-                await proc.wait()
+                try:
+                    await asyncio.wait_for(asyncio.shield(proc.wait()), timeout=2.0)
+                except (asyncio.TimeoutError, asyncio.CancelledError):
+                    pass

@@ -915,6 +915,9 @@ def run_preflight(
 
 def _inspect_ledger(db_path: Path) -> list[CheckItem]:
     items: list[CheckItem] = []
+    if db_path.is_symlink():
+        items.append(CheckItem("ledger.db", "crit", f"refusing symlinked ledger database: {db_path}"))
+        return items
     if not db_path.exists():
         items.append(CheckItem("ledger.db", "warn", f"database not created yet: {db_path}"))
         return items
@@ -982,7 +985,9 @@ def _inspect_ledger(db_path: Path) -> list[CheckItem]:
                 )
             )
         lease_db = Path(default_lease_db_path(str(db_path)))
-        if lease_db.exists():
+        if lease_db.is_symlink():
+            items.append(CheckItem("ledger.leases", "crit", f"refusing symlinked lease database: {lease_db}"))
+        elif lease_db.exists():
             # Strictly read-only inspection: never mutate or chmod the live lease DB.
             lease_conn = sqlite3.connect(f"{lease_db.resolve().as_uri()}?mode=ro", uri=True)
             ltables = {
@@ -1034,10 +1039,11 @@ async def run_health(
         except Exception as exc:
             items.append(CheckItem("tg.config", "crit", str(exc)))
         else:
-            db_path = Path(cfg.turn_db).resolve()
-            if db_path not in inspected_dbs:
-                inspected_dbs.add(db_path)
-                items.extend(_inspect_ledger(db_path))
+            raw_db_path = Path(cfg.turn_db)
+            dedup_key = raw_db_path if raw_db_path.is_symlink() else raw_db_path.resolve()
+            if dedup_key not in inspected_dbs:
+                inspected_dbs.add(dedup_key)
+                items.extend(_inspect_ledger(raw_db_path))
             for acct in cfg.accounts:
                 if offline:
                     items.append(
@@ -1088,10 +1094,11 @@ async def run_health(
             except Exception as exc:
                 items.append(CheckItem("wechat.config", "crit", str(exc)))
             else:
-                db_path = Path(wcfg.turn_db).resolve()
-                if db_path not in inspected_dbs:
-                    inspected_dbs.add(db_path)
-                    items.extend(_inspect_ledger(db_path))
+                raw_db_path = Path(wcfg.turn_db)
+                dedup_key = raw_db_path if raw_db_path.is_symlink() else raw_db_path.resolve()
+                if dedup_key not in inspected_dbs:
+                    inspected_dbs.add(dedup_key)
+                    items.extend(_inspect_ledger(raw_db_path))
                 state_dir = Path(wcfg.state_file).parent
                 for acct in wcfg.accounts:
                     cred_file = Path(wcfg.credential_dir) / acct.name / "credentials.json"
