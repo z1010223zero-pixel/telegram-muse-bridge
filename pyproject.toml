@@ -1,0 +1,42 @@
+[project]
+name = "telegram-muse-bridge"
+version = "3.6.2"
+description = "Telegram and WeChat iLink on-demand bridge and ops diagnostics for Meta Muse"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+wechat = [
+    "httpx>=0.27",
+    "cryptography>=42",
+]
+dev = [
+    "ruff>=0.8",
+    "pytest>=8",
+]
+
+[project.urls]
+Homepage = "https://github.com/z1010223zero-pixel/telegram-muse-bridge"
+Repository = "https://github.com/z1010223zero-pixel/telegram-muse-bridge"
+
+[tool.ruff]
+target-version = "py310"
+line-length = 120
+exclude = [
+    ".git",
+    ".venv",
+    "__pycache__",
+]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I"]
+ignore = ["E501"]
+
+[tool.pytest.ini_options]
+testpaths = [
+    "gadget-gateway/tests",
+    "wechat-bridge/tests",
+    "tests",
+]

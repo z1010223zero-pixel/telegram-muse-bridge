@@ -32,17 +32,23 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 _HERE = Path(__file__).resolve().parent
 _REPO_ROOT = _HERE.parent
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
+from channel_alerts import default_alert_db_path
 from muse_delivery import TaskStore
 from muse_web_bridge import DEFAULT_WORKER_PYTHON, _discover_extra_pythonpath
 from runtime_lease import ACTIVE_TURN_STATUSES, default_lease_db_path
 from tg_muse_ondemand_gateway import GatewayConfig, TelegramClient, load_config
+from web_control_policy import (
+    required_web_wake_profiles,
+    tg_web_control_accounts,
+    wechat_web_control_accounts,
+)
 
 DEFAULT_WECHAT_PYTHON = "/opt/wechat-muse-bridge/venv/bin/python"
 DEFAULT_WECHAT_SERVICE_UNIT = "/etc/systemd/system/wechat-muse-bridge.service"
@@ -306,11 +312,7 @@ def _check_wechat_web_control_permissions(
                 f"refusing symlink for systemd unit {unit_path}; cannot verify service privileges"
             )
         else:
-            required_profiles = [
-                str(getattr(acct, "web_wake_profile", "") or "").strip()
-                for acct in web_control_accounts
-                if getattr(acct, "web_wake_profile", None)
-            ]
+            required_profiles = required_web_wake_profiles(web_control_accounts)
             unit_inspected, conflicts = _inspect_systemd_unit_web_control_directives(
                 unit_path, required_profiles=required_profiles
             )
@@ -725,17 +727,8 @@ def run_preflight(
                     items.append(
                         CheckItem("tg.turn_db_dir", "warn", f"not writable or missing: {db_parent}")
                     )
-                def _tg_eff(acct_val: bool | None, global_val: bool) -> bool:
-                    return bool(acct_val) if acct_val is not None else bool(global_val)
-
-                tg_web_control_accounts = [
-                    a
-                    for a in cfg.accounts
-                    if _tg_eff(a.enable_native_approvals, cfg.enable_native_approvals)
-                    or _tg_eff(a.enable_browser_screenshots, cfg.enable_browser_screenshots)
-                    or _tg_eff(a.enable_live_browser_preview, cfg.enable_live_browser_preview)
-                ]
-                needs_web_worker = bool(tg_web_control_accounts)
+                tg_wc_accounts = tg_web_control_accounts(cfg)
+                needs_web_worker = bool(tg_wc_accounts)
                 if needs_web_worker:
                     wp = _effective_worker_python(cfg.web_control_python, worker_python)
                     if wp.is_file() and os.access(wp, os.X_OK):
@@ -754,7 +747,7 @@ def run_preflight(
                         _check_web_control_worker_access(
                             channel_prefix="tg",
                             worker_python=wp,
-                            accounts=tg_web_control_accounts,
+                            accounts=tg_wc_accounts,
                             web_control_script=web_control_script,
                         )
                     )
@@ -858,16 +851,7 @@ def run_preflight(
                                 )
                             )
 
-                    def _eff(acct_val: bool | None, global_val: bool) -> bool:
-                        return bool(acct_val) if acct_val is not None else bool(global_val)
-
-                    web_control_accounts = [
-                        a
-                        for a in wcfg.accounts
-                        if _eff(a.enable_native_approvals, wcfg.enable_native_approvals)
-                        or _eff(a.enable_browser_screenshots, wcfg.enable_browser_screenshots)
-                        or bool(getattr(a, "web_wake_profile", None))
-                    ]
+                    web_control_accounts = wechat_web_control_accounts(wcfg)
                     needs_wechat_web_worker = bool(web_control_accounts)
                     if needs_wechat_web_worker:
                         wwp = _effective_worker_python(wcfg.web_control_python, worker_python)
@@ -1197,13 +1181,70 @@ async def run_health(
     return items
 
 
+def _count_active_leases_ro(lease_db: Path, *, now: float) -> int:
+    """Count active runtime leases strictly read-only without creating or mutating the DB."""
+    if not lease_db.exists() or lease_db.is_symlink():
+        return 0
+    conn = sqlite3.connect(f"{lease_db.resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        tables = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        if "runtime_leases" not in tables:
+            return 0
+        return int(
+            conn.execute(
+                "SELECT COUNT(*) FROM runtime_leases WHERE expires_at > ?",
+                (float(now),),
+            ).fetchone()[0]
+        )
+    finally:
+        conn.close()
+
+
+def _count_undelivered_alerts_ro(
+    alert_db: Path, *, target_channel: str = "telegram"
+) -> int:
+    """Count undelivered cross-channel alerts strictly read-only via ?mode=ro."""
+    if not alert_db.exists() or alert_db.is_symlink():
+        return 0
+    conn = sqlite3.connect(f"{alert_db.resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        tables = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        if "channel_alerts" not in tables:
+            return 0
+        if "channel_alert_deliveries" not in tables:
+            return int(conn.execute("SELECT COUNT(*) FROM channel_alerts").fetchone()[0])
+        return int(
+            conn.execute(
+                "SELECT COUNT(*)"
+                " FROM channel_alerts a"
+                " LEFT JOIN channel_alert_deliveries d"
+                "   ON d.alert_id = a.id AND d.target_channel = ?"
+                " WHERE d.alert_id IS NULL",
+                (target_channel,),
+            ).fetchone()[0]
+        )
+    finally:
+        conn.close()
+
+
 def collect_stats(
     *,
     tg_config: str | Path | None = None,
     wechat_config: str | Path | None = None,
 ) -> dict[str, Any]:
     """Pure local read-only operational snapshot (no network calls)."""
-    snapshot: dict[str, Any] = {"generated_at": int(time.time()), "ledger": {}, "wechat": {}}
+    now = time.time()
+    snapshot: dict[str, Any] = {"generated_at": int(now), "ledger": {}, "wechat": {}}
     db_paths: list[Path] = []
 
     if tg_config is not None:
@@ -1228,8 +1269,11 @@ def collect_stats(
             wcfg = sc_mod.load_wechat_config(wechat_config)
             db_paths.append(Path(wcfg.turn_db).resolve())
             state_dir = Path(wcfg.state_file).parent
+            cred_dir = Path(wcfg.credential_dir)
             inbox_files, inbox_bytes = _dir_regular_stats(Path(wcfg.inbox_dir))
             quote_counts: dict[str, int] = {}
+            session_ages: dict[str, int] = {}
+            alerts_by_account: dict[str, dict[str, int]] = {}
             for acct in wcfg.accounts:
                 count = 0
                 qdir = state_dir / "quotes" / acct.name
@@ -1246,50 +1290,320 @@ def collect_stats(
                     if isinstance(by_id, dict):
                         count += len(by_id)
                 quote_counts[acct.name] = count
+
+                cred_file = cred_dir / acct.name / "credentials.json"
+                if cred_file.exists() and not cred_file.is_symlink():
+                    cred_data = _read_json_safe(cred_file)
+                    if cred_data and cred_data.get("token"):
+                        try:
+                            session_ages[acct.name] = max(
+                                0, int(now - cred_file.stat().st_mtime)
+                            )
+                        except OSError:
+                            pass
+
+                acct_alerts: dict[str, int] = {
+                    "expired": 0,
+                    "poll_fail": 0,
+                    "stale": 0,
+                    "poll_error": 0,
+                }
+                alert_file = state_dir / "alerts" / f"{acct.name}.json"
+                if alert_file.exists() and not alert_file.is_symlink():
+                    alert_data = _read_json_safe(alert_file)
+                    if alert_data is None:
+                        acct_alerts["corrupt"] = 1
+                    else:
+                        if alert_data.get("expired_alerted"):
+                            acct_alerts["expired"] = 1
+                        if alert_data.get("poll_fail_alerted"):
+                            acct_alerts["poll_fail"] = 1
+                        if alert_data.get("stale_first_seen"):
+                            acct_alerts["stale"] = 1
+                        if alert_data.get("poll_err_first_seen"):
+                            acct_alerts["poll_error"] = 1
+                alerts_by_account[acct.name] = acct_alerts
+
             snapshot["wechat"] = {
                 "accounts": [a.name for a in wcfg.accounts],
                 "inbox_files": inbox_files,
                 "inbox_bytes": inbox_bytes,
                 "quote_cache_entries": quote_counts,
+                "session_age_seconds": session_ages,
+                "alerts": alerts_by_account,
             }
 
     seen: set[Path] = set()
     for dbp in db_paths:
-        if dbp in seen or not dbp.exists():
+        if dbp in seen:
             continue
         seen.add(dbp)
-        conn = sqlite3.connect(f"{dbp.resolve().as_uri()}?mode=ro", uri=True)
-        try:
-            tables = {
-                row[0]
-                for row in conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table'"
-                ).fetchall()
-            }
-            stats_for_db: dict[str, Any] = {}
-            if "turns" in tables:
-                stats_for_db["turns_by_status"] = dict(
-                    conn.execute(
-                        "SELECT status, COUNT(*) FROM turns GROUP BY status"
+        lease_db = Path(default_lease_db_path(str(dbp)))
+        alert_db = Path(default_alert_db_path(str(dbp)))
+        has_db = dbp.exists() and not dbp.is_symlink()
+        has_lease = lease_db.exists() and not lease_db.is_symlink()
+        has_alert = alert_db.exists() and not alert_db.is_symlink()
+        if not (has_db or has_lease or has_alert):
+            continue
+
+        stats_for_db: dict[str, Any] = {}
+        if has_db:
+            conn = sqlite3.connect(f"{dbp.resolve().as_uri()}?mode=ro", uri=True)
+            try:
+                tables = {
+                    row[0]
+                    for row in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
                     ).fetchall()
-                )
-            if "outbound_deliveries" in tables:
-                stats_for_db["outbound_by_status"] = dict(
-                    conn.execute(
-                        "SELECT status, COUNT(*) FROM outbound_deliveries GROUP BY status"
-                    ).fetchall()
-                )
-            if "approval_requests" in tables:
-                stats_for_db["approvals_by_state"] = dict(
-                    conn.execute(
-                        "SELECT state, COUNT(*) FROM approval_requests GROUP BY state"
-                    ).fetchall()
-                )
-            snapshot["ledger"][str(dbp)] = stats_for_db
-        finally:
-            conn.close()
+                }
+                if "turns" in tables:
+                    stats_for_db["turns_by_status"] = {
+                        str(status): int(cnt)
+                        for status, cnt in conn.execute(
+                            "SELECT status, COUNT(*) FROM turns GROUP BY status"
+                        ).fetchall()
+                    }
+                    marks = ",".join("?" for _ in ACTIVE_TURN_STATUSES)
+                    stats_for_db["open_turns"] = int(
+                        conn.execute(
+                            f"SELECT COUNT(*) FROM turns WHERE status IN ({marks})",
+                            tuple(ACTIVE_TURN_STATUSES),
+                        ).fetchone()[0]
+                    )
+                if "outbound_deliveries" in tables:
+                    stats_for_db["outbound_by_status"] = {
+                        str(status): int(cnt)
+                        for status, cnt in conn.execute(
+                            "SELECT status, COUNT(*) FROM outbound_deliveries GROUP BY status"
+                        ).fetchall()
+                    }
+                    by_ch_status: dict[str, dict[str, int]] = {}
+                    for ch, st, cnt in conn.execute(
+                        "SELECT channel, status, COUNT(*) FROM outbound_deliveries GROUP BY channel, status"
+                    ).fetchall():
+                        by_ch_status.setdefault(str(ch), {})[str(st)] = int(cnt)
+                    stats_for_db["outbound_by_channel_status"] = by_ch_status
+                if "approval_requests" in tables:
+                    stats_for_db["approvals_by_state"] = {
+                        str(state): int(cnt)
+                        for state, cnt in conn.execute(
+                            "SELECT state, COUNT(*) FROM approval_requests GROUP BY state"
+                        ).fetchall()
+                    }
+            finally:
+                conn.close()
+
+        stats_for_db["active_leases"] = _count_active_leases_ro(lease_db, now=now)
+        stats_for_db["channel_alerts_undelivered"] = {
+            "telegram": _count_undelivered_alerts_ro(
+                alert_db, target_channel="telegram"
+            )
+        }
+        snapshot["ledger"][str(dbp)] = stats_for_db
 
     return snapshot
+
+
+def _escape_prom_label(value: Any) -> str:
+    """Escape a Prometheus label value per text exposition format 0.0.4."""
+    return (
+        str(value)
+        .replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\r\n", "\n")
+        .replace("\r", "\n")
+        .replace("\n", "\\n")
+    )
+
+
+def _format_prom_labels(labels: Mapping[str, Any]) -> str:
+    if not labels:
+        return ""
+    parts = [f'{key}="{_escape_prom_label(val)}"' for key, val in labels.items()]
+    return "{" + ",".join(parts) + "}"
+
+
+def _as_int_metric(value: Any) -> int:
+    if isinstance(value, bool):
+        return int(value)
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def format_prometheus_metrics(snapshot: Mapping[str, Any]) -> str:
+    """Render a local ``collect_stats()`` snapshot in Prometheus text exposition format.
+
+    Strictly read-only text formatting: never performs network calls, never opens
+    listening ports, and never includes secrets, credentials, cookies, or message payloads.
+    """
+    lines: list[str] = []
+
+    def _emit_family(
+        name: str,
+        help_text: str,
+        samples: Sequence[tuple[Mapping[str, Any], int]],
+    ) -> None:
+        lines.append(f"# HELP {name} {help_text}")
+        lines.append(f"# TYPE {name} gauge")
+        for labels, val in samples:
+            lines.append(f"{name}{_format_prom_labels(labels)} {val}")
+
+    turns_by_status: dict[str, int] = {}
+    open_turns = 0
+    outbound_by_ch_status: dict[tuple[str, str], int] = {}
+    approvals_by_state: dict[str, int] = {}
+    active_leases = 0
+    alerts_undelivered: dict[str, int] = {"telegram": 0}
+
+    ledger = snapshot.get("ledger")
+    if isinstance(ledger, Mapping):
+        for db_stats in ledger.values():
+            if not isinstance(db_stats, Mapping):
+                continue
+            raw_turns = db_stats.get("turns_by_status")
+            if isinstance(raw_turns, Mapping):
+                for status, cnt in raw_turns.items():
+                    key = str(status)
+                    turns_by_status[key] = turns_by_status.get(key, 0) + _as_int_metric(cnt)
+            if "open_turns" in db_stats:
+                open_turns += _as_int_metric(db_stats.get("open_turns"))
+            elif isinstance(raw_turns, Mapping):
+                for active_st in ACTIVE_TURN_STATUSES:
+                    open_turns += _as_int_metric(raw_turns.get(active_st, 0))
+
+            raw_out_ch = db_stats.get("outbound_by_channel_status")
+            if isinstance(raw_out_ch, Mapping):
+                for channel, status_map in raw_out_ch.items():
+                    if not isinstance(status_map, Mapping):
+                        continue
+                    for status, cnt in status_map.items():
+                        pair = (str(channel), str(status))
+                        outbound_by_ch_status[pair] = (
+                            outbound_by_ch_status.get(pair, 0) + _as_int_metric(cnt)
+                        )
+            else:
+                raw_out = db_stats.get("outbound_by_status")
+                if isinstance(raw_out, Mapping):
+                    for status, cnt in raw_out.items():
+                        pair = ("unknown", str(status))
+                        outbound_by_ch_status[pair] = (
+                            outbound_by_ch_status.get(pair, 0) + _as_int_metric(cnt)
+                        )
+
+            raw_approvals = db_stats.get("approvals_by_state")
+            if isinstance(raw_approvals, Mapping):
+                for state, cnt in raw_approvals.items():
+                    key = str(state)
+                    approvals_by_state[key] = (
+                        approvals_by_state.get(key, 0) + _as_int_metric(cnt)
+                    )
+
+            active_leases += _as_int_metric(db_stats.get("active_leases", 0))
+
+            raw_alerts = db_stats.get("channel_alerts_undelivered")
+            if isinstance(raw_alerts, Mapping):
+                for target_ch, cnt in raw_alerts.items():
+                    tkey = str(target_ch)
+                    alerts_undelivered[tkey] = (
+                        alerts_undelivered.get(tkey, 0) + _as_int_metric(cnt)
+                    )
+
+    _emit_family(
+        "muse_bridge_ledger_turns_total",
+        "Number of turns currently stored in the local SQLite ledger by status.",
+        [({"status": st}, cnt) for st, cnt in sorted(turns_by_status.items())],
+    )
+    _emit_family(
+        "muse_bridge_ledger_open_turns",
+        "Number of currently open or in-flight turns in the local SQLite ledger.",
+        [({}, open_turns)],
+    )
+    _emit_family(
+        "muse_bridge_outbound_deliveries_total",
+        "Number of outbound delivery rows in the local SQLite ledger by channel and status.",
+        [
+            ({"channel": ch, "status": st}, cnt)
+            for (ch, st), cnt in sorted(outbound_by_ch_status.items())
+        ],
+    )
+    if approvals_by_state:
+        _emit_family(
+            "muse_bridge_approvals_total",
+            "Number of native approval request rows in the local SQLite ledger by state.",
+            [({"state": st}, cnt) for st, cnt in sorted(approvals_by_state.items())],
+        )
+    _emit_family(
+        "muse_bridge_active_leases",
+        "Number of active non-expired cross-process runtime leases.",
+        [({}, active_leases)],
+    )
+    _emit_family(
+        "muse_bridge_channel_alerts_undelivered",
+        "Number of undelivered inter-channel alerts pending delivery per target channel.",
+        [
+            ({"target_channel": target_ch}, cnt)
+            for target_ch, cnt in sorted(alerts_undelivered.items())
+        ],
+    )
+
+    wechat = snapshot.get("wechat")
+    session_age_samples: list[tuple[Mapping[str, Any], int]] = []
+    alert_active_samples: list[tuple[Mapping[str, Any], int]] = []
+    if isinstance(wechat, Mapping):
+        raw_ages = wechat.get("session_age_seconds")
+        if isinstance(raw_ages, Mapping):
+            for acct, age in sorted(raw_ages.items()):
+                session_age_samples.append(
+                    ({"account": str(acct)}, max(0, _as_int_metric(age)))
+                )
+        raw_wc_alerts = wechat.get("alerts")
+        if isinstance(raw_wc_alerts, Mapping):
+            for acct, kinds in sorted(raw_wc_alerts.items()):
+                if not isinstance(kinds, Mapping):
+                    continue
+                for kind, active in sorted(kinds.items()):
+                    alert_active_samples.append(
+                        (
+                            {"account": str(acct), "kind": str(kind)},
+                            1 if _as_int_metric(active) else 0,
+                        )
+                    )
+
+    _emit_family(
+        "muse_bridge_wechat_session_age_seconds",
+        "Age in seconds of each WeChat account credential file.",
+        session_age_samples,
+    )
+    _emit_family(
+        "muse_bridge_wechat_alert_active",
+        "Whether a WeChat operational alert condition is active (1) or clear (0).",
+        alert_active_samples,
+    )
+
+    if isinstance(wechat, Mapping):
+        if "inbox_files" in wechat:
+            _emit_family(
+                "muse_bridge_wechat_inbox_files",
+                "Number of regular files currently in the WeChat inbox directory.",
+                [({}, max(0, _as_int_metric(wechat.get("inbox_files"))))],
+            )
+        if "inbox_bytes" in wechat:
+            _emit_family(
+                "muse_bridge_wechat_inbox_bytes",
+                "Total size in bytes of regular files currently in the WeChat inbox directory.",
+                [({}, max(0, _as_int_metric(wechat.get("inbox_bytes"))))],
+            )
+
+    if "generated_at" in snapshot:
+        _emit_family(
+            "muse_bridge_stats_generated_timestamp_seconds",
+            "Unix timestamp when the local read-only stats snapshot was generated.",
+            [({}, max(0, _as_int_metric(snapshot.get("generated_at"))))],
+        )
+
+    return "\n".join(lines) + "\n"
 
 
 async def run_smoke_test(
@@ -1374,6 +1688,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_stats = sub.add_parser("stats", help="Pure local read-only operational snapshot")
     _add_common(p_stats)
+    p_stats.add_argument(
+        "--prometheus",
+        action="store_true",
+        help="Emit local read-only Prometheus text exposition metrics (no HTTP server)",
+    )
 
     p_smoke = sub.add_parser("smoke-test", help="End-to-end preflight + health smoke self-check")
     _add_common(p_smoke)
@@ -1407,6 +1726,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return _print_report("health", items, as_json=args.json)
     if args.command == "stats":
+        if args.json and args.prometheus:
+            print("ERROR: --json and --prometheus are mutually exclusive", file=sys.stderr)
+            return EXIT_CRIT
         try:
             snap = collect_stats(
                 tg_config=args.tg_config,
@@ -1415,6 +1737,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         except Exception as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return EXIT_CRIT
+        if args.prometheus:
+            sys.stdout.write(format_prometheus_metrics(snap))
+            return EXIT_OK
         print(json.dumps(snap, ensure_ascii=False, indent=2))
         return EXIT_OK
     if args.command == "smoke-test":
