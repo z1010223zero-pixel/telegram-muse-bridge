@@ -1,16 +1,32 @@
 # Telegram Muse Bridge Plus
 
-## Unreleased
+## v3.6.3 · 2026-12-18
 
 ### English
 
-- **Always-on mode (`keep_awake`)**: new per-account / `defaults` config flag and owner-only `/keepawake [on|off|default]` command. While enabled, the gateway holds a heartbeated cross-process `keep_awake` lease (added to `SLEEP_BLOCKING_KINDS`, so the WeChat bridge also refuses to idle-sleep the unit), prewarms the Muse connection on startup and on every watchdog tick, and retries failed prewarms with exponential backoff (30 s → 10 min) instead of hammering a suspended VM. `/status` and `/sleep` reflect the mode. Default stays `false`.
-- **Persian documentation**: added `README_FA.md` with a quick start, command reference and always-on guide.
+- **Cloud Media Attachment Forwarding (PR #51)**:
+  - `TurnView` & `TurnDriver` now parse Meta Muse `delta.presentation` attachments (`video`, `image`, `file`) with strict `sandbox://workspace/` confinement (blocking traversal, hidden dotfiles, and sensitive suffixes) and non-silent fallback notices with SQLite idempotency.
+  - Added opt-in direct cloud media forwarding (`enable_cloud_media_forwarding: false` by default) over Noise (`/fs/raw/workspace/...`) with framed JSON + binary streaming, SHA-256 verification, Telegram `sendVideo`/`sendPhoto`/`sendDocument` dispatch, and WeChat `publish_video`/`publish_image`/`publish_file` dispatch.
+- **Always-on Mode (`keep_awake`) & Persian Documentation (PR #50 / #52)**:
+  - Preserved `@sinamp00`'s always-on `keep_awake` mode, owner-only `/keepawake [on|off|default]` command, cross-process `LEASE_KEEP_AWAKE`, and `README_FA.md`, hardened with async prewarm cancellation awaiting, dynamic lease TTL + `asyncio.to_thread`, strict boolean config validation, and explicit Web Wake cost notices.
+- **Security, Reliability & Packaging Hardening**:
+  - **WeChat offline healthcheck**: `load_wechat_config()` validates `alert_webhook_url` statically without live DNS lookups so `--offline` healthchecks and cold boots never fail on transient DNS outages (full DNS SSRF & IP pinning still run at delivery time); deduplicated alerts no longer re-dispatch webhooks.
+  - **Voice / STT isolation**: randomized inbox filenames prevent same-second `voice.ogg` cross-session collisions; STT output is sanitized against forged gateway prefixes/headers and wrapped in `<untrusted_voice_transcript>` boundaries; `muse_stt.py` splits timeouts across resolved IPs, avoids retrying TLS verification errors, and bounds concurrency.
+  - **Alert relay & `/cancel` / streaming**: per-account `list_undelivered(..., accounts=...)` eliminates alert relay head-of-line starvation; `_admin_chat_id_for()` enforces `allowed_user_ids` on `web_wake_admin_id`; `/cancel` interrupts pre-submit waits (`ensure_awake`, STT, `_wait_for_arm`), preserves resumed turns in `_active_turns`, and checks `send_started` accurately; `TurnDriver.run()` uses dynamic wait timeouts for responsive streaming/linger; `sendMessageDraft` skips group chats and rotates int32 `draft_id`.
+  - **Cron scheduler, Prometheus & `pyproject.toml`**: `CronScheduler.run()` dispatches jobs asynchronously with per-job re-entrancy guards and bounded concurrency; group cron jobs default to `session_mode="side"`; Vixie `*/n` DOM/DOW wildcard semantics fixed; wake/submit failures record `"error"` in `scheduler_runs`; OpenMetrics gauge names drop illegal `_total` suffix and guard `inf`/`nan`; `pyproject.toml` adds `[build-system]`, package mapping, CLI entrypoints, and `pytest` `pythonpath`.
 
 ### 中文
 
-- **常驻在线模式（`keep_awake`）**：新增账号级 / `defaults` 配置项与仅限白名单的 `/keepawake [on|off|default]` 命令。开启后网关持有带心跳的跨进程 `keep_awake` 租约（已加入 `SLEEP_BLOCKING_KINDS`，微信桥同样不会空闲休眠），启动时及每个看门狗周期预热 Muse 连接，预热失败按指数退避（30 秒 → 10 分钟）重试。`/status` 与 `/sleep` 会显示该模式。默认仍为 `false`。
-- **波斯语文档**：新增 `README_FA.md`。
+- **云端媒体附件直传与防静默丢弃（PR #51）**：
+  - `TurnView` 与 `TurnDriver` 支持解析 Meta Muse `delta.presentation` 中的 `video`、`image`、`file` 附件（严格限定 `sandbox://workspace/` 并拦截穿越、隐藏点文件及密钥后缀），默认关闭直传时提供清晰回退提示并走 SQLite 幂等去重。
+  - 新增默认关闭的 `enable_cloud_media_forwarding` 直传能力：通过隔离 Noise Worker 流式拉取 `/fs/raw/workspace/...`（JSON 头 + 原始二进制流 + SHA-256 校验），Telegram 按类型走 `sendVideo`/`sendPhoto`/`sendDocument`，微信 `0600` 暂存后走 `publish_video`/`publish_image`/`publish_file`。
+- **常驻在线模式（`keep_awake`）与波斯语文档（PR #50 / #52）**：
+  - 保留 `@sinamp00` 的 `keep_awake` 常驻模式、`/keepawake [on|off|default]` 开关、跨进程 `LEASE_KEEP_AWAKE` 与 `README_FA.md`，并补强了异步取消等待、动态 TTL + `to_thread`、严格布尔校验与 Web Wake 成本提示。
+- **审计安全、可靠性与打包加固**：
+  - **微信离线健康检查**：`load_wechat_config()` 对 `alert_webhook_url` 改为纯静态校验，不再在配置加载期查 DNS（投递时仍做完整 DNS SSRF 与 IP pinning）；去重告警不再重复触发 Webhook。
+  - **语音与 STT 隔离**：inbox 文件名增加随机后缀消除同秒 `voice.ogg` 跨会话覆盖；STT 转写结果过滤防伪前缀并包裹 `<untrusted_voice_transcript>` 不可信边界；`muse_stt.py` 分摊多 IP 超时预算、禁止重试证书校验错误并增加并发上限。
+  - **告警中继、`/cancel` 与流式回复**：`list_undelivered()` 支持按账号过滤消除队头阻塞；`_admin_chat_id_for()` 校验 `web_wake_admin_id` 仍在白名单内；`/cancel` 可立即打断唤醒/STT/`_wait_for_arm` 阻塞并保护重启恢复中的 turn；`TurnDriver.run()` 改为动态等待超时消除流式尾帧延迟；`sendMessageDraft` 群聊直接降级并轮换 int32 `draft_id`。
+  - **Cron 调度器、Prometheus 与 `pyproject.toml`**：`CronScheduler.run()` 改为受管异步派发消除全局队头阻塞；群聊定时任务默认 `session_mode="side"`；修复 `*/n` DOM/DOW 通配语义；唤醒/提交失败准确记录 `"error"`；Prometheus 规范去除 gauge 非法 `_total` 后缀并防护 `inf`/`nan`；补齐 `pyproject.toml` 构建配置、入口脚本与 `pytest` `pythonpath`。
 
 ## v3.6.2 · 2026-12-18
 

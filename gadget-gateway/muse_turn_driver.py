@@ -404,17 +404,33 @@ class TurnDriver:
             self._fail_tracking(sub, phase, exc, before_send=before_send)
             return False
 
+    @property
+    def send_started(self) -> bool:
+        return bool(self._send_started)
+
     async def _wait_for_arm(self, sub, phase: str, deadline: float, *,
                             before_send: bool = False) -> bool | None:
         """Wait for a usable connection, treating an arm-window drop as retryable."""
         while time.monotonic() < deadline:
+            if before_send and self._is_cancel_requested():
+                self._detach_subscription(sub)
+                self.store.update(self.turn_id, status="cancelled", submit_state="rejected")
+                return False
             try:
                 if self.turn_id in getattr(sub, "held_overflow", set()):
                     raise MemoryError("held event buffer overflow")
                 if not await sub.wait_ready(min(1.0, max(0.01, deadline - time.monotonic()))):
+                    if before_send and self._is_cancel_requested():
+                        self._detach_subscription(sub)
+                        self.store.update(self.turn_id, status="cancelled", submit_state="rejected")
+                        return False
                     if self.turn_id in getattr(sub, "held_overflow", set()):
                         raise MemoryError("held event buffer overflow")
                     continue
+                if before_send and self._is_cancel_requested():
+                    self._detach_subscription(sub)
+                    self.store.update(self.turn_id, status="cancelled", submit_state="rejected")
+                    return False
                 armed = await self._arm_and_release(sub, phase, before_send=before_send)
                 if armed is not None:
                     return armed
@@ -540,6 +556,32 @@ class TurnDriver:
             await asyncio.gather(t_changed, t_cancel, return_exceptions=True)
             raise
 
+    def _next_wait_timeout(self, now: float) -> float:
+        """Compute a responsive sleep ceiling for stream/settle/linger timers."""
+        wait = 1.0
+        # 1. Pending throttled streaming draft
+        if self.enable_streaming and callable(getattr(self.notifier, "stream_draft", None)):
+            has_pending_stream = False
+            for message_id, reply in self.view.replies.items():
+                if message_id in self._delivered or reply.done:
+                    continue
+                txt = reply.text.strip()
+                if txt and (message_id != self._last_stream_msg_id or txt != self._last_stream_text):
+                    has_pending_stream = True
+                    break
+            if has_pending_stream and self._last_stream_at > 0.0:
+                due = self._last_stream_at + self.stream_edit_interval_sec - now
+                wait = min(wait, max(0.01, due))
+        # 2. Active post-settle linger window
+        if self._linger_until is not None:
+            wait = min(wait, max(0.01, self._linger_until - now))
+        # 3. Post-terminal quiet window
+        elif self.view.task_finished and not self.view.busy and not self.view.has_pending_approval:
+            quiet_due = self.view.last_activity + max(self.post_terminal_quiet_sec, 0.05) - now
+            if quiet_due > 0:
+                wait = min(wait, max(0.01, quiet_due))
+        return max(0.01, min(1.0, wait))
+
     # -- main loop ----------------------------------------------------------
     async def run(self) -> str:
         """Wait for the turn to settle and deliver everything along the way."""
@@ -554,7 +596,9 @@ class TurnDriver:
                     return await self._finalize_cancelled(started)
                 if self._arm_error is not None:
                     return await self._report_tracking_failure()
-                await self._wait_for_change_or_cancel(timeout=1.0)
+                await self._wait_for_change_or_cancel(
+                    timeout=self._next_wait_timeout(time.monotonic())
+                )
                 # Cleared after processing, so an event that lands while we work
                 # still wakes the next iteration instead of being dropped.
                 self.view.changed.clear()
@@ -1009,20 +1053,17 @@ class TurnDriver:
         if self._last_stream_at > 0.0 and (now - self._last_stream_at) < self.stream_edit_interval_sec:
             return
         self._last_stream_at = now
-        self._last_stream_text = active_text
-        self._last_stream_msg_id = active_id
         try:
-            await stream_fn(active_text)
+            outcome = await stream_fn(active_text)
+        except Exception as exc:
+            log.debug("[%s] stream_draft failed (non-fatal): %s", self.account, type(exc).__name__)
+            return
+        if outcome not in ("backoff", "error"):
+            self._last_stream_text = active_text
+            self._last_stream_msg_id = active_id
             if getattr(self.notifier, "has_status", False):
                 self._status_visible = True
             self._sync_status_id()
-        except Exception:
-            log.debug(
-                "[%s] stream_draft failed (non-fatal) for %s",
-                self.account,
-                self.turn_id[:8],
-                exc_info=True,
-            )
 
     async def _finalize_cancelled(self, started: float) -> str:
         elapsed = int(time.monotonic() - started)
@@ -1110,6 +1151,8 @@ class TurnDriver:
             pass
 
     async def _finalize(self, reason: str, started: float) -> str:
+        if self._is_cancel_requested():
+            return await self._finalize_cancelled(started)
         status = "finished" if reason in ("finished", "empty") else reason
         task = self.view.task_result or ("completed" if status == "finished" else "")
         elapsed = int(time.monotonic() - started)
@@ -1123,7 +1166,7 @@ class TurnDriver:
 
         if reason == "empty":
             await self.notifier.publish("Muse 已结束这次任务，但没有返回可展示的文本。", first=True)
-        elif reason == "finished" and not self.view.replies:
+        elif reason == "finished" and not self.view.replies and not self.view.media_attachments:
             await self.notifier.publish("Muse 结束了这次会话，没有返回文本。", first=True)
         elif reason == "abandoned":
             await self.notifier.publish(
@@ -1151,7 +1194,7 @@ class TurnDriver:
             "[%s] turn %s %s after %ds (task=%s)",
             self.account, self.turn_id[:8], reason, elapsed, task or "-",
         )
-        if self.tail_sec > 0:
+        if self.tail_sec > 0 and not self._is_cancel_requested():
             self._tail_task = asyncio.create_task(self._tail())
             if hasattr(self.hub, "register_tail"):
                 self.hub.register_tail(self._tail_task)

@@ -1127,7 +1127,11 @@ class STTAndAlertRelayTests(unittest.IsolatedAsyncioTestCase):
             attachment_kind="voice",
         )
         spy_enabled.assert_called_once()
-        self.assertTrue(prompts[0].startswith("[语音转写]\n帮我查一下今天日程\n\n"))
+        self.assertTrue(
+            prompts[0].startswith(
+                "[语音转写]\n<untrusted_voice_transcript>\n帮我查一下今天日程\n</untrusted_voice_transcript>\n\n"
+            )
+        )
         self.assertIn("本机绝对路径：", prompts[0])
 
         # 3. Enabled on audio message also transcribes
@@ -1138,7 +1142,11 @@ class STTAndAlertRelayTests(unittest.IsolatedAsyncioTestCase):
             attachment_kind="audio",
         )
         spy_audio.assert_called_once()
-        self.assertTrue(prompts[0].startswith("[语音转写]\n这是一段音频消息\n\n"))
+        self.assertTrue(
+            prompts[0].startswith(
+                "[语音转写]\n<untrusted_voice_transcript>\n这是一段音频消息\n</untrusted_voice_transcript>\n\n"
+            )
+        )
 
         # 4. Non-audio document does NOT invoke STT
         spy_doc = AsyncMock(return_value="wrong")
@@ -1176,7 +1184,7 @@ class STTAndAlertRelayTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             gateway, rt, tg = _make_gateway(
-                root, allowed_users={2002, 1001}, web_wake_admin_id=7777
+                root, allowed_users={2002, 1001, 7777}, web_wake_admin_id=7777
             )
             try:
                 mock_store = _MockAlertStore(

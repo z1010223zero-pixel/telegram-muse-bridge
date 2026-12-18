@@ -50,7 +50,8 @@ DEFAULT_PRUNE_INTERVAL_SEC = 3600.0
 
 _URL_RE = re.compile(r"(?i)\b(?:https?|wss?|ftp)://[^\s<>\"'`]+")
 _BEARER_OR_BASIC_RE = re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{6,}")
-_TG_BOT_TOKEN_RE = re.compile(r"\b\d{6,12}:[A-Za-z0-9_-]{20,}\b")
+_TG_BOT_URL_TOKEN_RE = re.compile(r"(/bot)([^/\s?#]+)")
+_TG_BOT_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])\d{6,15}:[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])")
 _API_KEY_PREFIX_RE = re.compile(
     r"\b(?:sk|pk|ghp|gho|ghu|ghs|ghr|xox[baprs])-[A-Za-z0-9_-]{10,}\b"
 )
@@ -89,6 +90,7 @@ def sanitize_scheduler_detail(detail: str, *, max_len: int = MAX_DETAIL_CHARS) -
     limit = max(1, int(max_len))
     cleaned = _CTRL_WS_RE.sub(" ", str(detail or ""))
     cleaned = _URL_RE.sub("[redacted-url]", cleaned)
+    cleaned = _TG_BOT_URL_TOKEN_RE.sub(r"\1***", cleaned)
     cleaned = _BEARER_OR_BASIC_RE.sub(lambda m: f"{m.group(1)} ***", cleaned)
     cleaned = _TG_BOT_TOKEN_RE.sub("***", cleaned)
     cleaned = _API_KEY_PREFIX_RE.sub("***", cleaned)
@@ -222,8 +224,10 @@ class CronExpr:
             days_of_month=days_of_month,
             months=months,
             days_of_week=days_of_week,
-            dom_wildcard=(dom_raw == "*"),
-            dow_wildcard=(dow_raw == "*"),
+            # Per Vixie cron semantics, both '*' and '*/n' count as wildcard
+            # (so e.g. '0 9 */1 * 1-5' ANDs DOM with DOW instead of ORing).
+            dom_wildcard=(dom_raw == "*" or dom_raw.startswith("*/")),
+            dow_wildcard=(dow_raw == "*" or dow_raw.startswith("*/")),
         )
 
     def matches(self, dt: datetime) -> bool:
@@ -410,7 +414,8 @@ def parse_scheduled_jobs(
             if thread_id <= 0:
                 raise ValueError(f"{prefix}.thread_id must be a positive integer")
 
-        session_mode = item.get("session_mode", "main")
+        default_session_mode = "side" if chat_id < 0 else "main"
+        session_mode = item.get("session_mode", default_session_mode)
         if not isinstance(session_mode, str) or session_mode not in VALID_SESSION_MODES:
             raise ValueError(
                 f"{prefix}.session_mode must be one of {sorted(VALID_SESSION_MODES)}, "
@@ -759,28 +764,108 @@ class CronScheduler:
         *,
         prune_interval_sec: float = DEFAULT_PRUNE_INTERVAL_SEC,
         max_age_days: int = DEFAULT_PRUNE_MAX_AGE_DAYS,
+        max_concurrent_jobs: int = 8,
     ) -> None:
         self.jobs: tuple[ScheduledJobConfig, ...] = tuple(jobs)
         self._store = store
         self._on_trigger = on_trigger
         self._prune_interval_sec = max(60.0, float(prune_interval_sec))
         self._max_age_days = max(0, int(max_age_days))
+        self._max_concurrent_jobs = max(1, int(max_concurrent_jobs))
+        self._semaphore: asyncio.Semaphore | None = None
+        self._active_tasks: set[asyncio.Task[None]] = set()
+        self._running_jobs: set[str] = set()
         self._compiled: tuple[tuple[ScheduledJobConfig, CronExpr, ZoneInfo], ...] = tuple(
             (job, job.parsed_cron(), job.zone_info())
             for job in self.jobs
             if job.enabled
         )
 
+    def _get_semaphore(self) -> asyncio.Semaphore:
+        if self._semaphore is None:
+            self._semaphore = asyncio.Semaphore(self._max_concurrent_jobs)
+        return self._semaphore
+
+    async def _execute_job(self, job: ScheduledJobConfig, slot: str) -> None:
+        sem = self._get_semaphore()
+        try:
+            async with sem:
+                await self._on_trigger(job)
+        except asyncio.CancelledError:
+            try:
+                await asyncio.to_thread(
+                    self._store.record_outcome,
+                    job.job_id,
+                    slot,
+                    "cancelled",
+                    "scheduler task cancelled",
+                    now=time.time(),
+                )
+            except Exception:
+                pass
+            raise
+        except Exception as exc:
+            err_detail = sanitize_scheduler_detail(f"{type(exc).__name__}: {exc}")
+            log.warning(
+                "cron job failed job_id=%s account=%s slot=%s err=%s",
+                job.job_id,
+                job.account,
+                slot,
+                err_detail,
+            )
+            try:
+                await asyncio.to_thread(
+                    self._store.record_outcome,
+                    job.job_id,
+                    slot,
+                    "error",
+                    err_detail,
+                    now=time.time(),
+                )
+            except Exception:
+                pass
+        else:
+            try:
+                await asyncio.to_thread(
+                    self._store.record_outcome,
+                    job.job_id,
+                    slot,
+                    "ok",
+                    "",
+                    now=time.time(),
+                )
+            except Exception:
+                pass
+        finally:
+            self._running_jobs.discard(job.job_id)
+
+    async def wait_pending(self) -> None:
+        """Wait for all currently dispatched background job tasks to finish."""
+        if self._active_tasks:
+            await asyncio.gather(*list(self._active_tasks), return_exceptions=True)
+
+    async def shutdown(self) -> None:
+        """Cancel and drain any in-flight background job tasks."""
+        tasks = list(self._active_tasks)
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
     async def tick_once(
         self,
         now_utc: datetime | None = None,
+        *,
+        wait: bool = True,
     ) -> list[tuple[str, str]]:
         """Evaluate all enabled jobs for ``now_utc`` and fire unclaimed matches.
 
         Returns a list of ``(job_id, slot_key)`` pairs that were claimed and
-        dispatched during this tick. Callback errors are caught, sanitized,
-        logged, and recorded in ``SchedulerStore`` so one failing job never
-        blocks other jobs or crashes the scheduler loop.
+        dispatched during this tick. When ``wait=False`` (used by ``run()``),
+        jobs are dispatched as managed background tasks with per-job re-entrancy
+        protection and bounded concurrency so a slow cold-start job never causes
+        head-of-line blocking for other scheduled jobs.
         """
         if now_utc is None:
             utc_dt = datetime.now(timezone.utc)
@@ -793,10 +878,18 @@ class CronScheduler:
 
         now_ts = utc_dt.timestamp()
         triggered: list[tuple[str, str]] = []
+        batch_tasks: list[asyncio.Task[None]] = []
 
         for job, expr, tz in self._compiled:
             local_dt = utc_dt.astimezone(tz)
             if not expr.matches(local_dt):
+                continue
+            if job.job_id in self._running_jobs:
+                log.info(
+                    "cron job skipped (previous run still active) job_id=%s account=%s",
+                    job.job_id,
+                    job.account,
+                )
                 continue
             slot = expr.slot_key(local_dt)
             try:
@@ -825,53 +918,21 @@ class CronScheduler:
                 job.session_mode,
                 slot,
             )
+            self._running_jobs.add(job.job_id)
+            task = asyncio.create_task(self._execute_job(job, slot))
+            self._active_tasks.add(task)
+            task.add_done_callback(self._active_tasks.discard)
+            batch_tasks.append(task)
+
+        if wait and batch_tasks:
             try:
-                await self._on_trigger(job)
+                await asyncio.gather(*batch_tasks)
             except asyncio.CancelledError:
-                try:
-                    await asyncio.to_thread(
-                        self._store.record_outcome,
-                        job.job_id,
-                        slot,
-                        "cancelled",
-                        "scheduler task cancelled",
-                        now=time.time(),
-                    )
-                except Exception:
-                    pass
+                for task in batch_tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*batch_tasks, return_exceptions=True)
                 raise
-            except Exception as exc:
-                err_detail = sanitize_scheduler_detail(f"{type(exc).__name__}: {exc}")
-                log.warning(
-                    "cron job failed job_id=%s account=%s slot=%s err=%s",
-                    job.job_id,
-                    job.account,
-                    slot,
-                    err_detail,
-                )
-                try:
-                    await asyncio.to_thread(
-                        self._store.record_outcome,
-                        job.job_id,
-                        slot,
-                        "error",
-                        err_detail,
-                        now=time.time(),
-                    )
-                except Exception:
-                    pass
-            else:
-                try:
-                    await asyncio.to_thread(
-                        self._store.record_outcome,
-                        job.job_id,
-                        slot,
-                        "ok",
-                        "",
-                        now=time.time(),
-                    )
-                except Exception:
-                    pass
 
         return triggered
 
@@ -888,34 +949,37 @@ class CronScheduler:
             raise ValueError("interval_sec must be positive")
 
         last_prune = time.monotonic()
-        while not stop_event.is_set():
-            try:
-                await self.tick_once()
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                log.error(
-                    "cron scheduler tick failed: %s",
-                    sanitize_scheduler_detail(f"{type(exc).__name__}: {exc}"),
-                )
-
-            now_mono = time.monotonic()
-            if now_mono - last_prune >= self._prune_interval_sec:
-                last_prune = now_mono
+        try:
+            while not stop_event.is_set():
                 try:
-                    await asyncio.to_thread(self._store.prune_old, self._max_age_days)
+                    await self.tick_once(wait=False)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    log.warning(
-                        "cron scheduler prune failed: %s",
+                    log.error(
+                        "cron scheduler tick failed: %s",
                         sanitize_scheduler_detail(f"{type(exc).__name__}: {exc}"),
                     )
 
-            try:
-                await asyncio.wait_for(stop_event.wait(), timeout=interval)
-            except asyncio.TimeoutError:
-                continue
+                now_mono = time.monotonic()
+                if now_mono - last_prune >= self._prune_interval_sec:
+                    last_prune = now_mono
+                    try:
+                        await asyncio.to_thread(self._store.prune_old, self._max_age_days)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        log.warning(
+                            "cron scheduler prune failed: %s",
+                            sanitize_scheduler_detail(f"{type(exc).__name__}: {exc}"),
+                        )
+
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=interval)
+                except asyncio.TimeoutError:
+                    continue
+        finally:
+            await self.shutdown()
 
 
 __all__ = [

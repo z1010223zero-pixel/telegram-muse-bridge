@@ -21,6 +21,7 @@ import argparse
 import asyncio
 import importlib.util
 import json
+import math
 import os
 import re
 import shlex
@@ -1249,7 +1250,7 @@ def collect_stats(
 
     if tg_config is not None:
         cfg = load_config(tg_config, check_permissions=False)
-        db_paths.append(Path(cfg.turn_db).resolve())
+        db_paths.append(Path(cfg.turn_db))
         snapshot["telegram"] = {
             "accounts": [
                 {
@@ -1267,7 +1268,7 @@ def collect_stats(
         sc_mod = _load_wechat_config_module()
         if sc_mod is not None:
             wcfg = sc_mod.load_wechat_config(wechat_config)
-            db_paths.append(Path(wcfg.turn_db).resolve())
+            db_paths.append(Path(wcfg.turn_db))
             state_dir = Path(wcfg.state_file).parent
             cred_dir = Path(wcfg.credential_dir)
             inbox_files, inbox_bytes = _dir_regular_stats(Path(wcfg.inbox_dir))
@@ -1335,9 +1336,13 @@ def collect_stats(
 
     seen: set[Path] = set()
     for dbp in db_paths:
-        if dbp in seen:
+        # Check symlink status BEFORE resolving so symlinked DB files are rejected.
+        if dbp.is_symlink():
             continue
-        seen.add(dbp)
+        resolved_dbp = dbp.resolve()
+        if resolved_dbp in seen:
+            continue
+        seen.add(resolved_dbp)
         lease_db = Path(default_lease_db_path(str(dbp)))
         alert_db = Path(default_alert_db_path(str(dbp)))
         has_db = dbp.exists() and not dbp.is_symlink()
@@ -1426,9 +1431,11 @@ def _format_prom_labels(labels: Mapping[str, Any]) -> str:
 def _as_int_metric(value: Any) -> int:
     if isinstance(value, bool):
         return int(value)
+    if isinstance(value, float) and not math.isfinite(value):
+        return 0
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0
 
 
@@ -1511,7 +1518,7 @@ def format_prometheus_metrics(snapshot: Mapping[str, Any]) -> str:
                     )
 
     _emit_family(
-        "muse_bridge_ledger_turns_total",
+        "muse_bridge_ledger_turns",
         "Number of turns currently stored in the local SQLite ledger by status.",
         [({"status": st}, cnt) for st, cnt in sorted(turns_by_status.items())],
     )
@@ -1521,7 +1528,7 @@ def format_prometheus_metrics(snapshot: Mapping[str, Any]) -> str:
         [({}, open_turns)],
     )
     _emit_family(
-        "muse_bridge_outbound_deliveries_total",
+        "muse_bridge_outbound_deliveries",
         "Number of outbound delivery rows in the local SQLite ledger by channel and status.",
         [
             ({"channel": ch, "status": st}, cnt)
@@ -1530,7 +1537,7 @@ def format_prometheus_metrics(snapshot: Mapping[str, Any]) -> str:
     )
     if approvals_by_state:
         _emit_family(
-            "muse_bridge_approvals_total",
+            "muse_bridge_approvals",
             "Number of native approval request rows in the local SQLite ledger by state.",
             [({"state": st}, cnt) for st, cnt in sorted(approvals_by_state.items())],
         )

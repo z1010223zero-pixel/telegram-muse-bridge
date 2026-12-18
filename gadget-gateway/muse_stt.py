@@ -727,16 +727,25 @@ def _transcribe_openai_sync(path: Path, cfg: STTConfig) -> str | None:
     ssl_context = _create_ssl_context()
     deadline = time.monotonic() + float(cfg.timeout_sec)
     last_os_error: OSError | None = None
+    total_ips = len(validated.resolved_ips)
 
     for idx, resolved_ip in enumerate(validated.resolved_ips):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise _STTProviderError("timeout")
+        # Split the budget across multiple resolved IPs so a blackholed IPv6
+        # address cannot consume the entire timeout before IPv4 fallback runs.
+        ips_left = max(1, total_ips - idx)
+        attempt_timeout = (
+            min(remaining, max(5.0, remaining / ips_left))
+            if ips_left > 1
+            else remaining
+        )
         conn = _make_https_connection(
             validated.host,
             validated.port,
             resolved_ip,
-            timeout=remaining,
+            timeout=attempt_timeout,
             context=ssl_context,
         )
         try:
@@ -753,9 +762,11 @@ def _transcribe_openai_sync(path: Path, cfg: STTConfig) -> str | None:
             resp_ct = str(resp.getheader("Content-Type") or "")
             raw_text = _parse_openai_response(raw, resp_ct)
             return sanitize_transcript(raw_text, cfg.max_transcript_chars)
+        except ssl.SSLCertVerificationError:
+            raise
         except OSError as exc:
             last_os_error = exc
-            if idx + 1 < len(validated.resolved_ips):
+            if idx + 1 < total_ips:
                 continue
             raise
         finally:
@@ -854,6 +865,22 @@ async def _terminate_process(proc: asyncio.subprocess.Process) -> None:
         pass
 
 
+MAX_CONCURRENT_STT = 4
+_STT_SEMAPHORE_BY_LOOP: dict[int, asyncio.Semaphore] = {}
+
+
+def _get_stt_semaphore() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    key = id(loop)
+    sem = _STT_SEMAPHORE_BY_LOOP.get(key)
+    if sem is None:
+        if len(_STT_SEMAPHORE_BY_LOOP) > 16:
+            _STT_SEMAPHORE_BY_LOOP.clear()
+        sem = asyncio.Semaphore(MAX_CONCURRENT_STT)
+        _STT_SEMAPHORE_BY_LOOP[key] = sem
+    return sem
+
+
 async def transcribe_audio(path: Path, cfg: STTConfig) -> str | None:
     """Transcribe ``path`` using the opt-in STT configuration ``cfg``.
 
@@ -873,16 +900,18 @@ async def transcribe_audio(path: Path, cfg: STTConfig) -> str | None:
 
     audio_path = Path(path)
     provider = cfg.provider.strip().lower()
+    sem = _get_stt_semaphore()
 
     try:
-        if provider == "openai_compatible":
-            return await asyncio.wait_for(
-                asyncio.to_thread(_transcribe_openai_sync, audio_path, cfg),
-                timeout=float(cfg.timeout_sec) + 2.0,
-            )
-        if provider == "local_cmd":
-            return await _transcribe_local_cmd(audio_path, cfg)
-        return None
+        async with sem:
+            if provider == "openai_compatible":
+                return await asyncio.wait_for(
+                    asyncio.to_thread(_transcribe_openai_sync, audio_path, cfg),
+                    timeout=float(cfg.timeout_sec) + 2.0,
+                )
+            if provider == "local_cmd":
+                return await _transcribe_local_cmd(audio_path, cfg)
+            return None
     except asyncio.CancelledError:
         raise
     except _STTProviderError as exc:

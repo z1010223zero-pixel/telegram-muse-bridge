@@ -327,15 +327,43 @@ class ChannelAlertStore:
         self,
         target_channel: str = "telegram",
         limit: int = 20,
+        accounts: Iterable[str] | None = None,
     ) -> list[dict[str, Any]]:
-        """Return oldest undelivered alerts for ``target_channel`` (up to ``limit``)."""
+        """Return oldest undelivered alerts for ``target_channel`` (up to ``limit``).
+
+        When ``accounts`` is provided, only alerts belonging to those accounts are
+        returned so unroutable/foreign accounts cannot starve routable ones.
+        """
         target = _clean_identifier(target_channel, "target_channel")
         lim = max(0, min(int(limit), 1000))
         if lim == 0:
             return []
 
-        with self._lock:
-            rows = self._db.execute(
+        acct_filter: list[str] | None = None
+        if accounts is not None:
+            acct_filter = []
+            for raw in accounts:
+                s = str(raw or "").strip()
+                if s and s not in acct_filter:
+                    acct_filter.append(s)
+            if not acct_filter:
+                return []
+
+        if acct_filter is not None:
+            placeholders = ",".join("?" for _ in acct_filter)
+            sql = (
+                "SELECT a.id, a.source_channel, a.account, a.event, a.detail,"
+                " a.dedup_key, a.created_at"
+                " FROM channel_alerts a"
+                " LEFT JOIN channel_alert_deliveries d"
+                "   ON d.alert_id = a.id AND d.target_channel = ?"
+                f" WHERE d.alert_id IS NULL AND a.account IN ({placeholders})"
+                " ORDER BY a.id ASC"
+                " LIMIT ?"
+            )
+            params: tuple[Any, ...] = (target, *acct_filter, lim)
+        else:
+            sql = (
                 "SELECT a.id, a.source_channel, a.account, a.event, a.detail,"
                 " a.dedup_key, a.created_at"
                 " FROM channel_alerts a"
@@ -343,9 +371,12 @@ class ChannelAlertStore:
                 "   ON d.alert_id = a.id AND d.target_channel = ?"
                 " WHERE d.alert_id IS NULL"
                 " ORDER BY a.id ASC"
-                " LIMIT ?",
-                (target, lim),
-            ).fetchall()
+                " LIMIT ?"
+            )
+            params = (target, lim)
+
+        with self._lock:
+            rows = self._db.execute(sql, params).fetchall()
 
         return [
             {

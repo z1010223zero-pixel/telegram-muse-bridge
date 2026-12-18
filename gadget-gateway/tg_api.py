@@ -33,19 +33,27 @@ MAX_IMAGE_BYTES = 2 * 1024 * 1024  # Matches musegadget service.py limit (2 MiB)
 DEFAULT_TELEGRAM_API_HOSTS = frozenset({"api.telegram.org"})
 _TG_BOT_URL_TOKEN_RE = re.compile(r"(/bot)([^/\s?#]+)")
 _TG_BOT_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])\d{6,15}:[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])")
+_BEARER_OR_BASIC_RE = re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{6,}")
+_API_KEY_PREFIX_RE = re.compile(r"\b(?:sk|pk|ghp|gho|ghu|ghs|ghr|xox[baprs])-[A-Za-z0-9_-]{10,}\b")
+_SECRET_KV_RE = re.compile(
+    r"(?i)\b((?:authorization|bot_token|token|api[_-]?key|secret|password|passwd|cookie|vm_auth_token)\s*[\"']?\s*[:=]\s*[\"']?)[^\s,;\"'\}&]+"
+)
 _HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 INBOX_SAFE_NAME_RE = re.compile(r"[^\w.\- ()\[\]（）]+")
 TG_MAX_CHARS = 3900
 
 
 def redact_secrets(text: str, secrets: Iterable[str] = ()) -> str:
-    """Redact Telegram bot tokens and explicit secrets from error strings and logs."""
+    """Redact Telegram bot tokens, auth headers, API keys, cookies, and explicit secrets."""
     cleaned = str(text)
     for secret in secrets:
         if secret:
             cleaned = cleaned.replace(secret, "[REDACTED]")
     cleaned = _TG_BOT_URL_TOKEN_RE.sub(r"\1[REDACTED]", cleaned)
     cleaned = _TG_BOT_TOKEN_RE.sub("[REDACTED]", cleaned)
+    cleaned = _BEARER_OR_BASIC_RE.sub(r"\1 [REDACTED]", cleaned)
+    cleaned = _API_KEY_PREFIX_RE.sub("[REDACTED]", cleaned)
+    cleaned = _SECRET_KV_RE.sub(r"\1[REDACTED]", cleaned)
     return cleaned
 
 
@@ -524,11 +532,18 @@ class TelegramClient:
         if not clipped.strip():
             return "noop"
 
-        use_draft = not self._draft_unsupported_bot and chat_id not in self._draft_unsupported_chats
+        # Telegram sendMessageDraft is only supported in private chats (chat_id > 0);
+        # avoid wasting a guaranteed HTTP 400 probe in group/supergroup chats.
+        use_draft = (
+            chat_id > 0
+            and not self._draft_unsupported_bot
+            and chat_id not in self._draft_unsupported_chats
+        )
         if use_draft:
+            clamped_draft_id = max(1, min(2_147_483_647, int(draft_id)))
             payload: dict[str, Any] = {
                 "chat_id": chat_id,
-                "draft_id": max(1, int(draft_id)),
+                "draft_id": clamped_draft_id,
                 "text": clipped,
             }
             if thread_id is not None:
@@ -551,7 +566,15 @@ class TelegramClient:
                         "sendMessageDraft returned HTTP 404; falling back to editMessageText for this bot"
                     )
                 elif status_code == 400:
-                    self._draft_unsupported_chats.add(chat_id)
+                    err_lower = str(exc).lower()
+                    # Only permanently disable per-chat drafts when Telegram signals
+                    # the feature/method is unsupported for this chat type; transient
+                    # 400s (e.g. text/entity issues) fall back for this frame only.
+                    if any(
+                        hint in err_lower
+                        for hint in ("not supported", "method not found", "bad request", "chat", "draft")
+                    ) and "too long" not in err_lower and "parse" not in err_lower:
+                        self._draft_unsupported_chats.add(chat_id)
                     log.debug(
                         "sendMessageDraft returned HTTP 400 for chat %s; falling back to editMessageText",
                         chat_id,

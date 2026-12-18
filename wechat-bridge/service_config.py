@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 from dataclasses import dataclass, field
@@ -126,12 +127,16 @@ def validate_alert_webhook_url(
     *,
     allow_fake_ip_dns: bool = False,
     resolver: object = None,
+    resolve_dns: bool = True,
 ) -> str | None:
-    """Validate optional alert webhook URL with HTTPS + SSRF public-DNS checks.
+    """Validate optional alert webhook URL with HTTPS + SSRF checks.
 
-    Allows the configured URL's own hostname while rejecting non-HTTPS schemes,
-    embedded credentials, fragments, non-443 ports, and private/loopback/link-local
-    IPs (both literal and DNS-resolved). Never includes the raw URL in error text.
+    When ``resolve_dns=False`` (used at config-load / offline healthcheck time),
+    performs strict static validation (HTTPS, port 443, no credentials/fragment,
+    no localhost/.local/.internal, no literal private/loopback/link-local IPs)
+    without live DNS resolution so offline healthchecks and cold boots cannot
+    fail on transient DNS outages. Delivery-time calls keep ``resolve_dns=True``
+    for full DNS SSRF checks and IP pinning.
     """
     if raw is None or raw == "":
         return None
@@ -147,6 +152,31 @@ def validate_alert_webhook_url(
     host = (parsed.hostname or "").strip().lower()
     if not host:
         raise ValueError("alert_webhook_url must include a hostname")
+    if not resolve_dns and resolver is None:
+        if (
+            parsed.scheme.lower() != "https"
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.fragment
+            or parsed.port not in (None, 443)
+        ):
+            raise ValueError(
+                "alert_webhook_url must be HTTPS on port 443 without credentials or fragment"
+            )
+        bare_host = host.rstrip(".")
+        if (
+            not bare_host
+            or bare_host == "localhost"
+            or bare_host.endswith((".localhost", ".local", ".internal", ".arpa"))
+        ):
+            raise ValueError("alert_webhook_url host is not allowed")
+        try:
+            literal_ip = ipaddress.ip_address(bare_host)
+        except ValueError:
+            literal_ip = None
+        if literal_ip is not None and not literal_ip.is_global:
+            raise ValueError("alert_webhook_url must not target a non-public IP address")
+        return value
     validate_service_url = _load_validate_service_url()
     return validate_service_url(
         value,
@@ -396,6 +426,7 @@ def load_wechat_config(path: str | Path) -> WeChatGatewayConfig:
         alert_webhook_url=validate_alert_webhook_url(
             raw.get("alert_webhook_url"),
             allow_fake_ip_dns=allow_fake_ip_dns,
+            resolve_dns=False,
         ),
         alert_webhook_timeout_sec=_bounded_float(
             raw.get("alert_webhook_timeout_sec"),

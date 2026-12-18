@@ -626,7 +626,7 @@ class WeChatService:
         detail: str,
         *,
         dedup_key: str | None = None,
-    ) -> tuple[str, str, str, float]:
+    ) -> tuple[str, str, str, float, bool]:
         muse_account = self._resolve_muse_account(account_name)
         norm_event = self._normalize_alert_event(event)
         safe_detail = sanitize_alert_detail(detail)
@@ -635,9 +635,10 @@ class WeChatService:
         else:
             stored_detail = safe_detail
         ts = time.time()
+        is_new = True
         if self.alert_store is not None:
             try:
-                self.alert_store.record_alert(
+                inserted_id = self.alert_store.record_alert(
                     source_channel="wechat",
                     account=muse_account,
                     event=norm_event,
@@ -645,13 +646,15 @@ class WeChatService:
                     dedup_key=dedup_key,
                     now=ts,
                 )
+                if dedup_key is not None and inserted_id is None:
+                    is_new = False
             except Exception as exc:
                 log.warning(
                     "[%s] failed to persist channel alert (%s)",
                     account_name,
                     type(exc).__name__,
                 )
-        return muse_account, norm_event, stored_detail, ts
+        return muse_account, norm_event, stored_detail, ts, is_new
 
     def _prepare_webhook_request(self, raw_url: str) -> tuple[str, dict[str, str], dict[str, Any]]:
         """Re-validate webhook URL and pin DNS IP to prevent SSRF / DNS rebinding."""
@@ -805,19 +808,20 @@ class WeChatService:
         *,
         dedup_key: str | None = None,
     ) -> None:
-        muse_account, norm_event, stored_detail, ts = self._record_channel_alert(
+        muse_account, norm_event, stored_detail, ts, is_new = self._record_channel_alert(
             account_name,
             event,
             detail,
             dedup_key=dedup_key,
         )
-        self._schedule_alert_webhook(
-            account_name=account_name,
-            account=muse_account,
-            event=norm_event,
-            detail=stored_detail,
-            ts=ts,
-        )
+        if is_new:
+            self._schedule_alert_webhook(
+                account_name=account_name,
+                account=muse_account,
+                event=norm_event,
+                detail=stored_detail,
+                ts=ts,
+            )
         if self._user_on_alert is not None:
             try:
                 res = self._user_on_alert(account_name, event, detail)

@@ -68,13 +68,16 @@ class PyprojectPackagingTests(unittest.TestCase):
 
         project = data["project"]
         self.assertEqual(project["name"], "telegram-muse-bridge")
-        self.assertEqual(project["version"], "3.6.2")
+        self.assertEqual(project["version"], "3.6.3")
         self.assertEqual(project["requires-python"], ">=3.10")
         self.assertEqual(project["dependencies"], [])
+        self.assertIn("build-system", data)
+        self.assertIn("setuptools", data["tool"])
+        self.assertIn("gadget-gateway", data["tool"]["pytest"]["ini_options"]["pythonpath"])
 
         optional = project["optional-dependencies"]
-        self.assertIn("httpx>=0.27", optional["wechat"])
-        self.assertIn("cryptography>=42", optional["wechat"])
+        self.assertTrue(any(dep.startswith("httpx>=") for dep in optional["wechat"]))
+        self.assertTrue(any(dep.startswith("cryptography>=") for dep in optional["wechat"]))
         self.assertIn("ruff>=0.8", optional["dev"])
         self.assertIn("pytest>=8", optional["dev"])
 
@@ -516,22 +519,22 @@ class PrometheusMetricsAndReadOnlyStatsTests(unittest.TestCase):
                         f"invalid Prometheus exposition line: {raw_line!r}",
                     )
 
-            # Assert exact required metrics and values
-            self.assertIn('# TYPE muse_bridge_ledger_turns_total gauge', prom_text)
-            self.assertIn('muse_bridge_ledger_turns_total{status="finished"} 1', prom_text)
-            self.assertIn('muse_bridge_ledger_turns_total{status="running"} 1', prom_text)
-            self.assertIn('muse_bridge_ledger_turns_total{status="submitted"} 1', prom_text)
+            # Assert exact required metrics and values (OpenMetrics-compliant gauge names)
+            self.assertIn('# TYPE muse_bridge_ledger_turns gauge', prom_text)
+            self.assertIn('muse_bridge_ledger_turns{status="finished"} 1', prom_text)
+            self.assertIn('muse_bridge_ledger_turns{status="running"} 1', prom_text)
+            self.assertIn('muse_bridge_ledger_turns{status="submitted"} 1', prom_text)
             self.assertIn('muse_bridge_ledger_open_turns 2', prom_text)
             self.assertIn(
-                'muse_bridge_outbound_deliveries_total{channel="telegram",status="delivered"} 1',
+                'muse_bridge_outbound_deliveries{channel="telegram",status="delivered"} 1',
                 prom_text,
             )
             self.assertIn(
-                'muse_bridge_outbound_deliveries_total{channel="telegram",status="pending"} 1',
+                'muse_bridge_outbound_deliveries{channel="telegram",status="pending"} 1',
                 prom_text,
             )
             self.assertIn(
-                'muse_bridge_outbound_deliveries_total{channel="wechat",status="delivered"} 1',
+                'muse_bridge_outbound_deliveries{channel="wechat",status="delivered"} 1',
                 prom_text,
             )
             self.assertIn('muse_bridge_active_leases 2', prom_text)

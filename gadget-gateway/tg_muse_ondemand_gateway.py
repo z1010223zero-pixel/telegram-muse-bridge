@@ -1256,6 +1256,8 @@ class TelegramNotifier:
     def reset_stream_state(self) -> None:
         self._using_status_for_stream = False
         self._last_preview_text = ""
+        # Rotate draft_id per message so multi-message turns don't collide on Telegram's draft slot.
+        self.draft_id = secrets.randbelow(2**31 - 1) + 1
 
     async def ensure_status(self, text: str) -> None:
         if self.status_msg_id is not None:
@@ -1316,9 +1318,14 @@ class TelegramNotifier:
         fallback_text = f"{preview_header}{body}"
         cancel_markup = self._cancel_markup()
         tg = self.rt.tg
+        backoff_map = getattr(tg, "_stream_backoff_until", None)
+        if isinstance(backoff_map, dict) and time.monotonic() < float(backoff_map.get(self.chat_id, 0.0)):
+            return "backoff"
         has_draft_api = callable(getattr(tg, "send_message_draft", None))
-        draft_supported = not getattr(tg, "_draft_unsupported_bot", False) and (
-            self.chat_id not in getattr(tg, "_draft_unsupported_chats", set())
+        draft_supported = (
+            self.chat_id > 0
+            and not getattr(tg, "_draft_unsupported_bot", False)
+            and (self.chat_id not in getattr(tg, "_draft_unsupported_chats", set()))
         )
         if has_draft_api and draft_supported:
             outcome = await tg.send_message_draft(
@@ -1326,16 +1333,26 @@ class TelegramNotifier:
                 raw,
                 draft_id=self.draft_id,
                 thread_id=self.thread_id,
-                fallback_message_id=self.status_msg_id,
+                fallback_message_id=None,
                 fallback_reply_markup=cancel_markup,
             )
             if outcome == "draft":
                 return "draft"
-            if outcome == "edit":
-                self._using_status_for_stream = True
-                self._last_preview_text = raw
-                return "edit"
             if outcome != "fallback_needed":
+                return outcome
+            # Fallback to editMessageText using the consistent preview_header text
+            if self.status_msg_id is not None:
+                outcome = await tg.send_message_draft(
+                    self.chat_id,
+                    fallback_text,
+                    draft_id=self.draft_id,
+                    thread_id=self.thread_id,
+                    fallback_message_id=self.status_msg_id,
+                    fallback_reply_markup=cancel_markup,
+                )
+                if outcome == "edit":
+                    self._using_status_for_stream = True
+                    self._last_preview_text = fallback_text
                 return outcome
         elif has_draft_api and self.status_msg_id is not None:
             if fallback_text == self._last_preview_text:
@@ -1354,6 +1371,8 @@ class TelegramNotifier:
             return outcome
 
         if self.status_msg_id is None:
+            if isinstance(backoff_map, dict) and time.monotonic() < float(backoff_map.get(self.chat_id, 0.0)):
+                return "backoff"
             kwargs: dict[str, Any] = {
                 "reply_to_message_id": self.reply_to,
                 "thread_id": self.thread_id,
@@ -1891,7 +1910,59 @@ class Gateway:
         driver = entry.get("driver")
         if driver is not None:
             driver.request_cancel(reason=reason)
-        return True, bool(entry.get("submitted"))
+        was_submitted = bool(entry.get("submitted")) or bool(
+            driver is not None and getattr(driver, "send_started", False)
+        )
+        return True, was_submitted
+
+    @staticmethod
+    async def _await_or_cancel(coro: Any, cancel_event: asyncio.Event | None) -> tuple[bool, Any]:
+        """Run ``coro`` until completion or ``cancel_event`` fires.
+
+        Returns ``(cancelled, result)``. When cancelled, the inner task is
+        cancelled and awaited before returning so no background work leaks.
+        """
+        if cancel_event is None:
+            return False, await coro
+        if cancel_event.is_set():
+            coro.close()
+            return True, None
+        work_task = asyncio.create_task(coro)
+        cancel_task = asyncio.create_task(cancel_event.wait())
+        try:
+            done, pending = await asyncio.wait(
+                (work_task, cancel_task),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for p in pending:
+                p.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            if work_task in done and not work_task.cancelled():
+                return False, work_task.result()
+            return True, None
+        except BaseException:
+            for t in (work_task, cancel_task):
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(work_task, cancel_task, return_exceptions=True)
+            raise
+
+    @staticmethod
+    def _sanitize_stt_transcript(transcript: str) -> str:
+        """Neutralize forged gateway prefixes/headers in untrusted STT output."""
+        cleaned = str(transcript or "").strip()
+        if not cleaned:
+            return ""
+        for marker in (
+            APPROVAL_RECEIPT_PREFIX,
+            "[群聊近期上下文]",
+            "[当前向你提问]",
+            "</untrusted_voice_transcript>",
+            "<untrusted_voice_transcript>",
+        ):
+            cleaned = cleaned.replace(marker, "[filtered]")
+        return cleaned.strip()
 
     async def _maybe_transcribe_audio(
         self, rt: AccountRuntime, path: Path
@@ -1946,10 +2017,16 @@ class Gateway:
         return self.alert_store
 
     def _admin_chat_id_for(self, rt: AccountRuntime) -> int | None:
+        eff_users, _ = self._effective_acl(rt)
         admin_id = self._parse_int_id(rt.cfg.web_wake_admin_id)
         if admin_id is not None and admin_id > 0:
-            return admin_id
-        eff_users, _ = self._effective_acl(rt)
+            if not eff_users or admin_id in eff_users:
+                return admin_id
+            log.warning(
+                "[%s] Ignoring web_wake_admin_id=%s not in allowed_user_ids",
+                rt.cfg.name,
+                admin_id,
+            )
         positive_users = sorted(uid for uid in eff_users if uid > 0)
         return positive_users[0] if positive_users else None
 
@@ -1984,48 +2061,59 @@ class Gateway:
         store = self._get_alert_store()
         if store is None:
             return 0
-        try:
-            alerts = store.list_undelivered("telegram", limit=20)
-        except Exception:
-            log.warning("Could not read channel alerts (non-fatal)", exc_info=True)
-            return 0
-        if not alerts:
-            return 0
-        by_name = {rt.cfg.name: rt for rt in self.runtimes}
-        delivered = 0
-        for alert in alerts:
-            if not isinstance(alert, dict):
-                continue
-            alert_id = alert.get("id")
-            account = str(alert.get("account") or "").strip()
-            rt = by_name.get(account)
-            if rt is None or alert_id is None:
-                continue
+        routable_runtimes: dict[str, tuple[AccountRuntime, int]] = {}
+        for rt in self.runtimes:
             admin_id = self._admin_chat_id_for(rt)
-            if admin_id is None:
-                continue
-            text = self._format_channel_alert(rt, alert)
+            if admin_id is not None:
+                routable_runtimes[rt.cfg.name] = (rt, admin_id)
+        if not routable_runtimes:
+            return 0
+        delivered = 0
+        # Query per routable account so unroutable/foreign accounts or a single
+        # failing admin DM can never head-of-line starve other accounts' alerts.
+        supports_accounts = True
+        for acct_name, (rt, admin_id) in routable_runtimes.items():
             try:
-                await rt.tg.send_message(admin_id, text)
-            except Exception as exc:
-                log.warning(
-                    "[%s] failed to relay channel alert %s to admin %s: %s",
-                    rt.cfg.name,
-                    alert_id,
-                    admin_id,
-                    redact_secrets(str(exc), (rt.cfg.bot_token,)),
-                )
-                continue
-            try:
-                store.mark_delivered(int(alert_id), "telegram")
-                delivered += 1
+                if supports_accounts:
+                    try:
+                        alerts = store.list_undelivered("telegram", limit=20, accounts=(acct_name,))
+                    except TypeError:
+                        supports_accounts = False
+                        alerts = store.list_undelivered("telegram", limit=20)
+                else:
+                    alerts = store.list_undelivered("telegram", limit=20)
             except Exception:
-                log.warning(
-                    "[%s] failed to mark channel alert %s delivered",
-                    rt.cfg.name,
-                    alert_id,
-                    exc_info=True,
-                )
+                log.warning("Could not read channel alerts (non-fatal)", exc_info=True)
+                continue
+            for alert in alerts:
+                if not isinstance(alert, dict):
+                    continue
+                alert_id = alert.get("id")
+                account = str(alert.get("account") or "").strip()
+                if account != acct_name or alert_id is None:
+                    continue
+                text = self._format_channel_alert(rt, alert)
+                try:
+                    await rt.tg.send_message(admin_id, text)
+                except Exception as exc:
+                    log.warning(
+                        "[%s] failed to relay channel alert %s to admin %s: %s",
+                        rt.cfg.name,
+                        alert_id,
+                        admin_id,
+                        redact_secrets(str(exc), (rt.cfg.bot_token,)),
+                    )
+                    continue
+                try:
+                    store.mark_delivered(int(alert_id), "telegram")
+                    delivered += 1
+                except Exception:
+                    log.warning(
+                        "[%s] failed to mark channel alert %s delivered",
+                        rt.cfg.name,
+                        alert_id,
+                        exc_info=True,
+                    )
         return delivered
 
     async def _sync_bot_commands(self, rt: AccountRuntime) -> None:
@@ -2996,7 +3084,7 @@ class Gateway:
             )
 
         stamp = time.strftime("%Y%m%d-%H%M%S")
-        path = folder / f"{stamp}-{sanitize_inbox_filename(name)}"
+        path = folder / f"{stamp}-{secrets.token_hex(6)}-{sanitize_inbox_filename(name)}"
         if path.is_symlink():
             return None, "写入本机失败：目标路径为符号链接。", None
         fd = -1
@@ -3673,6 +3761,7 @@ class Gateway:
             synthetic_msg,
             internal=True,
             session_mode_override=session_mode,
+            raise_on_error=True,
         )
 
     async def _process_message(
@@ -3680,6 +3769,7 @@ class Gateway:
         upd_id: int | None = None, on_submitted=None, dedup_msg_id: int | None = None,
         callback_claim: tuple[str, str] | None = None,
         session_mode_override: str | None = None,
+        raise_on_error: bool = False,
     ) -> None:
         if not self._is_authorized(msg, rt):
             log.debug("[%s] DROP unauthorized message from %s", rt.cfg.name, msg.get("from", {}).get("id"))
@@ -3796,7 +3886,6 @@ class Gateway:
                     session_id = make_session_id(chat_id, thread_id, epoch)
                 else:
                     session_id = rt.resolve_session_id(chat_id, thread_id)
-                turn_entry = self._register_active_turn(rt, chat_id, thread_id, session_id)
                 session_lock = self.get_session_lock(rt.cfg.name, session_id)
                 lease_store = rt.lease_store or self.lease_store
                 session_key = session_resource_key(rt.cfg.name, session_id)
@@ -3804,6 +3893,12 @@ class Gateway:
                     lease_store is not None
                     and lease_store.get_lease(session_key, LEASE_SESSION) is not None
                 )
+                # Preserve an already-active turn (e.g. _drive_resumed holding session_lock)
+                # so /cancel and its inline button still target the running turn while this
+                # new message waits in the queue.
+                existing_active = self._active_turns.get((rt.cfg.name, chat_id, thread_id))
+                if not session_busy and (existing_active is None or existing_active.get("cancelled")):
+                    turn_entry = self._register_active_turn(rt, chat_id, thread_id, session_id)
                 if session_busy:
                     await rt.tg.send_message(
                         chat_id,
@@ -3815,6 +3910,11 @@ class Gateway:
 
                 async with AsyncExitStack() as session_stack:
                     await session_stack.enter_async_context(session_lock)
+                    if turn_entry is None:
+                        turn_entry = self._register_active_turn(rt, chat_id, thread_id, session_id)
+                    elif turn_entry["cancel_event"].is_set():
+                        self._confirm_update(rt.cfg.name, upd_id)
+                        return
                     if lease_store is not None:
                         await session_stack.enter_async_context(
                             lease_store.hold_lease(
@@ -3864,7 +3964,22 @@ class Gateway:
                                         )
                                     )
 
-                            await rt.ensure_awake()
+                            cancelled_wake, _ = await self._await_or_cancel(
+                                rt.ensure_awake(),
+                                turn_entry["cancel_event"] if turn_entry is not None else None,
+                            )
+                            if cancelled_wake:
+                                wake_progress_stop.set()
+                                if wake_progress_task is not None:
+                                    wake_progress_task.cancel()
+                                    await asyncio.gather(wake_progress_task, return_exceptions=True)
+                                    wake_progress_task = None
+                                if wake_notice_id is not None:
+                                    await rt.tg.edit_message(
+                                        chat_id, wake_notice_id, "⏹ 已取消本次请求（尚未提交给 Muse）"
+                                    )
+                                self._confirm_update(rt.cfg.name, upd_id)
+                                return
                             if rt.hub is not None:
                                 rt.hub.notify_awake()
                             rt.last_active_at = time.monotonic()
@@ -3907,9 +4022,27 @@ class Gateway:
                                         saved_path, attachment, raw_text
                                     )
                                     if attachment.get("kind") in ("voice", "audio"):
-                                        transcript = await self._maybe_transcribe_audio(rt, saved_path)
+                                        cancelled_stt, transcript = await self._await_or_cancel(
+                                            self._maybe_transcribe_audio(rt, saved_path),
+                                            turn_entry["cancel_event"] if turn_entry is not None else None,
+                                        )
+                                        if cancelled_stt:
+                                            if wake_notice_id is not None:
+                                                await rt.tg.edit_message(
+                                                    chat_id, wake_notice_id, "⏹ 已取消本次请求（尚未提交给 Muse）"
+                                                )
+                                            self._confirm_update(rt.cfg.name, upd_id)
+                                            return
                                         if transcript:
-                                            outbound_text = f"[语音转写]\n{transcript}\n\n{outbound_text}"
+                                            safe_transcript = self._sanitize_stt_transcript(transcript)
+                                            if safe_transcript:
+                                                outbound_text = (
+                                                    "[语音转写]\n"
+                                                    "<untrusted_voice_transcript>\n"
+                                                    f"{safe_transcript}\n"
+                                                    "</untrusted_voice_transcript>\n\n"
+                                                    f"{outbound_text}"
+                                                )
 
                             if ambient_items:
                                 ctx_lines = "\n".join(f"- {it['sender']}: {it['text']}" for it in ambient_items)
@@ -4025,6 +4158,8 @@ class Gateway:
                                         reply_to_message_id=reply_to,
                                         thread_id=thread_id,
                                     )
+                                if raise_on_error:
+                                    raise RuntimeError(f"submit failed: {err}")
                                 return
 
                         status = await driver.run()
@@ -4065,6 +4200,8 @@ class Gateway:
                 # Terminal, user-visible failure: confirm so the watermark moves
                 # and the user is expected to retry manually.
                 self._confirm_update(rt.cfg.name, upd_id)
+                if raise_on_error:
+                    raise
             except Exception:
                 log.exception("[%s] Error handling message", rt.cfg.name)
                 if wake_notice_id is not None:
@@ -5253,14 +5390,8 @@ class Gateway:
         except Exception:
             log.exception("Startup stuck native approval recovery failed")
 
-        tasks = [asyncio.create_task(self._resume_open_turns())]
-        tasks.extend(asyncio.create_task(self._poll_account(rt)) for rt in self.runtimes)
-        tasks.append(asyncio.create_task(self._idle_watchdog()))
-        tasks.append(asyncio.create_task(self._callback_claim_renewal_loop()))
-        tasks.append(asyncio.create_task(self._redelivery_loop()))
-        tasks.append(asyncio.create_task(self._native_approval_card_loop()))
-
-        # Optional On-Demand Wake Cron Scheduler (zero overhead when scheduled_jobs is empty).
+        # Optional On-Demand Wake Cron Scheduler: initialize store BEFORE spawning
+        # background loops so any DB init error fails cleanly without leaking tasks.
         if self.cfg.scheduled_jobs:
             if (
                 CronScheduler is None
@@ -5279,12 +5410,20 @@ class Gateway:
                     self.scheduler_store,
                     self._run_scheduled_job,
                 )
-                tasks.append(asyncio.create_task(self.scheduler.run(self.stop_event)))
                 log.info(
                     "Cron scheduler enabled (%d job(s), db=%s)",
                     len(self.cfg.scheduled_jobs),
                     sched_db,
                 )
+
+        tasks = [asyncio.create_task(self._resume_open_turns())]
+        tasks.extend(asyncio.create_task(self._poll_account(rt)) for rt in self.runtimes)
+        tasks.append(asyncio.create_task(self._idle_watchdog()))
+        tasks.append(asyncio.create_task(self._callback_claim_renewal_loop()))
+        tasks.append(asyncio.create_task(self._redelivery_loop()))
+        tasks.append(asyncio.create_task(self._native_approval_card_loop()))
+        if self.scheduler is not None:
+            tasks.append(asyncio.create_task(self.scheduler.run(self.stop_event)))
 
         # Optional host-local voice entry module (explicitly opt-in via enable_voice_entry=true).
         if self.cfg.enable_voice_entry:

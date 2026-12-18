@@ -111,6 +111,41 @@ class WeChatCloudMediaTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             load_wechat_config(cfg_file)
 
+    def test_load_wechat_config_validates_webhook_offline_without_dns(self) -> None:
+        cfg_file = self.root / "config-webhook.json"
+        cfg_data = {
+            "turn_db": str(self.root / "turns.sqlite3"),
+            "state_file": str(self.root / "state.json"),
+            "credential_dir": str(self.root / "creds"),
+            "inbox_dir": str(self.root / "inbox"),
+            "alert_webhook_url": "https://alerts.example.invalid/hook",
+            "accounts": [
+                {
+                    "name": "wx1",
+                    "muse_account": "duoji",
+                    "socket_path": str(self.root / "muse.sock"),
+                    "systemd_unit": "musegadget@duoji.service",
+                }
+            ],
+        }
+        cfg_file.write_text(json.dumps(cfg_data), encoding="utf-8")
+        with patch("socket.getaddrinfo", side_effect=OSError("DNS offline")):
+            loaded = load_wechat_config(cfg_file)
+        self.assertEqual(loaded.alert_webhook_url, "https://alerts.example.invalid/hook")
+
+        # Literal private IP and non-HTTPS still rejected statically
+        for bad in (
+            "http://alerts.example.com/hook",
+            "https://127.0.0.1/hook",
+            "https://localhost/hook",
+            "https://10.0.0.5/hook",
+            "https://alerts.example.com:8443/hook",
+        ):
+            cfg_data["alert_webhook_url"] = bad
+            cfg_file.write_text(json.dumps(cfg_data), encoding="utf-8")
+            with self.assertRaises(ValueError, msg=bad):
+                load_wechat_config(cfg_file)
+
     async def test_deliver_cloud_media_disabled_and_enabled(self) -> None:
         video_att = MediaAttachment(
             media_id="media:m1:0",
