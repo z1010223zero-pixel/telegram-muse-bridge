@@ -11,6 +11,7 @@ import http.client
 import logging
 import os
 import socket
+import ssl
 import sys
 import tempfile
 import unittest
@@ -575,6 +576,9 @@ class STTOpenAICompatibleTests(unittest.IsolatedAsyncioTestCase):
                 pass
 
         class _DummyCtx:
+            verify_mode = ssl.CERT_REQUIRED
+            check_hostname = True
+
             def wrap_socket(self, sock, *, server_hostname=None):
                 wrapped_hosts.append(server_hostname)
                 return sock
