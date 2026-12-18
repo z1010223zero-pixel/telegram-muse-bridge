@@ -16,6 +16,7 @@ DEFAULT_INBOX_RETENTION_SEC = 86400
 DEFAULT_TOKEN_STALE_GRACE_SEC = 3600
 DEFAULT_EXPIRY_ALERT_REPEAT_SEC = 3600
 DEFAULT_POLL_FAIL_ALERT_SEC = 600
+DEFAULT_ALERT_WEBHOOK_TIMEOUT_SEC = 10.0
 WAKE_PROFILE_RE = re.compile(r"muse-wake-[a-z0-9-]+")
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
 
@@ -68,6 +69,8 @@ class WeChatGatewayConfig:
     token_stale_grace_sec: int = DEFAULT_TOKEN_STALE_GRACE_SEC
     expiry_alert_repeat_sec: int = DEFAULT_EXPIRY_ALERT_REPEAT_SEC
     poll_fail_alert_sec: int = DEFAULT_POLL_FAIL_ALERT_SEC
+    alert_webhook_url: str | None = None
+    alert_webhook_timeout_sec: float = DEFAULT_ALERT_WEBHOOK_TIMEOUT_SEC
     inbox_max_bytes: int = DEFAULT_INBOX_MAX_BYTES
     inbox_account_quota_bytes: int = DEFAULT_INBOX_ACCOUNT_QUOTA_BYTES
     inbox_global_quota_bytes: int = DEFAULT_INBOX_GLOBAL_QUOTA_BYTES
@@ -105,6 +108,65 @@ def _required_path(raw: object, field_name: str) -> str:
     if not path.is_absolute() and not value.startswith("/"):
         raise ValueError(f"{field_name} must be an absolute path")
     return str(path) if path.is_absolute() else value
+
+
+def _load_validate_service_url():
+    if __package__:
+        from .security import validate_service_url
+        return validate_service_url
+    import _direct  # noqa: F401
+    from wechat_bridge.security import validate_service_url
+    return validate_service_url
+
+
+def validate_alert_webhook_url(
+    raw: object,
+    *,
+    allow_fake_ip_dns: bool = False,
+    resolver: object = None,
+) -> str | None:
+    """Validate optional alert webhook URL with HTTPS + SSRF public-DNS checks.
+
+    Allows the configured URL's own hostname while rejecting non-HTTPS schemes,
+    embedded credentials, fragments, non-443 ports, and private/loopback/link-local
+    IPs (both literal and DNS-resolved). Never includes the raw URL in error text.
+    """
+    if raw is None or raw == "":
+        return None
+    if not isinstance(raw, str):
+        raise ValueError("alert_webhook_url must be a string or null")
+    value = raw.strip()
+    if not value:
+        return None
+    try:
+        parsed = urlsplit(value)
+    except ValueError as exc:
+        raise ValueError("alert_webhook_url is invalid") from exc
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise ValueError("alert_webhook_url must include a hostname")
+    validate_service_url = _load_validate_service_url()
+    return validate_service_url(
+        value,
+        allowed_hosts=(host,),
+        resolver=resolver,
+        allow_query=True,
+        allow_fake_ip_dns=allow_fake_ip_dns,
+    )
+
+
+def _bounded_float(raw: object, default: float, minimum: float, maximum: float, name: str) -> float:
+    if raw is None:
+        return float(default)
+    if isinstance(raw, bool):
+        raise ValueError(f"{name} must be numeric")
+    try:
+        value = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be numeric") from exc
+    if not minimum <= value <= maximum:
+        raise ValueError(f"{name} must be between {minimum} and {maximum}")
+    return value
 
 
 def _validate_api_base(raw: object) -> str:
@@ -321,6 +383,17 @@ def load_wechat_config(path: str | Path) -> WeChatGatewayConfig:
             30,
             86400,
             "poll_fail_alert_sec",
+        ),
+        alert_webhook_url=validate_alert_webhook_url(
+            raw.get("alert_webhook_url"),
+            allow_fake_ip_dns=allow_fake_ip_dns,
+        ),
+        alert_webhook_timeout_sec=_bounded_float(
+            raw.get("alert_webhook_timeout_sec"),
+            DEFAULT_ALERT_WEBHOOK_TIMEOUT_SEC,
+            1.0,
+            60.0,
+            "alert_webhook_timeout_sec",
         ),
         inbox_max_bytes=_bounded_int(raw.get("inbox_max_bytes"), DEFAULT_INBOX_MAX_BYTES, 1, 1024 * 1024 * 1024, "inbox_max_bytes"),
         inbox_account_quota_bytes=_bounded_int(

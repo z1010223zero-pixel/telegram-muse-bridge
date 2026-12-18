@@ -8,6 +8,8 @@
   "ilink_api_base": "https://ilinkai.weixin.qq.com",
   "long_poll_timeout_sec": 35,
   "burst_window_sec": 3,
+  "alert_webhook_url": null,
+  "alert_webhook_timeout_sec": 10.0,
   "accounts": [
     {
       "name": "wechat1",

@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import signal
+import socket
 import sqlite3
 import stat
 import sys
@@ -20,6 +21,7 @@ from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Mapping
+from urllib.parse import urlsplit, urlunsplit
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -29,6 +31,7 @@ if __package__ in (None, ""):
 
 import httpx
 
+from channel_alerts import ChannelAlertStore, default_alert_db_path, sanitize_alert_detail
 from channel_models import InboundEventStatus
 from muse_artifacts import ArtifactStore
 from muse_delivery import (
@@ -73,12 +76,19 @@ from .quote_cache import QuoteCache
 from .security import (
     CredentialStore,
     RedactingFilter,
+    Resolver,
     SecurityError,
     _fsync_directory,
     ensure_private_directory,
     read_private_json,
+    resolve_public_addresses,
 )
-from .service_config import WeChatAccountConfig, WeChatGatewayConfig, load_wechat_config
+from .service_config import (
+    WeChatAccountConfig,
+    WeChatGatewayConfig,
+    load_wechat_config,
+    validate_alert_webhook_url,
+)
 from .sessions import SessionLimitError, WeChatSessionStore
 from .sync_store import SyncStore
 
@@ -91,6 +101,16 @@ INBOX_CLEANUP_SECONDS = 300.0
 POLL_ERROR_BACKOFF_SECONDS = 5.0
 TYPING_TICKET_TTL_SECONDS = 540.0
 TYPING_REFRESH_SECONDS = 25.0
+MAX_ALERT_WEBHOOK_TASKS = 32
+_ALERT_EVENT_MAP: dict[str, str] = {
+    "expired": "session_expired",
+    "expired_repeat": "session_expired",
+    "session_expired": "session_expired",
+    "poll_failing": "poll_failed",
+    "poll_failing_repeat": "poll_failed",
+    "poll_failed": "poll_failed",
+    "recovered": "recovered",
+}
 
 
 class SessionAlertTracker:
@@ -288,13 +308,21 @@ class WeChatService:
         *,
         transports: Mapping[str, httpx.AsyncBaseTransport] | None = None,
         on_alert: Callable[[str, str, str], Awaitable[None] | None] | None = None,
+        webhook_transport: httpx.AsyncBaseTransport | None = None,
+        webhook_resolver: Resolver | None = None,
     ) -> None:
         self.cfg = cfg
         self.transports = dict(transports or {})
-        self.on_alert = on_alert
+        self._user_on_alert = on_alert
+        self.on_alert: Callable[[str, str, str], Awaitable[None] | None] | None = (
+            self._default_on_alert
+        )
+        self._webhook_transport = webhook_transport
+        self._webhook_resolver = webhook_resolver
         self.stop_event = asyncio.Event()
         self.store: TaskStore | None = None
         self.lease_store: RuntimeLeaseStore | None = None
+        self.alert_store: ChannelAlertStore | None = None
         self.sessions: WeChatSessionStore | None = None
         self.context_tokens: ContextTokenStore | None = None
         self.quote_cache: QuoteCache | None = None
@@ -302,6 +330,7 @@ class WeChatService:
         self.runtimes: dict[str, WeChatRuntime] = {}
         self._session_locks: dict[str, asyncio.Lock] = {}
         self._tasks: set[asyncio.Task] = set()
+        self._alert_tasks: set[asyncio.Task] = set()
         self._outbox_task: asyncio.Task | None = None
         self._inbox_task: asyncio.Task | None = None
         self._pending_task: asyncio.Task | None = None
@@ -318,6 +347,7 @@ class WeChatService:
         self.lease_store = RuntimeLeaseStore(
             default_lease_db_path(self.cfg.turn_db), turn_db_path=self.cfg.turn_db
         )
+        self.alert_store = ChannelAlertStore(default_alert_db_path(self.cfg.turn_db))
         self.sessions = WeChatSessionStore(self.cfg.state_file)
         state_dir = Path(self.cfg.state_file).parent
         self.context_tokens = ContextTokenStore(state_dir)
@@ -574,18 +604,266 @@ class WeChatService:
         encoded = json.dumps(fingerprint, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
         return "hash:" + hashlib.sha256(encoded).hexdigest()
 
-    async def _emit_alert(self, account_name: str, event: str, detail: str) -> None:
-        if event in ("expired", "expired_repeat", "poll_failing", "poll_failing_repeat"):
-            log.error("[ALERT][%s] %s: %s", account_name, event, detail)
-        elif event == "recovered":
-            log.info("[ALERT][%s] %s: %s", account_name, event, detail)
-        if self.on_alert is not None:
+    def _resolve_muse_account(self, account_name: str) -> str:
+        for runtime in self.runtimes.values():
+            if runtime.cfg.name == account_name or runtime.cfg.muse_account == account_name:
+                return runtime.cfg.muse_account
+        return account_name
+
+    @staticmethod
+    def _normalize_alert_event(event: str) -> str:
+        return _ALERT_EVENT_MAP.get(str(event), str(event))
+
+    def _record_channel_alert(
+        self,
+        account_name: str,
+        event: str,
+        detail: str,
+        *,
+        dedup_key: str | None = None,
+    ) -> tuple[str, str, str, float]:
+        muse_account = self._resolve_muse_account(account_name)
+        norm_event = self._normalize_alert_event(event)
+        safe_detail = sanitize_alert_detail(detail)
+        if account_name != muse_account and not safe_detail.startswith(f"[{account_name}]"):
+            stored_detail = sanitize_alert_detail(f"[{account_name}] {safe_detail}")
+        else:
+            stored_detail = safe_detail
+        ts = time.time()
+        if self.alert_store is not None:
             try:
-                res = self.on_alert(account_name, event, detail)
+                self.alert_store.record_alert(
+                    source_channel="wechat",
+                    account=muse_account,
+                    event=norm_event,
+                    detail=stored_detail,
+                    dedup_key=dedup_key,
+                    now=ts,
+                )
+            except Exception as exc:
+                log.warning(
+                    "[%s] failed to persist channel alert (%s)",
+                    account_name,
+                    type(exc).__name__,
+                )
+        return muse_account, norm_event, stored_detail, ts
+
+    def _prepare_webhook_request(self, raw_url: str) -> tuple[str, dict[str, str], dict[str, Any]]:
+        """Re-validate webhook URL and pin DNS IP to prevent SSRF / DNS rebinding."""
+        captured: list[list[tuple[Any, ...]]] = []
+
+        def _capturing_resolver(host: str, port: int) -> list[tuple[Any, ...]]:
+            if self._webhook_resolver is not None:
+                answers = list(self._webhook_resolver(host, port))
+            else:
+                answers = list(socket.getaddrinfo(host, port, type=socket.SOCK_STREAM))
+            captured.append(answers)
+            return answers
+
+        validated = validate_alert_webhook_url(
+            raw_url,
+            allow_fake_ip_dns=self.cfg.allow_fake_ip_dns,
+            resolver=_capturing_resolver,
+        )
+        if not validated:
+            raise SecurityError("alert_webhook_url is empty")
+        headers = {
+            "Content-Type": "application/json",
+            "User-Agent": "telegram-muse-bridge-alerts/1.0",
+        }
+        if self._webhook_transport is not None:
+            return validated, headers, {}
+
+        parsed = urlsplit(validated)
+        host = parsed.hostname
+        if not host:
+            raise SecurityError("alert_webhook_url has no host")
+        pinned_resolver: Resolver | None = (
+            (lambda _h, _p: captured[-1]) if captured else self._webhook_resolver
+        )
+        address = resolve_public_addresses(
+            host,
+            parsed.port or 443,
+            resolver=pinned_resolver,
+            allow_fake_ip_dns=self.cfg.allow_fake_ip_dns,
+        )[0]
+        pinned_host = f"[{address}]" if ":" in address else address
+        pinned_url = urlunsplit((parsed.scheme, pinned_host, parsed.path, parsed.query, ""))
+        headers["Host"] = host
+        return pinned_url, headers, {"sni_hostname": host}
+
+    async def _post_alert_webhook(
+        self,
+        *,
+        account_name: str,
+        account: str,
+        event: str,
+        detail: str,
+        ts: float,
+    ) -> None:
+        raw_url = self.cfg.alert_webhook_url
+        if not raw_url:
+            return
+        timeout_sec = float(self.cfg.alert_webhook_timeout_sec)
+        payload = {
+            "channel": "wechat",
+            "account": account,
+            "event": event,
+            "detail": detail,
+            "ts": round(ts, 3),
+        }
+        try:
+            target_url, headers, extensions = await asyncio.wait_for(
+                asyncio.to_thread(self._prepare_webhook_request, raw_url),
+                timeout=timeout_sec,
+            )
+            async with httpx.AsyncClient(
+                transport=self._webhook_transport,
+                verify=True,
+                follow_redirects=False,
+                trust_env=False,
+                timeout=httpx.Timeout(timeout_sec),
+            ) as client:
+                req = client.build_request(
+                    "POST",
+                    target_url,
+                    json=payload,
+                    headers=headers,
+                    extensions=extensions or None,
+                )
+                resp = await asyncio.wait_for(
+                    client.send(req),
+                    timeout=timeout_sec + 1.0,
+                )
+            if 300 <= resp.status_code < 400:
+                log.warning(
+                    "[%s] alert webhook rejected redirect (status=%d)",
+                    account_name,
+                    resp.status_code,
+                )
+            elif resp.status_code >= 400:
+                log.warning(
+                    "[%s] alert webhook returned HTTP %d",
+                    account_name,
+                    resp.status_code,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            # Never log str(exc) or exc_info here: httpx errors may embed the webhook URL.
+            log.warning(
+                "[%s] alert webhook delivery failed (%s)",
+                account_name,
+                type(exc).__name__,
+            )
+
+    def _schedule_alert_webhook(
+        self,
+        *,
+        account_name: str,
+        account: str,
+        event: str,
+        detail: str,
+        ts: float,
+    ) -> None:
+        if not self.cfg.alert_webhook_url:
+            return
+        if len(self._alert_tasks) >= MAX_ALERT_WEBHOOK_TASKS:
+            log.warning(
+                "[%s] alert webhook queue full (%d); dropping webhook dispatch",
+                account_name,
+                MAX_ALERT_WEBHOOK_TASKS,
+            )
+            return
+        task = asyncio.create_task(
+            self._post_alert_webhook(
+                account_name=account_name,
+                account=account,
+                event=event,
+                detail=detail,
+                ts=ts,
+            )
+        )
+        self._alert_tasks.add(task)
+        task.add_done_callback(self._alert_tasks.discard)
+
+    async def wait_pending_alerts(self) -> None:
+        """Await any in-flight asynchronous alert webhook dispatches."""
+        if self._alert_tasks:
+            await asyncio.gather(*list(self._alert_tasks), return_exceptions=True)
+
+    async def _default_on_alert(
+        self,
+        account_name: str,
+        event: str,
+        detail: str,
+        *,
+        dedup_key: str | None = None,
+    ) -> None:
+        muse_account, norm_event, stored_detail, ts = self._record_channel_alert(
+            account_name,
+            event,
+            detail,
+            dedup_key=dedup_key,
+        )
+        self._schedule_alert_webhook(
+            account_name=account_name,
+            account=muse_account,
+            event=norm_event,
+            detail=stored_detail,
+            ts=ts,
+        )
+        if self._user_on_alert is not None:
+            try:
+                res = self._user_on_alert(account_name, event, detail)
                 if asyncio.iscoroutine(res):
                     await res
-            except Exception:
-                log.warning("[%s] alert callback failed", account_name, exc_info=True)
+            except Exception as exc:
+                log.warning(
+                    "[%s] alert callback failed (%s)",
+                    account_name,
+                    type(exc).__name__,
+                )
+
+    async def _emit_alert(
+        self,
+        account_name: str,
+        event: str,
+        detail: str,
+        *,
+        dedup_key: str | None = None,
+    ) -> None:
+        safe_detail = sanitize_alert_detail(detail)
+        if event in (
+            "expired",
+            "expired_repeat",
+            "session_expired",
+            "poll_failing",
+            "poll_failing_repeat",
+            "poll_failed",
+        ):
+            log.error("[ALERT][%s] %s: %s", account_name, event, safe_detail)
+        elif event == "recovered":
+            log.info("[ALERT][%s] %s: %s", account_name, event, safe_detail)
+        if self.on_alert is not None:
+            try:
+                if self.on_alert == self._default_on_alert:
+                    await self._default_on_alert(
+                        account_name,
+                        event,
+                        detail,
+                        dedup_key=dedup_key,
+                    )
+                else:
+                    res = self.on_alert(account_name, event, detail)
+                    if asyncio.iscoroutine(res):
+                        await res
+            except Exception as exc:
+                log.warning(
+                    "[%s] alert callback failed (%s)",
+                    account_name,
+                    type(exc).__name__,
+                )
 
     @asynccontextmanager
     async def _typing_scope(self, runtime: WeChatRuntime, user_id: str):
@@ -807,28 +1085,49 @@ class WeChatService:
                             runtime.cfg.name,
                         )
                     elif state in ("expired", "expired_repeat"):
+                        ts_mark = runtime.alert_tracker._state.get("expired_last_alert")
+                        dkey = (
+                            f"wechat:{runtime.cfg.muse_account}:session_expired:{float(ts_mark):.3f}"
+                            if isinstance(ts_mark, (int, float))
+                            else None
+                        )
                         await self._emit_alert(
                             runtime.cfg.name,
                             state,
                             "iLink session expired; QR re-login is required",
+                            dedup_key=dkey,
                         )
                 else:
                     log.warning("[%s] iLink poll failed (%s)", runtime.cfg.name, exc.kind)
                     alert_ev = runtime.alert_tracker.note_poll_error()
                     if alert_ev is not None:
+                        ts_mark = runtime.alert_tracker._state.get("poll_fail_last_alert")
+                        dkey = (
+                            f"wechat:{runtime.cfg.muse_account}:poll_failed:{float(ts_mark):.3f}"
+                            if isinstance(ts_mark, (int, float))
+                            else None
+                        )
                         await self._emit_alert(
                             runtime.cfg.name,
                             alert_ev,
                             f"iLink poll failing continuously ({exc.kind})",
+                            dedup_key=dkey,
                         )
             except Exception:
                 log.exception("[%s] iLink poll iteration failed", runtime.cfg.name)
                 alert_ev = runtime.alert_tracker.note_poll_error()
                 if alert_ev is not None:
+                    ts_mark = runtime.alert_tracker._state.get("poll_fail_last_alert")
+                    dkey = (
+                        f"wechat:{runtime.cfg.muse_account}:poll_failed:{float(ts_mark):.3f}"
+                        if isinstance(ts_mark, (int, float))
+                        else None
+                    )
                     await self._emit_alert(
                         runtime.cfg.name,
                         alert_ev,
                         "iLink poll failing continuously (unexpected error)",
+                        dedup_key=dkey,
                     )
             else:
                 continue
@@ -1797,6 +2096,11 @@ class WeChatService:
                     await asyncio.to_thread(self.store.run_maintenance, force=False)
                 except Exception:
                     log.debug("WeChat ledger maintenance error (ignored)", exc_info=True)
+                if self.alert_store is not None:
+                    try:
+                        await asyncio.to_thread(self.alert_store.prune_old)
+                    except Exception:
+                        log.debug("WeChat alert store prune error (ignored)", exc_info=True)
             for runtime in self.runtimes.values():
                 try:
                     rt = runtime.rt
@@ -1879,10 +2183,11 @@ class WeChatService:
             if task is not None:
                 task.cancel()
         tasks = [task for task in self._tasks if not task.done()]
-        for task in tasks:
+        alert_tasks = [task for task in self._alert_tasks if not task.done()]
+        for task in (*tasks, *alert_tasks):
             task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+        if tasks or alert_tasks:
+            await asyncio.gather(*tasks, *alert_tasks, return_exceptions=True)
         for runtime in self.runtimes.values():
             await runtime.hub.shutdown()
             await runtime.client.aclose()
@@ -1897,6 +2202,8 @@ class WeChatService:
             self.store.close()
         if self.lease_store is not None:
             self.lease_store.close()
+        if self.alert_store is not None:
+            self.alert_store.close()
 
 
 def _install_signal_handlers(stop_event: asyncio.Event) -> None:
@@ -1941,6 +2248,8 @@ def _run_readonly_check(cfg: WeChatGatewayConfig) -> int:
         seen_bot_ids.add(credentials.bot_id)
         tokens.append(credentials.token)
 
+    if cfg.alert_webhook_url:
+        tokens.append(cfg.alert_webhook_url)
     redactor = RedactingFilter(tokens)
     for handler in logging.getLogger().handlers:
         handler.addFilter(redactor)
@@ -2005,9 +2314,10 @@ async def _run(args: argparse.Namespace) -> int:
         return _run_readonly_check(cfg)
     service = WeChatService(cfg)
     service.initialize()
-    redactor = RedactingFilter(
-        runtime.credentials.token for runtime in service.runtimes.values()
-    )
+    secrets = [runtime.credentials.token for runtime in service.runtimes.values()]
+    if cfg.alert_webhook_url:
+        secrets.append(cfg.alert_webhook_url)
+    redactor = RedactingFilter(secrets)
     for handler in logging.getLogger().handlers:
         handler.addFilter(redactor)
     _install_signal_handlers(service.stop_event)
