@@ -226,7 +226,7 @@ RSYNC_BASE_ARGS=(
   --perms
   --no-owner
   --no-group
-  --chmod=D755,F644
+  "--chmod=D755,F644"
   --exclude '__pycache__'
   --exclude '*.pyc'
   --exclude 'tests'
