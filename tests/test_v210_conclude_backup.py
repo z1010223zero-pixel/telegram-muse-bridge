@@ -2,6 +2,7 @@ import json
 import os
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -13,8 +14,14 @@ class TestV210ConcludeClassifyBackup(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             sdir = Path(tmp) / "state"
             hook_out = Path(tmp) / "hook.jsonl"
+            hook_done = Path(tmp) / "hook.done"
             hs = Path(tmp) / "hook.sh"
-            hs.write_text(f"#!/usr/bin/env bash\ncat >> '{hook_out}'\necho >> '{hook_out}'\n")
+            hs.write_text(
+                "#!/usr/bin/env bash\n"
+                f"cat >> '{hook_out}'\n"
+                f"echo >> '{hook_out}'\n"
+                f"touch '{hook_done}'\n"
+            )
             os.chmod(hs, 0o755)
             cfg = Path(tmp) / "config.json"
             cfg.write_text(json.dumps({"agent_name": "muse-tech", "hooks": {"on_record_script": str(hs)}}))
@@ -29,6 +36,17 @@ class TestV210ConcludeClassifyBackup(unittest.TestCase):
             st = json.loads((sdir / "-100432-t234.json").read_text())
             self.assertEqual(st["carryover_summary"], "决定采用方案 B 并下周一上线")
             self.assertIn("#归档", st["recent_turns"][-1]["text"])
+
+            # Wait for detached on_record_script to finish writing before TemporaryDirectory cleanup
+            deadline = time.monotonic() + 3.0
+            while not hook_done.is_file() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(hook_done.is_file(), "on_record_script did not finish within timeout")
+            hook_lines = [ln for ln in hook_out.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(hook_lines), 1)
+            hook_event = json.loads(hook_lines[0])
+            self.assertEqual(hook_event["event"], "topic_concluded")
+            self.assertIn("决定采用方案 B", hook_event["entry"]["text"])
 
     def test_approval_risk_classification(self):
         with tempfile.TemporaryDirectory() as tmp:

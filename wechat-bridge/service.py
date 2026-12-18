@@ -1359,7 +1359,10 @@ class WeChatService:
             stem = Path(safe_chars).stem[:64] or "attachment"
             suffix = Path(safe_chars).suffix[:24]
             safe_chars = f"{stem}{suffix}"
-        acct_dir = ensure_private_directory(root / f"cloud-{safe_account}")
+        acct_candidate = root / f"cloud-{safe_account}"
+        if acct_candidate.is_symlink():
+            raise SecurityError("artifact account directory must not be a symlink")
+        acct_dir = ensure_private_directory(acct_candidate)
         if acct_dir.is_symlink():
             raise SecurityError("artifact account directory must not be a symlink")
 
@@ -1480,6 +1483,12 @@ class WeChatService:
         del raw
         filename = str((meta or {}).get("filename") or attachment.filename or "attachment.bin")
         mime = (attachment.mime or "").lower()
+        is_mp4_magic = len(data) >= 12 and data[4:8] == b"ftyp"
+        sniffed_image = sniff_image_mime(data)
+        is_wx_image_magic = (
+            sniffed_image is not None
+            and sniffed_image[0] in ("image/jpeg", "image/png", "image/gif")
+        )
         try:
             staged_path = await asyncio.to_thread(
                 self._stage_cloud_media_file,
@@ -1499,9 +1508,12 @@ class WeChatService:
             del data
         msg_id = f"media:{attachment.media_id}"
         try:
-            if attachment.kind == "video" or mime.startswith("video/"):
+            if (attachment.kind == "video" or mime.startswith("video/")) and is_mp4_magic:
                 ok = await notifier.publish_video(str(staged_path), message_id=msg_id)
-            elif attachment.kind == "image" or mime.startswith("image/"):
+            elif (
+                (attachment.kind == "image" or mime.startswith("image/"))
+                and is_wx_image_magic
+            ):
                 ok = await notifier.publish_image(str(staged_path), message_id=msg_id)
             else:
                 ok = await notifier.publish_file(str(staged_path), message_id=msg_id)

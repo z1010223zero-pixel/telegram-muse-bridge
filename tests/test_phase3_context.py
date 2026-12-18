@@ -28,7 +28,9 @@ class TestPhase3ContextAndCompanions(unittest.TestCase):
                 "--interval", "0.3", "--max-secs", "5",
                 "--base-dir", str(base), "--helper", str(mh),
             ])
-            time.sleep(0.5)
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and not (logf.is_file() and logf.stat().st_size > 0):
+                time.sleep(0.05)
             subprocess.run([
                 "python3", str(REPO / "telegram-bridge/bin/record-state.py"),
                 "--record", "--chat-id", "-100432", "--thread-id", "234",
@@ -56,7 +58,9 @@ class TestPhase3ContextAndCompanions(unittest.TestCase):
                 "--threshold", "0.3", "--interval", "0.2", "--max-secs", "4",
                 "--base-dir", str(base), "--helper", str(mh),
             ])
-            time.sleep(0.7)
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and not (logf.is_file() and logf.stat().st_size > 0):
+                time.sleep(0.05)
             subprocess.run([
                 "python3", str(REPO / "telegram-bridge/bin/record-state.py"),
                 "--record", "--chat-id", "-100432", "--thread-id", "236",

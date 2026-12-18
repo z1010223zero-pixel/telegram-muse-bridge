@@ -1978,7 +1978,7 @@ class Gateway:
         ):
             cleaned = cleaned.replace(marker, "[filtered]")
         cleaned = re.sub(
-            r"</?\s*untrusted_voice_transcript\s*>",
+            r"</?\s*untrusted_voice_transcript\b[^>]*>",
             "[filtered]",
             cleaned,
             flags=re.IGNORECASE,

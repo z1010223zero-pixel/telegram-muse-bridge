@@ -231,7 +231,17 @@ class TestV300GadgetGateway(unittest.TestCase):
                             "text": "@demo_muse_bot summarize this",
                         },
                     )
-                    await asyncio.sleep(0.2)  # let background hook subprocess finish
+                    # Wait boundedly for background hook subprocesses to finish writing
+                    loop = asyncio.get_running_loop()
+                    hook_deadline = loop.time() + 3.0
+                    while loop.time() < hook_deadline:
+                        if hook_out.is_file():
+                            _lines = [
+                                ln for ln in hook_out.read_text(encoding="utf-8").splitlines() if ln.strip()
+                            ]
+                            if len(_lines) >= 2:
+                                break
+                        await asyncio.sleep(0.05)
 
                     self.assertTrue(marker.exists())
                     self.assertEqual(len(received_messages), 1)

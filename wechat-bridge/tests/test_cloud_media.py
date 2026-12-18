@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import _bootstrap  # noqa: F401
 
+import hashlib
 import json
 import os
 import stat
@@ -17,7 +18,7 @@ import httpx
 from muse_delivery import MediaAttachment
 from wechat_bridge.models import Credentials
 from wechat_bridge.notifier import WeChatNotifier
-from wechat_bridge.security import CredentialStore
+from wechat_bridge.security import CredentialStore, SecurityError
 from wechat_bridge.service import WeChatService
 from wechat_bridge.service_config import (
     WeChatAccountConfig,
@@ -204,7 +205,7 @@ class WeChatCloudMediaTests(unittest.IsolatedAsyncioTestCase):
 
         async def _fake_fetch(_acct, _prof, _sha, spath, **_kw):
             if spath.endswith(".mp4"):
-                return b"MP4BYTES", {"ok": True, "filename": "ep01.mp4"}
+                return b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00", {"ok": True, "filename": "ep01.mp4"}
             if spath.endswith(".jpg"):
                 return b"\xff\xd8\xffJPG", {"ok": True, "filename": "cover-a.jpg"}
             return b"# pack\n", {"ok": True, "filename": "publish-pack.md"}
@@ -261,6 +262,85 @@ class WeChatCloudMediaTests(unittest.IsolatedAsyncioTestCase):
         removed2 = svc.artifact_store.cleanup_expired()
         self.assertEqual(removed2, 1)
         self.assertFalse(staged.exists())
+
+    async def test_magic_byte_routing_fallback_and_symlink_acct_dir_rejection(self) -> None:
+        svc = self._make_service(enable_forwarding=True)
+        rt = svc.runtimes["duoji"]
+        assert svc.outbox is not None
+        notifier = WeChatNotifier(
+            svc.outbox, account="duoji", destination="owner-1", turn_id="t-magic"
+        )
+        notifier.publish = AsyncMock(return_value=True)  # type: ignore[method-assign]
+        notifier.publish_video = AsyncMock(return_value=True)  # type: ignore[method-assign]
+        notifier.publish_image = AsyncMock(return_value=True)  # type: ignore[method-assign]
+        notifier.publish_file = AsyncMock(return_value=True)  # type: ignore[method-assign]
+
+        # 1. Disguised SVG claiming image/jpeg -> must fall back to publish_file
+        svg_att = MediaAttachment(
+            media_id="media:m10:0",
+            kind="image",
+            sandbox_path="sandbox://workspace/fake.jpg",
+            filename="fake.jpg",
+            mime="image/jpeg",
+            byte_len=32,
+        )
+        svc._fetch_workspace_file = AsyncMock(return_value=(b"<svg><script/></svg>", {"ok": True, "filename": "fake.jpg"}))
+        self.assertTrue(await svc._deliver_cloud_media(rt, notifier, svg_att))
+        notifier.publish_image.assert_not_awaited()
+        self.assertEqual(notifier.publish_file.await_count, 1)
+
+        # 2. WebP image -> falls back to publish_file
+        webp_att = MediaAttachment(
+            media_id="media:m11:0",
+            kind="image",
+            sandbox_path="sandbox://workspace/pic.webp",
+            filename="pic.webp",
+            mime="image/webp",
+            byte_len=32,
+        )
+        svc._fetch_workspace_file = AsyncMock(return_value=(b"RIFF\x10\x00\x00\x00WEBPdata", {"ok": True, "filename": "pic.webp"}))
+        self.assertTrue(await svc._deliver_cloud_media(rt, notifier, webp_att))
+        notifier.publish_image.assert_not_awaited()
+        self.assertEqual(notifier.publish_file.await_count, 2)
+
+        # 3. Non-MP4 bytes claiming video/mp4 -> falls back to publish_file
+        bad_vid_att = MediaAttachment(
+            media_id="media:m12:0",
+            kind="video",
+            sandbox_path="sandbox://workspace/clip.mp4",
+            filename="clip.mp4",
+            mime="video/mp4",
+            byte_len=32,
+        )
+        svc._fetch_workspace_file = AsyncMock(return_value=(b"NOT_AN_MP4_CONTAINER", {"ok": True, "filename": "clip.mp4"}))
+        self.assertTrue(await svc._deliver_cloud_media(rt, notifier, bad_vid_att))
+        notifier.publish_video.assert_not_awaited()
+        self.assertEqual(notifier.publish_file.await_count, 3)
+
+        # 4. Real PNG image -> routes to publish_image
+        png_att = MediaAttachment(
+            media_id="media:m13:0",
+            kind="image",
+            sandbox_path="sandbox://workspace/ok.png",
+            filename="ok.png",
+            mime="image/png",
+            byte_len=32,
+        )
+        svc._fetch_workspace_file = AsyncMock(return_value=(b"\x89PNG\r\n\x1a\nPNGDATA", {"ok": True, "filename": "ok.png"}))
+        self.assertTrue(await svc._deliver_cloud_media(rt, notifier, png_att))
+        notifier.publish_image.assert_awaited_once()
+
+        # 5. Symlinked cloud-<hash> account dir is rejected BEFORE ensure_private_directory chmods target
+        outside = self.root / "outside-dir"
+        outside.mkdir(mode=0o755)
+        os.chmod(outside, 0o755)
+        safe_acct = hashlib.sha256(b"sym-acct").hexdigest()[:16]
+        link_path = svc.artifact_store.root / f"cloud-{safe_acct}"
+        os.symlink(outside, link_path)
+        with self.assertRaises(SecurityError):
+            svc._stage_cloud_media_file("sym-acct", "a.bin", b"hello")
+        # Target directory mode must remain untouched (0o755, NOT 0o700)
+        self.assertEqual(stat.S_IMODE(os.stat(outside).st_mode), 0o755)
 
 
 if __name__ == "__main__":
