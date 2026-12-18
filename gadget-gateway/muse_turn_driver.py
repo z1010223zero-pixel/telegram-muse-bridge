@@ -82,6 +82,9 @@ class TurnDriver:
         resume_ready_max_sec: float = 600.0,
         on_approval: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
         lease_store: Any = None,
+        enable_streaming: bool = True,
+        stream_edit_interval_sec: float = 1.5,
+        cancel_event: asyncio.Event | None = None,
     ) -> None:
         self.account = account
         self.turn_id = turn_id
@@ -101,6 +104,14 @@ class TurnDriver:
         self.resume_ready_max_sec = resume_ready_max_sec
         self.on_approval = on_approval
         self.lease_store = lease_store
+        self.enable_streaming = bool(enable_streaming)
+        self.stream_edit_interval_sec = max(0.2, float(stream_edit_interval_sec))
+        self.cancel_event = cancel_event
+        self._cancel_requested = False
+        self._cancel_reason = "user_cancel"
+        self._last_stream_at = 0.0
+        self._last_stream_text = ""
+        self._last_stream_msg_id: str | None = None
         self._approval_lease_held = False
         self._approval_lease_heartbeat_at = 0.0
         self._approval_lease_key = f"{account}:{turn_id}"
@@ -488,6 +499,46 @@ class TurnDriver:
                         self.turn_id, exc_info=True)
         return "unknown"
 
+    def request_cancel(self, reason: str = "user_cancel") -> None:
+        """Abort local turn tracking cleanly (without crashing the driver task)."""
+        self._cancel_requested = True
+        self._cancel_reason = reason
+        if self.cancel_event is not None:
+            self.cancel_event.set()
+        self.view.changed.set()
+
+    def _is_cancel_requested(self) -> bool:
+        return self._cancel_requested or (
+            self.cancel_event is not None and self.cancel_event.is_set()
+        )
+
+    async def _wait_for_change_or_cancel(self, timeout: float = 1.0) -> None:
+        if self.view.changed.is_set() or self._is_cancel_requested():
+            return
+        if self.cancel_event is None:
+            try:
+                await asyncio.wait_for(self.view.changed.wait(), timeout=timeout)
+            except asyncio.TimeoutError:
+                pass
+            return
+        t_changed = asyncio.create_task(self.view.changed.wait())
+        t_cancel = asyncio.create_task(self.cancel_event.wait())
+        try:
+            _, pending = await asyncio.wait(
+                (t_changed, t_cancel),
+                timeout=timeout,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for p in pending:
+                p.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+        except BaseException:
+            t_changed.cancel()
+            t_cancel.cancel()
+            await asyncio.gather(t_changed, t_cancel, return_exceptions=True)
+            raise
+
     # -- main loop ----------------------------------------------------------
     async def run(self) -> str:
         """Wait for the turn to settle and deliver everything along the way."""
@@ -498,15 +549,16 @@ class TurnDriver:
         last_activity = 0.0  # forces the first status write ("已提交")
         try:
             while True:
+                if self._is_cancel_requested():
+                    return await self._finalize_cancelled(started)
                 if self._arm_error is not None:
                     return await self._report_tracking_failure()
-                try:
-                    await asyncio.wait_for(self.view.changed.wait(), timeout=1.0)
-                except asyncio.TimeoutError:
-                    pass
+                await self._wait_for_change_or_cancel(timeout=1.0)
                 # Cleared after processing, so an event that lands while we work
                 # still wakes the next iteration instead of being dropped.
                 self.view.changed.clear()
+                if self._is_cancel_requested():
+                    return await self._finalize_cancelled(started)
                 if self._arm_error is not None:
                     return await self._report_tracking_failure()
 
@@ -520,6 +572,7 @@ class TurnDriver:
                     self.view.last_activity = now
                 self._prev_conn_ok = conn_ok
                 await self._deliver_ready()
+                await self._maybe_stream_draft(now)
                 await self._sync_approval_state(now)
 
                 if self.view.last_activity != last_activity:
@@ -851,11 +904,95 @@ class TurnDriver:
             self._first_published = True
             self._delivered.add(message_id)
             self._partial_sent.pop(message_id, None)
+            if message_id == self._last_stream_msg_id:
+                self._last_stream_text = ""
+                self._last_stream_msg_id = None
+                reset_fn = getattr(self.notifier, "reset_stream_state", None)
+                if callable(reset_fn):
+                    try:
+                        reset_fn()
+                    except Exception:
+                        pass
             self.store.update(self.turn_id, reply_text=self.view.joined_text()[:60000])
             self.store.event(
                 self.turn_id, "delivered",
                 {"id": message_id, "chars": len(out_text), "final": final},
             )
+
+    async def _maybe_stream_draft(self, now: float) -> None:
+        """Best-effort incremental streaming for in-progress reply text.
+
+        Streaming is strictly advisory: errors are swallowed and never affect
+        authoritative ``_deliver_ready()`` delivery or SQLite ledger state.
+        """
+        if not self.enable_streaming:
+            return
+        stream_fn = getattr(self.notifier, "stream_draft", None)
+        if not callable(stream_fn):
+            return
+        active_id: str | None = None
+        active_text = ""
+        for message_id, reply in list(self.view.replies.items()):
+            if message_id in self._delivered or reply.done:
+                continue
+            txt = reply.text.strip()
+            if txt:
+                active_id = message_id
+                active_text = txt
+        if not active_id or not active_text:
+            return
+        if active_id == self._last_stream_msg_id and active_text == self._last_stream_text:
+            return
+        if self._last_stream_at > 0.0 and (now - self._last_stream_at) < self.stream_edit_interval_sec:
+            return
+        self._last_stream_at = now
+        self._last_stream_text = active_text
+        self._last_stream_msg_id = active_id
+        try:
+            await stream_fn(active_text)
+            if getattr(self.notifier, "has_status", False):
+                self._status_visible = True
+            self._sync_status_id()
+        except Exception:
+            log.debug(
+                "[%s] stream_draft failed (non-fatal) for %s",
+                self.account,
+                self.turn_id[:8],
+                exc_info=True,
+            )
+
+    async def _finalize_cancelled(self, started: float) -> str:
+        elapsed = int(time.monotonic() - started)
+        self.store.update(
+            self.turn_id,
+            status="cancelled",
+            task_result="cancelled",
+            reply_text=self.view.joined_text()[:60000],
+        )
+        self.store.event(
+            self.turn_id,
+            "user_cancelled",
+            {
+                "reason": self._cancel_reason,
+                "elapsed": elapsed,
+                "remote_cancel_supported": False,
+            },
+        )
+        if self._status_visible or getattr(self.notifier, "has_status", False):
+            try:
+                await self.notifier.set_status(
+                    f"⏹ 已取消本地跟踪 · {elapsed // 60}分{elapsed % 60:02d}秒"
+                )
+            except Exception:
+                pass
+        log.info(
+            "[%s] turn %s cancelled locally after %ds (reason=%s)",
+            self.account,
+            self.turn_id[:8],
+            elapsed,
+            self._cancel_reason,
+        )
+        return "cancelled"
 
     def _sync_status_id(self) -> None:
         """Remember the progress line so a resumed turn can reuse it."""

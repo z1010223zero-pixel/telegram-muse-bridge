@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""On-demand multi-account Telegram gateway for Meta Muse Gadget SDK (v3.2.0).
+"""On-demand multi-account Telegram gateway for Meta Muse Gadget SDK.
 
 Part of telegram-muse-bridge (Dual-Mode Architecture: In-VM Bridge + Gadget Gateway).
 
@@ -92,6 +92,23 @@ from runtime_lease import (
     default_lease_db_path,
     session_resource_key,
 )
+
+try:
+    from channel_alerts import (
+        ChannelAlertStore,
+        default_alert_db_path,
+        sanitize_alert_detail,
+    )
+except ImportError:  # pragma: no cover - optional until channel_alerts is merged
+    ChannelAlertStore = None  # type: ignore[assignment]
+    default_alert_db_path = None  # type: ignore[assignment]
+    sanitize_alert_detail = None  # type: ignore[assignment]
+
+try:
+    from muse_stt import STTConfig, transcribe_audio
+except ImportError:  # pragma: no cover - optional until muse_stt is merged
+    STTConfig = None  # type: ignore[assignment]
+    transcribe_audio = None  # type: ignore[assignment]
 
 log = logging.getLogger("tg_muse_gateway")
 
@@ -336,6 +353,9 @@ class AccountConfig:
     enable_native_approvals: bool | None = None
     enable_browser_screenshots: bool | None = None
     enable_live_browser_preview: bool | None = None
+    enable_streaming_replies: bool | None = None
+    stream_edit_interval_sec: float | None = None
+    stt: Any = None
 
     def get_start_cmd(self) -> list[str]:
         return self.start_cmd or ["systemctl", "start", self.systemd_unit]
@@ -377,6 +397,9 @@ class GatewayConfig:
     live_preview_max_duration_sec: int = 60
     web_control_python: str | None = None
     enable_voice_entry: bool = False
+    enable_streaming_replies: bool = True
+    stream_edit_interval_sec: float = 1.5
+    stt: Any = None
 
 
 def sanitize_inbox_filename(raw: str, fallback: str = "file.bin", max_len: int = 96) -> str:
@@ -462,6 +485,25 @@ def _parse_optional_id_set(
     return {int(x) for x in raw_val}
 
 
+_FORBIDDEN_STT_SECRET_KEYS = frozenset({"api_key", "token", "secret", "apikey", "auth_token"})
+
+
+def _parse_stt_config(raw_stt: Any) -> Any:
+    """Parse optional STT block via muse_stt.STTConfig when available (fail-closed)."""
+    if STTConfig is not None:
+        return STTConfig.from_dict(raw_stt)
+    if raw_stt is None:
+        return None
+    if not isinstance(raw_stt, dict):
+        raise ValueError("stt config must be an object")
+    for key in raw_stt:
+        if str(key).strip().lower() in _FORBIDDEN_STT_SECRET_KEYS:
+            raise ValueError(
+                f"Refusing plaintext secret field {key!r} in stt config; use api_key_env instead"
+            )
+    return dict(raw_stt)
+
+
 def load_config(path: str | Path, *, check_permissions: bool = True) -> GatewayConfig:
     cfg_path = Path(path)
     if check_permissions and os.name == "posix":
@@ -506,6 +548,25 @@ def load_config(path: str | Path, *, check_permissions: bool = True) -> GatewayC
             defaults.get("enable_live_browser_preview", False),
         )
     )
+    global_enable_streaming = bool(
+        raw.get(
+            "enable_streaming_replies",
+            defaults.get("enable_streaming_replies", True),
+        )
+    )
+    global_stream_interval = max(
+        0.5,
+        min(
+            30.0,
+            float(
+                raw.get(
+                    "stream_edit_interval_sec",
+                    defaults.get("stream_edit_interval_sec", 1.5),
+                )
+            ),
+        ),
+    )
+    global_stt = _parse_stt_config(raw.get("stt"))
     live_preview_interval = max(
         3.0,
         min(
@@ -599,6 +660,9 @@ def load_config(path: str | Path, *, check_permissions: bool = True) -> GatewayC
         item_enable_native = item.get("enable_native_approvals")
         item_enable_screen = item.get("enable_browser_screenshots")
         item_enable_live_preview = item.get("enable_live_browser_preview")
+        item_enable_streaming = item.get("enable_streaming_replies")
+        item_stream_interval = item.get("stream_edit_interval_sec")
+        item_stt = _parse_stt_config(item["stt"]) if "stt" in item and item["stt"] is not None else None
         accounts.append(
             AccountConfig(
                 name=name,
@@ -659,6 +723,15 @@ def load_config(path: str | Path, *, check_permissions: bool = True) -> GatewayC
                     if item_enable_live_preview is None
                     else bool(item_enable_live_preview)
                 ),
+                enable_streaming_replies=(
+                    None if item_enable_streaming is None else bool(item_enable_streaming)
+                ),
+                stream_edit_interval_sec=(
+                    None
+                    if item_stream_interval is None
+                    else max(0.5, min(30.0, float(item_stream_interval)))
+                ),
+                stt=item_stt,
                 start_cmd=item.get("start_cmd"),
                 stop_cmd=item.get("stop_cmd"),
                 is_active_cmd=item.get("is_active_cmd"),
@@ -727,6 +800,9 @@ def load_config(path: str | Path, *, check_permissions: bool = True) -> GatewayC
         live_preview_max_duration_sec=live_preview_max_duration,
         web_control_python=(str(raw.get("web_control_python") or "").strip() or None),
         enable_voice_entry=bool(raw.get("enable_voice_entry", False)),
+        enable_streaming_replies=global_enable_streaming,
+        stream_edit_interval_sec=global_stream_interval,
+        stt=global_stt,
     )
 
 
@@ -782,6 +858,23 @@ def render_telegram_chunk(chunk: str, parse_mode: str) -> tuple[str, str | None]
     return chunk, None
 
 
+class TelegramAPIError(RuntimeError):
+    """RuntimeError subclass carrying HTTP status and optional Retry-After."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        retry_after: float | None = None,
+        method: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.retry_after = retry_after
+        self.method = method
+
+
 class TelegramClient:
     """Minimal async wrapper around Telegram Bot HTTP API with 429 backoff & HTML fallback."""
 
@@ -805,6 +898,9 @@ class TelegramClient:
             urllib.request.HTTPSHandler(context=ssl.create_default_context()),
             _NoRedirectHandler(),
         )
+        self._draft_unsupported_bot: bool = False
+        self._draft_unsupported_chats: set[int] = set()
+        self._stream_backoff_until: dict[int, float] = {}
 
     def __repr__(self) -> str:
         return f"TelegramClient(api_base={self.api_base!r})"
@@ -812,10 +908,18 @@ class TelegramClient:
     def _redact(self, text: str) -> str:
         return redact_secrets(text, (self.token,))
 
-    def _post_sync(self, method: str, payload: dict[str, Any], timeout: float) -> Any:
+    def _post_sync(
+        self,
+        method: str,
+        payload: dict[str, Any],
+        timeout: float,
+        *,
+        max_attempts: int = 3,
+    ) -> Any:
         url = f"{self.base_url}/{method}"
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        for attempt in range(3):
+        attempts = max(1, int(max_attempts))
+        for attempt in range(attempts):
             req = urllib.request.Request(
                 url,
                 data=body,
@@ -838,16 +942,29 @@ class TelegramClient:
                     err_body = exc.read().decode("utf-8", "replace")
                 except Exception:
                     err_body = str(exc.reason or "")
-                if exc.code == 429 and attempt < 2:
-                    retry_after = 3
+                retry_after: float | None = None
+                if exc.code == 429:
                     try:
-                        retry_after = int(json.loads(err_body).get("parameters", {}).get("retry_after", 3))
+                        raw_ra = json.loads(err_body).get("parameters", {}).get("retry_after")
+                        if raw_ra is not None:
+                            retry_after = float(raw_ra)
                     except Exception:
                         pass
-                    time.sleep(min(retry_after, 15))
-                    continue
-                raise RuntimeError(
-                    self._redact(f"Telegram HTTP {exc.code} on {method}: {err_body}")
+                    if retry_after is None and getattr(exc, "headers", None) is not None:
+                        hdr_ra = exc.headers.get("Retry-After")
+                        if hdr_ra:
+                            try:
+                                retry_after = float(hdr_ra)
+                            except ValueError:
+                                pass
+                    if attempt < attempts - 1:
+                        time.sleep(min(retry_after if retry_after is not None else 3.0, 15.0))
+                        continue
+                raise TelegramAPIError(
+                    self._redact(f"Telegram HTTP {exc.code} on {method}: {err_body}"),
+                    status_code=exc.code,
+                    retry_after=retry_after,
+                    method=method,
                 ) from None
             except urllib.error.URLError as exc:
                 raise RuntimeError(
@@ -860,6 +977,127 @@ class TelegramClient:
                     self._redact(f"Telegram API {method} error: {exc}")
                 ) from None
         raise RuntimeError(f"Telegram API {method} exhausted retries")
+
+    @staticmethod
+    def _extract_http_error_info(exc: BaseException) -> tuple[int | None, float | None]:
+        status_code = getattr(exc, "status_code", None)
+        retry_after = getattr(exc, "retry_after", None)
+        text = str(exc)
+        if status_code is None:
+            m = re.search(r"Telegram HTTP (\d{3})\b", text)
+            if m:
+                status_code = int(m.group(1))
+        if retry_after is None:
+            m_ra = re.search(r'"?retry_after"?\s*[:=]\s*(\d+(?:\.\d+)?)', text, re.IGNORECASE)
+            if m_ra:
+                try:
+                    retry_after = float(m_ra.group(1))
+                except ValueError:
+                    retry_after = None
+        return status_code, retry_after
+
+    async def _call_streaming(
+        self, method: str, payload: dict[str, Any], timeout: float = 10.0
+    ) -> Any:
+        if getattr(self.call, "__func__", None) is TelegramClient.call:
+            return await asyncio.to_thread(
+                self._post_sync, method, payload, timeout, max_attempts=1
+            )
+        return await self.call(method, payload, timeout=timeout)
+
+    async def send_message_draft(
+        self,
+        chat_id: int,
+        text: str,
+        *,
+        draft_id: int = 1,
+        thread_id: int | None = None,
+        parse_mode: str | None = None,
+        fallback_message_id: int | None = None,
+        fallback_reply_markup: dict[str, Any] | None = None,
+    ) -> str:
+        """Stream incremental reply text via ``sendMessageDraft`` with automatic fallback.
+
+        On HTTP 404 (per-bot) or HTTP 400 (per-chat), falls back automatically to
+        throttled ``editMessageText`` on ``fallback_message_id`` (returning
+        ``"fallback_needed"`` if no status/preview message exists yet). Honors
+        HTTP 429 ``Retry-After`` per chat without blocking or raising.
+        """
+        now = time.monotonic()
+        if now < self._stream_backoff_until.get(chat_id, 0.0):
+            return "backoff"
+
+        clipped = str(text or "")
+        if len(clipped) > TG_MAX_CHARS:
+            clipped = "…" + clipped[-(TG_MAX_CHARS - 1):]
+        if not clipped.strip():
+            return "noop"
+
+        use_draft = not self._draft_unsupported_bot and chat_id not in self._draft_unsupported_chats
+        if use_draft:
+            payload: dict[str, Any] = {
+                "chat_id": chat_id,
+                "draft_id": max(1, int(draft_id)),
+                "text": clipped,
+            }
+            if thread_id is not None:
+                payload["message_thread_id"] = thread_id
+            if parse_mode:
+                payload["parse_mode"] = parse_mode
+            try:
+                await self._call_streaming("sendMessageDraft", payload, timeout=10.0)
+                return "draft"
+            except Exception as exc:
+                status_code, retry_after = self._extract_http_error_info(exc)
+                if status_code == 429:
+                    delay = max(1.0, min(float(retry_after or 3.0), 60.0))
+                    self._stream_backoff_until[chat_id] = time.monotonic() + delay
+                    log.debug("sendMessageDraft 429 backoff %.1fs for chat %s", delay, chat_id)
+                    return "backoff"
+                if status_code == 404:
+                    self._draft_unsupported_bot = True
+                    log.info(
+                        "sendMessageDraft returned HTTP 404; falling back to editMessageText for this bot"
+                    )
+                elif status_code == 400:
+                    self._draft_unsupported_chats.add(chat_id)
+                    log.debug(
+                        "sendMessageDraft returned HTTP 400 for chat %s; falling back to editMessageText",
+                        chat_id,
+                    )
+                else:
+                    log.debug(
+                        "sendMessageDraft non-fatal error: %s", self._redact(str(exc))[:160]
+                    )
+                    return "error"
+
+        if fallback_message_id is None:
+            return "fallback_needed"
+
+        edit_payload: dict[str, Any] = {
+            "chat_id": chat_id,
+            "message_id": fallback_message_id,
+            "text": clipped,
+            "disable_web_page_preview": True,
+        }
+        if fallback_reply_markup is not None:
+            edit_payload["reply_markup"] = fallback_reply_markup
+        try:
+            await self._call_streaming("editMessageText", edit_payload, timeout=10.0)
+            return "edit"
+        except Exception as exc:
+            status_code, retry_after = self._extract_http_error_info(exc)
+            if status_code == 429:
+                delay = max(1.0, min(float(retry_after or 3.0), 60.0))
+                self._stream_backoff_until[chat_id] = time.monotonic() + delay
+                log.debug("editMessageText stream 429 backoff %.1fs for chat %s", delay, chat_id)
+                return "backoff"
+            if "message is not modified" in str(exc).lower():
+                return "edit"
+            log.debug(
+                "editMessageText stream fallback error: %s", self._redact(str(exc))[:160]
+            )
+            return "error"
 
     async def call(self, method: str, payload: dict[str, Any] | None = None, timeout: float = 20.0) -> Any:
         return await asyncio.to_thread(self._post_sync, method, payload or {}, timeout)
@@ -1677,9 +1915,10 @@ class AccountRuntime:
 class TelegramNotifier:
     """Minimal delivery surface for one turn.
 
-    One editable status line records what Muse is doing; each finished assistant
-    message is published as its own Telegram message. Step 3 replaces the status
-    line's contents with live streaming; the interface stays the same.
+    One editable status line records what Muse is doing (with an optional
+    inline cancel button); incremental reply text streams via ``sendMessageDraft``
+    (or falls back to editing the preview/status message); each finished
+    assistant message is published authoritatively via ``publish()``.
     """
 
     def __init__(
@@ -1691,6 +1930,8 @@ class TelegramNotifier:
         status_msg_id: int | None = None,
         *,
         parse_mode: str = "HTML",
+        cancel_callback_data: str | None = None,
+        draft_id: int | None = None,
     ) -> None:
         self.rt = rt
         self.chat_id = chat_id
@@ -1698,7 +1939,11 @@ class TelegramNotifier:
         self.reply_to = reply_to
         self.status_msg_id = status_msg_id
         self.parse_mode = parse_mode
+        self.cancel_callback_data = cancel_callback_data
+        self.draft_id = int(draft_id) if draft_id else (secrets.randbelow(2**31 - 1) + 1)
         self._status_text = ""
+        self._using_status_for_stream = False
+        self._last_preview_text = ""
 
     @property
     def has_status(self) -> bool:
@@ -1708,28 +1953,142 @@ class TelegramNotifier:
     def status_id(self) -> int | None:
         return self.status_msg_id
 
+    def _cancel_markup(self) -> dict[str, Any] | None:
+        if not self.cancel_callback_data:
+            return None
+        return {
+            "inline_keyboard": [
+                [{"text": "⏹ 取消跟踪", "callback_data": self.cancel_callback_data}]
+            ]
+        }
+
+    def reset_stream_state(self) -> None:
+        self._using_status_for_stream = False
+        self._last_preview_text = ""
+
     async def ensure_status(self, text: str) -> None:
         if self.status_msg_id is not None:
             await self.set_status(text)
             return
+        is_terminal = text[:1] in ("✅", "⏹", "⚠️", "❌")
+        prefix = "" if is_terminal else "⏳ "
+        markup = None if is_terminal else self._cancel_markup()
+        kwargs: dict[str, Any] = {
+            "reply_to_message_id": self.reply_to,
+            "thread_id": self.thread_id,
+        }
+        if markup is not None:
+            kwargs["reply_markup"] = markup
         notice = await self.rt.tg.send_message(
             self.chat_id,
-            f"⏳ {text}",
-            reply_to_message_id=self.reply_to,
-            thread_id=self.thread_id,
+            f"{prefix}{text}",
+            **kwargs,
         )
         self.status_msg_id = notice.get("message_id")
         self._status_text = text
 
     async def set_status(self, text: str) -> None:
+        is_terminal = text[:1] in ("✅", "⏹", "⚠️", "❌")
         if self.status_msg_id is None:
             await self.ensure_status(text)
             return
-        if text == self._status_text:
+        if not is_terminal and self._using_status_for_stream:
+            # Keep the live fallback streaming preview intact while text is streaming.
+            return
+        if text == self._status_text and not is_terminal:
             return
         self._status_text = text
-        prefix = "" if text[:1] in ("✅", "⏹", "⚠️", "❌") else "⏳ "
-        await self.rt.tg.edit_message(self.chat_id, self.status_msg_id, f"{prefix}{text}")
+        if is_terminal:
+            self._using_status_for_stream = False
+        prefix = "" if is_terminal else "⏳ "
+        markup: dict[str, Any] | None = None
+        if is_terminal:
+            if self.cancel_callback_data:
+                markup = {"inline_keyboard": []}
+        else:
+            markup = self._cancel_markup()
+        if markup is not None:
+            await self.rt.tg.edit_message(
+                self.chat_id, self.status_msg_id, f"{prefix}{text}", reply_markup=markup
+            )
+        else:
+            await self.rt.tg.edit_message(self.chat_id, self.status_msg_id, f"{prefix}{text}")
+
+    async def stream_draft(self, text: str) -> str:
+        """Best-effort incremental streaming via sendMessageDraft with editMessageText fallback."""
+        raw = str(text or "").strip()
+        if not raw:
+            return "noop"
+        preview_header = "✍️ 正在回复…\n\n"
+        max_body = TG_MAX_CHARS - len(preview_header)
+        body = raw if len(raw) <= max_body else ("…" + raw[-(max_body - 1):])
+        fallback_text = f"{preview_header}{body}"
+        cancel_markup = self._cancel_markup()
+        tg = self.rt.tg
+        has_draft_api = callable(getattr(tg, "send_message_draft", None))
+        draft_supported = not getattr(tg, "_draft_unsupported_bot", False) and (
+            self.chat_id not in getattr(tg, "_draft_unsupported_chats", set())
+        )
+        if has_draft_api and draft_supported:
+            outcome = await tg.send_message_draft(
+                self.chat_id,
+                raw,
+                draft_id=self.draft_id,
+                thread_id=self.thread_id,
+                fallback_message_id=self.status_msg_id,
+                fallback_reply_markup=cancel_markup,
+            )
+            if outcome == "draft":
+                return "draft"
+            if outcome == "edit":
+                self._using_status_for_stream = True
+                self._last_preview_text = raw
+                return "edit"
+            if outcome != "fallback_needed":
+                return outcome
+        elif has_draft_api and self.status_msg_id is not None:
+            if fallback_text == self._last_preview_text:
+                return "noop"
+            outcome = await tg.send_message_draft(
+                self.chat_id,
+                fallback_text,
+                draft_id=self.draft_id,
+                thread_id=self.thread_id,
+                fallback_message_id=self.status_msg_id,
+                fallback_reply_markup=cancel_markup,
+            )
+            if outcome == "edit":
+                self._using_status_for_stream = True
+                self._last_preview_text = fallback_text
+            return outcome
+
+        if self.status_msg_id is None:
+            kwargs: dict[str, Any] = {
+                "reply_to_message_id": self.reply_to,
+                "thread_id": self.thread_id,
+            }
+            if cancel_markup is not None:
+                kwargs["reply_markup"] = cancel_markup
+            notice = await tg.send_message(self.chat_id, fallback_text, **kwargs)
+            self.status_msg_id = notice.get("message_id")
+            self._using_status_for_stream = True
+            self._last_preview_text = fallback_text
+            return "edit"
+
+        if fallback_text != self._last_preview_text:
+            if cancel_markup is not None:
+                await tg.edit_message(
+                    self.chat_id,
+                    self.status_msg_id,
+                    fallback_text,
+                    reply_markup=cancel_markup,
+                )
+            else:
+                await tg.edit_message(self.chat_id, self.status_msg_id, fallback_text)
+            self._using_status_for_stream = True
+            self._last_preview_text = fallback_text
+            return "edit"
+        return "noop"
 
     async def publish(
         self, text: str, *, first: bool, message_id: str | None = None
@@ -1766,11 +2125,15 @@ class Gateway:
         self._submit_native_approval = submit_native_approval
         self._capture_browser_screenshot = capture_browser_screenshot
         self._open_browser_watch_session = open_browser_watch_session
+        self._transcribe_audio = transcribe_audio
+        self.alert_store: Any = None
         self.session_locks: dict[str, asyncio.Lock] = {}
         self._callback_claims: dict[tuple[str, str], str] = {}
         self._handler_tasks: set[asyncio.Task] = set()
         self._active_watches: dict[tuple[str, int, int | None], dict[str, Any]] = {}
         self._watch_tokens: dict[str, tuple[str, int, int | None]] = {}
+        self._active_turns: dict[tuple[str, int, int | None], dict[str, Any]] = {}
+        self._cancel_tokens: dict[str, tuple[str, int, int | None]] = {}
         self._load_state()
 
     def _spawn_guard(self, rt: AccountRuntime, upd_id: int, upd: dict, handler) -> None:
@@ -1983,16 +2346,27 @@ class Gateway:
             return bool(rt.cfg.enable_native_approvals)
         return bool(self.cfg.enable_native_approvals)
 
+    def _streaming_replies_enabled(self, rt: AccountRuntime) -> bool:
+        if rt.cfg.enable_streaming_replies is not None:
+            return bool(rt.cfg.enable_streaming_replies)
+        return bool(self.cfg.enable_streaming_replies)
+
+    def _stream_edit_interval_sec(self, rt: AccountRuntime) -> float:
+        if rt.cfg.stream_edit_interval_sec is not None:
+            return max(0.5, min(30.0, float(rt.cfg.stream_edit_interval_sec)))
+        return max(0.5, min(30.0, float(self.cfg.stream_edit_interval_sec)))
+
     def _build_bot_commands(self, rt: AccountRuntime) -> list[dict[str, str]]:
         """Build the per-account native Telegram '/' menu matching enabled features."""
         commands = [
             {"command": "status", "description": "查看 Muse 唤醒/休眠状态与会话"},
             {"command": "sleep", "description": "立即休眠并断开 Muse 连接"},
-            {"command": "new", "description": "新建一个隔离侧会话"},
-            {"command": "main", "description": "切回 Muse 主对话"},
+            {"command": "cancel", "description": "取消当前进行中的回复跟踪"},
             {"command": "sessions", "description": "查看所有侧会话列表"},
             {"command": "use", "description": "切换到指定序号的侧会话"},
+            {"command": "new", "description": "新建一个隔离侧会话"},
             {"command": "rename", "description": "给指定侧会话重命名"},
+            {"command": "main", "description": "切回 Muse 主对话"},
         ]
         if self._native_approvals_enabled(rt) or self._native_approval_notices_enabled(rt):
             commands.append(
@@ -2007,6 +2381,232 @@ class Gateway:
                 {"command": "watch", "description": "低帧率原地实时预览云端浏览器（默认30秒）"}
             )
         return commands
+
+    def _build_help_text(self, rt: AccountRuntime) -> str:
+        """Build dynamic /start & /help text strictly aligned with enabled bot commands."""
+        usage_overrides = {
+            "cancel": "/cancel（或 /stop） — 取消当前进行中的回复跟踪",
+            "use": "/use <序号> — 切换到指定侧会话（0 = 主对话）",
+            "rename": "/rename <序号> <名称> — 给侧会话起名",
+            "watch": "/watch [秒数] — 低帧率原地实时预览云端浏览器（默认30秒）",
+        }
+        cmd_lines = [
+            usage_overrides.get(c["command"], f"/{c['command']} — {c['description']}")
+            for c in self._build_bot_commands(rt)
+        ]
+        return (
+            f"Muse 按需唤醒网关 · 账号 {rt.cfg.name}\n\n"
+            "直接发文字、图片或文件（≤20 MiB）即可自动唤醒 Muse 并对话，空闲后自动断连休眠。\n"
+            "云 VM 休眠后首次唤醒需 2–10 分钟（冷启动），等待期间我会持续更新进度。\n"
+            "文件会下载到本机 inbox，并把绝对路径交给 Muse 用 file.read / system.run 读取。\n"
+            "可用命令（不会唤醒 Muse）：\n"
+            + "\n".join(cmd_lines)
+        )
+
+    @staticmethod
+    def _parse_turn_cancel_callback_data(data: str) -> str | None:
+        m = re.fullmatch(r"tc:([A-Za-z0-9_-]{8,64})", str(data or "").strip())
+        return m.group(1) if m else None
+
+    def _register_active_turn(
+        self,
+        rt: AccountRuntime,
+        chat_id: int,
+        thread_id: int | None,
+        session_id: str | None,
+        *,
+        submitted: bool = False,
+    ) -> dict[str, Any]:
+        key = (rt.cfg.name, chat_id, thread_id)
+        token = secrets.token_urlsafe(12)
+        entry: dict[str, Any] = {
+            "key": key,
+            "account": rt.cfg.name,
+            "chat_id": chat_id,
+            "thread_id": thread_id,
+            "session_id": session_id,
+            "token": token,
+            "cancel_event": asyncio.Event(),
+            "driver": None,
+            "notifier": None,
+            "turn_id": None,
+            "submitted": bool(submitted),
+            "cancelled": False,
+        }
+        old = self._active_turns.get(key)
+        if old is not None and old.get("token"):
+            self._cancel_tokens.pop(old["token"], None)
+        self._active_turns[key] = entry
+        self._cancel_tokens[token] = key
+        return entry
+
+    def _unregister_active_turn(self, entry: dict[str, Any] | None) -> None:
+        if not entry:
+            return
+        key = entry.get("key")
+        token = entry.get("token")
+        if key is not None and self._active_turns.get(key) is entry:
+            self._active_turns.pop(key, None)
+        if token and self._cancel_tokens.get(token) == key:
+            self._cancel_tokens.pop(token, None)
+
+    def _cancel_active_turn(
+        self,
+        rt: AccountRuntime,
+        chat_id: int,
+        thread_id: int | None,
+        *,
+        reason: str = "user_cancel",
+    ) -> tuple[bool, bool]:
+        """Trigger local cancellation for the active turn in (account, chat_id, thread_id).
+
+        Returns ``(found_and_cancelled, was_submitted)``.
+        """
+        key = (rt.cfg.name, chat_id, thread_id)
+        entry = self._active_turns.get(key)
+        if entry is None or entry.get("cancelled"):
+            return False, False
+        entry["cancelled"] = True
+        entry["cancel_event"].set()
+        driver = entry.get("driver")
+        if driver is not None:
+            driver.request_cancel(reason=reason)
+        return True, bool(entry.get("submitted"))
+
+    async def _maybe_transcribe_audio(
+        self, rt: AccountRuntime, path: Path
+    ) -> str | None:
+        """Run optional STT on downloaded Telegram voice/audio when opted in."""
+        stt_cfg = rt.cfg.stt if rt.cfg.stt is not None else self.cfg.stt
+        if stt_cfg is None:
+            return None
+        enabled = (
+            bool(stt_cfg.get("enabled", False))
+            if isinstance(stt_cfg, dict)
+            else bool(getattr(stt_cfg, "enabled", False))
+        )
+        if not enabled:
+            return None
+        fn = self._transcribe_audio
+        if fn is None:
+            log.warning(
+                "[%s] STT enabled but muse_stt module is unavailable; falling back to inbox path",
+                rt.cfg.name,
+            )
+            return None
+        try:
+            call_cfg = (
+                STTConfig.from_dict(stt_cfg)
+                if isinstance(stt_cfg, dict) and STTConfig is not None and fn is transcribe_audio
+                else stt_cfg
+            )
+            transcript = await fn(path, call_cfg)
+        except Exception as exc:
+            log.warning(
+                "[%s] STT transcription failed (%s); falling back to inbox path",
+                rt.cfg.name,
+                type(exc).__name__,
+            )
+            return None
+        if not isinstance(transcript, str):
+            return None
+        cleaned = transcript.strip()
+        return cleaned or None
+
+    def _get_alert_store(self) -> Any:
+        if self.alert_store is not None:
+            return self.alert_store
+        if ChannelAlertStore is None or default_alert_db_path is None:
+            return None
+        try:
+            self.alert_store = ChannelAlertStore(default_alert_db_path(self.cfg.turn_db))
+        except Exception:
+            log.warning("Could not initialize ChannelAlertStore (non-fatal)", exc_info=True)
+            return None
+        return self.alert_store
+
+    def _admin_chat_id_for(self, rt: AccountRuntime) -> int | None:
+        admin_id = self._parse_int_id(rt.cfg.web_wake_admin_id)
+        if admin_id is not None and admin_id > 0:
+            return admin_id
+        eff_users, _ = self._effective_acl(rt)
+        positive_users = sorted(uid for uid in eff_users if uid > 0)
+        return positive_users[0] if positive_users else None
+
+    def _format_channel_alert(self, rt: AccountRuntime, alert: dict[str, Any]) -> str:
+        event = str(alert.get("event") or "alert").strip()
+        source = str(alert.get("source_channel") or "unknown").strip()
+        account = str(alert.get("account") or rt.cfg.name).strip()
+        raw_detail = str(alert.get("detail") or "")
+        if sanitize_alert_detail is not None:
+            safe_detail = sanitize_alert_detail(raw_detail, max_len=500)
+        else:
+            safe_detail = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+", " ", raw_detail).strip()[:500]
+        safe_detail = redact_secrets(safe_detail, (rt.cfg.bot_token,))
+        titles = {
+            "session_expired": "⚠️ 微信通道登录已失效（session_expired）",
+            "poll_failed": "⚠️ 微信通道轮询异常（poll_failed）",
+            "recovered": "✅ 微信通道已恢复正常（recovered）",
+        }
+        title = titles.get(event, f"🔔 跨通道告警（{event}）")
+        lines = [
+            title,
+            f"来源：{source} · 账号：{account}",
+        ]
+        if safe_detail:
+            lines.append(f"详情：{safe_detail}")
+        if event == "session_expired":
+            lines.append("请重新扫码登录微信通道（wechat-bridge/login.py）。")
+        return "\n".join(lines)
+
+    async def _relay_channel_alerts(self) -> int:
+        """Poll cross-channel alerts (e.g. WeChat session expiry) and push to account admin."""
+        store = self._get_alert_store()
+        if store is None:
+            return 0
+        try:
+            alerts = store.list_undelivered("telegram", limit=20)
+        except Exception:
+            log.warning("Could not read channel alerts (non-fatal)", exc_info=True)
+            return 0
+        if not alerts:
+            return 0
+        by_name = {rt.cfg.name: rt for rt in self.runtimes}
+        delivered = 0
+        for alert in alerts:
+            if not isinstance(alert, dict):
+                continue
+            alert_id = alert.get("id")
+            account = str(alert.get("account") or "").strip()
+            rt = by_name.get(account)
+            if rt is None or alert_id is None:
+                continue
+            admin_id = self._admin_chat_id_for(rt)
+            if admin_id is None:
+                continue
+            text = self._format_channel_alert(rt, alert)
+            try:
+                await rt.tg.send_message(admin_id, text)
+            except Exception as exc:
+                log.warning(
+                    "[%s] failed to relay channel alert %s to admin %s: %s",
+                    rt.cfg.name,
+                    alert_id,
+                    admin_id,
+                    redact_secrets(str(exc), (rt.cfg.bot_token,)),
+                )
+                continue
+            try:
+                store.mark_delivered(int(alert_id), "telegram")
+                delivered += 1
+            except Exception:
+                log.warning(
+                    "[%s] failed to mark channel alert %s delivered",
+                    rt.cfg.name,
+                    alert_id,
+                    exc_info=True,
+                )
+        return delivered
 
     async def _sync_bot_commands(self, rt: AccountRuntime) -> None:
         commands = self._build_bot_commands(rt)
@@ -2920,7 +3520,7 @@ class Gateway:
         return None
 
     _PRIVILEGED_COMMANDS = frozenset(
-        {"/sleep", "/approvals", "/screen", "/watch", "/main", "/new", "/rename", "/use", "/switch"}
+        {"/sleep", "/cancel", "/stop", "/approvals", "/screen", "/watch", "/main", "/new", "/rename", "/use", "/switch"}
     )
 
     async def _handle_command(
@@ -2980,6 +3580,25 @@ class Gateway:
                 f"空闲休眠：{rt.cfg.idle_timeout_sec}s"
             )
             await rt.tg.send_message(chat_id, text, reply_to_message_id=reply_to, thread_id=thread_id)
+            return True
+
+        if base_cmd in ("/cancel", "/stop"):
+            cancelled, was_submitted = self._cancel_active_turn(
+                rt, chat_id, thread_id, reason=f"command:{base_cmd}"
+            )
+            if not cancelled:
+                reply = "当前会话没有正在进行的任务可取消。"
+            elif was_submitted:
+                reply = (
+                    "⏹ 已取消本地回复跟踪并释放会话锁。\n"
+                    "ℹ️ 注意：当前 musegadget SDK 暂不支持向云端发送中断指令，"
+                    "Muse 云端任务可能仍会在后台继续运行。"
+                )
+            else:
+                reply = "⏹ 已取消本次请求（消息尚未提交给 Muse）。"
+            await rt.tg.send_message(
+                chat_id, reply, reply_to_message_id=reply_to, thread_id=thread_id
+            )
             return True
 
         if base_cmd == "/sleep":
@@ -3337,20 +3956,12 @@ class Gateway:
             return True
 
         if base_cmd in ("/start", "/help"):
-            help_text = (
-                f"Muse 按需唤醒网关 v3.2.0 · 账号 {rt.cfg.name}\n\n"
-                "直接发文字、图片或文件（≤20 MiB）即可自动唤醒 Muse 并对话，空闲后自动断连休眠。\n云 VM 休眠后首次唤醒需 2–10 分钟（冷启动），等待期间我会持续更新进度。\n"
-                "文件会下载到本机 inbox，并把绝对路径交给 Muse 用 file.read / system.run 读取。\n"
-                "可用命令（不会唤醒 Muse）：\n"
-                "/status — 查看在线/休眠状态与倒计时\n"
-                "/sleep — 立即断开 Muse 进入休眠\n"
-                "/sessions — 列出已有侧会话\n"
-                "/use <序号> — 切换到指定侧会话（0 = 主对话）\n"
-                "/new — 新建一个侧会话并切换过去\n"
-                "/rename <序号> <名称> — 给侧会话起名\n"
-                "/main — 切回 Muse 主对话"
+            await rt.tg.send_message(
+                chat_id,
+                self._build_help_text(rt),
+                reply_to_message_id=reply_to,
+                thread_id=thread_id,
             )
-            await rt.tg.send_message(chat_id, help_text, reply_to_message_id=reply_to, thread_id=thread_id)
             return True
 
         return False
@@ -3521,8 +4132,10 @@ class Gateway:
             wake_notice_id: int | None = None
             wake_progress_stop = asyncio.Event()
             wake_progress_task: asyncio.Task | None = None
+            turn_entry: dict[str, Any] | None = None
             try:
                 session_id = rt.resolve_session_id(chat_id, thread_id)
+                turn_entry = self._register_active_turn(rt, chat_id, thread_id, session_id)
                 session_lock = self.get_session_lock(rt.cfg.name, session_id)
                 lease_store = rt.lease_store or self.lease_store
                 session_key = session_resource_key(rt.cfg.name, session_id)
@@ -3601,6 +4214,14 @@ class Gateway:
                                 await asyncio.gather(wake_progress_task, return_exceptions=True)
                                 wake_progress_task = None
 
+                            if turn_entry is not None and turn_entry["cancel_event"].is_set():
+                                if wake_notice_id is not None:
+                                    await rt.tg.edit_message(
+                                        chat_id, wake_notice_id, "⏹ 已取消本次请求（尚未提交给 Muse）"
+                                    )
+                                self._confirm_update(rt.cfg.name, upd_id)
+                                return
+
                             image_payload = None
                             if has_photo:
                                 image_payload = await self._extract_image(rt, msg)
@@ -3624,10 +4245,22 @@ class Gateway:
                                     outbound_text = self._build_attachment_prompt(
                                         saved_path, attachment, raw_text
                                     )
+                                    if attachment.get("kind") in ("voice", "audio"):
+                                        transcript = await self._maybe_transcribe_audio(rt, saved_path)
+                                        if transcript:
+                                            outbound_text = f"[语音转写]\n{transcript}\n\n{outbound_text}"
 
                             if ambient_items:
                                 ctx_lines = "\n".join(f"- {it['sender']}: {it['text']}" for it in ambient_items)
                                 outbound_text = f"[群聊近期上下文]\n{ctx_lines}\n\n[当前向你提问]\n{outbound_text}"
+
+                            if turn_entry is not None and turn_entry["cancel_event"].is_set():
+                                if wake_notice_id is not None:
+                                    await rt.tg.edit_message(
+                                        chat_id, wake_notice_id, "⏹ 已取消本次请求（尚未提交给 Muse）"
+                                    )
+                                self._confirm_update(rt.cfg.name, upd_id)
+                                return
 
                             existing = (
                                 self.store.turn_by_user_msg(rt.cfg.name, chat_id, dedup_id)
@@ -3659,9 +4292,13 @@ class Gateway:
                             # by _resume_open_turns(), so Telegram may forget the update.
                             self._confirm_update(rt.cfg.name, upd_id)
                             view = TurnView(session_id)
+                            cancel_cb_data = (
+                                f"tc:{turn_entry['token']}" if turn_entry is not None else None
+                            )
                             notifier = TelegramNotifier(
                                 rt, chat_id, thread_id, reply_to, wake_notice_id,
                                 parse_mode=rt.cfg.parse_mode,
+                                cancel_callback_data=cancel_cb_data,
                             )
                             driver = TurnDriver(
                                 account=rt.cfg.name,
@@ -3679,7 +4316,16 @@ class Gateway:
                                     turn_id=turn_id, session_id=session_id,
                                 ),
                                 lease_store=self.lease_store,
+                                enable_streaming=self._streaming_replies_enabled(rt),
+                                stream_edit_interval_sec=self._stream_edit_interval_sec(rt),
+                                cancel_event=(
+                                    turn_entry["cancel_event"] if turn_entry is not None else None
+                                ),
                             )
+                            if turn_entry is not None:
+                                turn_entry["turn_id"] = turn_id
+                                turn_entry["notifier"] = notifier
+                                turn_entry["driver"] = driver
                             self.store.update(turn_id, status="submitting")
                             log.info("[%s] turn %s start chat=%s session=%s",
                                      rt.cfg.name, turn_id[:8], chat_id, session_id or "main")
@@ -3689,6 +4335,8 @@ class Gateway:
                                 ready_timeout=float(rt.cfg.wake_timeout_sec),
                             )
                             if ok:
+                                if turn_entry is not None:
+                                    turn_entry["submitted"] = True
                                 self.store.update(
                                     turn_id,
                                     meta=json.dumps({"status_msg_id": notifier.status_msg_id}),
@@ -3762,6 +4410,7 @@ class Gateway:
                 # transient error neither drops the message nor pins the offset.
                 raise
             finally:
+                self._unregister_active_turn(turn_entry)
                 wake_progress_stop.set()
                 if wake_progress_task is not None:
                     wake_progress_task.cancel()
@@ -3994,6 +4643,54 @@ class Gateway:
             self._confirm_update(rt.cfg.name, upd_id)
             return
 
+        cancel_token = self._parse_turn_cancel_callback_data(data)
+        if cancel_token is not None:
+            c_key = self._cancel_tokens.get(cancel_token)
+            entry = self._active_turns.get(c_key) if c_key is not None else None
+            notifier = entry.get("notifier") if entry is not None else None
+            bound_msg_id = (
+                getattr(notifier, "status_msg_id", None) if notifier is not None else None
+            )
+            if (
+                entry is None
+                or c_key is None
+                or entry.get("cancelled")
+                or c_key[0] != rt.cfg.name
+                or c_key[1] != chat_id
+                or c_key[2] != thread_id
+                or (bound_msg_id is not None and msg_id is not None and bound_msg_id != msg_id)
+            ):
+                if cq_id:
+                    await rt.tg.answer_callback_query(cq_id, "该任务已结束或已取消")
+                self._confirm_update(rt.cfg.name, upd_id)
+                return
+            cancelled, was_submitted = self._cancel_active_turn(
+                rt, int(chat_id), thread_id, reason="inline_button"
+            )
+            if cq_id:
+                await rt.tg.answer_callback_query(
+                    cq_id,
+                    "⏹ 已取消本地跟踪" if cancelled else "该任务已结束或已取消",
+                )
+            if msg_id is not None and chat_id is not None:
+                await rt.tg.clear_inline_keyboard(int(chat_id), int(msg_id))
+            if cancelled and chat_id is not None:
+                notice_text = (
+                    "⏹ 已取消本地回复跟踪并释放会话锁。\n"
+                    "ℹ️ 注意：当前 musegadget SDK 暂不支持向云端发送中断指令，"
+                    "Muse 云端任务可能仍会在后台继续运行。"
+                    if was_submitted
+                    else "⏹ 已取消本次请求（消息尚未提交给 Muse）。"
+                )
+                await rt.tg.send_message(
+                    int(chat_id),
+                    notice_text,
+                    reply_to_message_id=int(msg_id) if msg_id is not None else None,
+                    thread_id=thread_id,
+                )
+            self._confirm_update(rt.cfg.name, upd_id)
+            return
+
         match = re.match(r"^(approve|deny)[:/](.+)$", data)
         if not match:
             log.info("[%s] ignore unrecognized callback data", rt.cfg.name)
@@ -4219,12 +4916,21 @@ class Gateway:
                     await asyncio.to_thread(self.store.run_maintenance, force=False)
                 except Exception:
                     log.debug("ledger maintenance error (ignored)", exc_info=True)
+                if self.alert_store is not None and hasattr(self.alert_store, "prune_old"):
+                    try:
+                        await asyncio.to_thread(self.alert_store.prune_old)
+                    except Exception:
+                        log.debug("channel alert prune error (ignored)", exc_info=True)
                 for rt in self.runtimes:
                     if rt.hub is not None:
                         try:
                             await rt.hub.prune_idle(idle_sec=float(rt.cfg.idle_timeout_sec))
                         except Exception:
                             log.debug("idle subscription prune error (ignored)", exc_info=True)
+            try:
+                await self._relay_channel_alerts()
+            except Exception:
+                log.warning("channel alert relay failed (non-fatal)", exc_info=True)
             for rt in self.runtimes:
                 if rt.in_flight > 0:
                     continue
@@ -4297,8 +5003,23 @@ class Gateway:
             except Exception:
                 pass
             view = TurnView(row.get("session_id"), channel="telegram")
+            resumed_entry = (
+                self._register_active_turn(
+                    rt, int(chat_id), thread_id, row.get("session_id"), submitted=True
+                )
+                if chat_id is not None
+                else None
+            )
             notifier = TelegramNotifier(
-                rt, chat_id, thread_id, None, status_msg_id, parse_mode=rt.cfg.parse_mode
+                rt,
+                chat_id,
+                thread_id,
+                None,
+                status_msg_id,
+                parse_mode=rt.cfg.parse_mode,
+                cancel_callback_data=(
+                    f"tc:{resumed_entry['token']}" if resumed_entry is not None else None
+                ),
             )
             driver = TurnDriver(
                 account=rt.cfg.name,
@@ -4317,7 +5038,16 @@ class Gateway:
                     turn_id=turn_id, session_id=row.get("session_id"),
                 ),
                 lease_store=self.lease_store,
+                enable_streaming=self._streaming_replies_enabled(rt),
+                stream_edit_interval_sec=self._stream_edit_interval_sec(rt),
+                cancel_event=(
+                    resumed_entry["cancel_event"] if resumed_entry is not None else None
+                ),
             )
+            if resumed_entry is not None:
+                resumed_entry["turn_id"] = turn_id
+                resumed_entry["notifier"] = notifier
+                resumed_entry["driver"] = driver
             log.info("[%s] resuming turn %s after restart", rt.cfg.name, turn_id[:8])
             task = asyncio.create_task(self._drive_resumed(driver, rt))
             self._handler_tasks.add(task)
@@ -4775,9 +5505,14 @@ class Gateway:
                         rt.in_flight -= 1
         except Exception:
             log.exception("[%s] resumed turn %s failed", rt.cfg.name, driver.turn_id[:8])
+        finally:
+            for entry in list(self._active_turns.values()):
+                if entry.get("driver") is driver:
+                    self._unregister_active_turn(entry)
+
     async def run(self) -> None:
         log.info(
-            "Gateway v3.2.0 starting (HTML renderer: %s, fence splitter: %s)",
+            "Gateway starting (HTML renderer: %s, fence splitter: %s)",
             "enabled" if _MD_TO_HTML is not None else "fallback-plain",
             "enabled" if _FENCE_SPLIT_TEXT is not None else "fallback-basic",
         )
@@ -4875,10 +5610,15 @@ class Gateway:
                 await rt.hub.shutdown()
         self.store.close()
         self.lease_store.close()
+        if self.alert_store is not None and hasattr(self.alert_store, "close"):
+            try:
+                self.alert_store.close()
+            except Exception:
+                pass
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="On-demand Telegram gateway for Meta Muse Gadget SDK (v3.2.0)")
+    parser = argparse.ArgumentParser(description="On-demand Telegram gateway for Meta Muse Gadget SDK")
     parser.add_argument("--config", required=True, help="Path to JSON config file")
     parser.add_argument("--verbose", "-v", action="store_true", help="Enable debug logging")
     parser.add_argument(
