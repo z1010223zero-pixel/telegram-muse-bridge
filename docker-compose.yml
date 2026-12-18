@@ -37,6 +37,12 @@ services:
       - /app/gadget-gateway/tg_muse_ondemand_gateway.py
       - --config
       - /config/tg-gateway.json
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import subprocess, sys; rc = subprocess.run([sys.executable, '/app/gadget-gateway/muse_doctor.py', 'health', '--offline', '--tg-config', '/config/tg-gateway.json']).returncode; sys.exit(0 if rc in (0, 1) else 1)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
 
   wechat-bridge:
     build: .
@@ -53,3 +59,9 @@ services:
       - /app/wechat-bridge/service.py
       - --config
       - /config/wechat.json
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import subprocess, sys; rc = subprocess.run([sys.executable, '/app/gadget-gateway/muse_doctor.py', 'health', '--offline', '--wechat-config', '/config/wechat.json']).returncode; sys.exit(0 if rc in (0, 1) else 1)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s

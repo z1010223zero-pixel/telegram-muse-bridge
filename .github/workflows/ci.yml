@@ -17,7 +17,7 @@ jobs:
       - name: Install WeChat dependencies
         run: python3 -m pip install -r wechat-bridge/requirements.txt
       - name: Check Python syntax
-        run: python3 -m compileall -q telegram-bridge gadget-gateway custom-connectors tests wechat-bridge
+        run: python3 -m compileall -q telegram-bridge gadget-gateway custom-connectors tests wechat-bridge scripts hooks
       - name: Run gateway tests (offline)
         run: python3 -m unittest discover -s gadget-gateway/tests -v
       - name: Run bridge test suite
@@ -36,3 +36,47 @@ jobs:
         env:
           PYTHONPATH: gadget-gateway
         run: python3 -m unittest discover -s wechat-bridge/tests -v
+
+  stdlib-test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Run gateway tests (stdlib-only, offline)
+        run: python3 -m unittest discover -s gadget-gateway/tests -v
+      - name: Run bridge test suite (stdlib-only)
+        env:
+          PYTHONPATH: gadget-gateway
+        run: python3 -m unittest discover -s tests -v
+      - name: Run turn driver checks (stdlib-only)
+        env:
+          PYTHONPATH: gadget-gateway
+        run: python3 gadget-gateway/tests/test_turn_driver.py
+      - name: Run socket I/O checks (stdlib-only)
+        env:
+          PYTHONPATH: gadget-gateway
+        run: python3 gadget-gateway/tests/test_socket_io.py
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - name: Check shell script syntax
+        run: |
+          bash -n hooks/telegram-bridge.template.sh
+          bash -n scripts/deploy.sh
+      - name: Lint shell scripts with shellcheck
+        run: |
+          shellcheck -S warning -e SC1090,SC2154 hooks/telegram-bridge.template.sh
+          shellcheck -S warning scripts/deploy.sh
+      - name: Check Python syntax across all directories
+        run: python3 -m compileall -q telegram-bridge gadget-gateway custom-connectors tests wechat-bridge scripts hooks
