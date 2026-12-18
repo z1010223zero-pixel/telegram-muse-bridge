@@ -1,5 +1,33 @@
 # Telegram Muse Bridge Plus
 
+## v3.6.2 · 2026-12-18
+
+### English
+
+- **P0 CI, Docker Healthchecks & WeChat Active Alerts (PR #47)**:
+  - Added stdlib-only (`3.11` & `3.13`) and `lint` (`bash -n`, `shellcheck`, `compileall`) CI jobs in `.github/workflows/ci.yml`, plus offline `docker-compose.yml` healthchecks.
+  - Added pure-stdlib `gadget-gateway/channel_alerts.py` (`ChannelAlertStore`) and wired WeChat `on_alert` hooks in `wechat-bridge/service.py` so `-14` session expiry and channel alerts persist safely across processes with secret redaction.
+- **P1 Telegram UX, Streaming Replies, Opt-in STT & Cross-Channel Alert Relay (PR #48)**:
+  - Added live Telegram streaming replies (`editMessageText` throttling), `/cancel` mid-turn interrupt, and dynamic `/help` reflecting each account's enabled capabilities.
+  - Added pure-stdlib opt-in Telegram voice STT (`gadget-gateway/muse_stt.py`, disabled by default) and cross-channel relay of WeChat `ChannelAlertStore` alerts to allowlisted Telegram admin DMs.
+- **P2 Modular Gateway, Prometheus Metrics, JSON Logs & Cron Scheduler**:
+  - Extracted `gadget-gateway/tg_api.py` (with backward-compatible re-exports), shared `gadget-gateway/web_control_policy.py`, and root `pyproject.toml` (`v3.6.2`).
+  - Added read-only Prometheus text exposition (`muse_doctor.py stats --prometheus`, strictly local `?mode=ro`, zero listening ports, zero secrets) and structured `--log-format json` logging on the gateway.
+  - Added pure-stdlib optional on-demand wake Cron scheduler (`gadget-gateway/muse_scheduler.py`, disabled by default with `scheduled_jobs: []`, fail-closed allowlist validation, and isolated sibling `*.scheduler.sqlite3` WAL state).
+
+### 中文
+
+- **P0 CI 加固、Docker 健康检查与微信主动告警（PR #47）**：
+  - 在 `.github/workflows/ci.yml` 新增纯标准库测试矩阵（Python `3.11` / `3.13`）与 `lint`（`bash -n`、`shellcheck`、`compileall`）作业，并为 `docker-compose.yml` 补齐离线健康检查。
+  - 新增纯标准库 `gadget-gateway/channel_alerts.py`（`ChannelAlertStore`）并接入微信 `on_alert` 钩子，实现 `-14` 会话过期等告警的跨进程脱敏持久化。
+- **P1 Telegram 流式回复、`/cancel`、动态 `/help`、可选 STT 与跨通道告警转发（PR #48）**：
+  - 新增 Telegram 实时流式回复、`/cancel` 对话中断以及按账号实际开启能力动态生成的 `/help`。
+  - 新增默认关闭的纯标准库 Telegram 语音转文字模块 `gadget-gateway/muse_stt.py`，并支持将微信 `ChannelAlertStore` 告警自动中继至白名单 Telegram 管理员私聊。
+- **P2 网关模块化、Prometheus 指标、JSON 日志与按需唤醒 Cron 调度器**：
+  - 拆分 `gadget-gateway/tg_api.py`（保持全量向后兼容重导出）、抽出共享 `gadget-gateway/web_control_policy.py` 并新增根目录 `pyproject.toml`（`v3.6.2`）。
+  - 新增严格只读的 `muse_doctor.py stats --prometheus` 指标输出（本地 `?mode=ro`、零监听端口、零密钥泄露）及网关 `--log-format json` 结构化日志。
+  - 新增默认关闭的纯标准库按需唤醒定时任务引擎 `gadget-gateway/muse_scheduler.py`（`scheduled_jobs: []`、fail-closed 白名单校验与独立同级 `*.scheduler.sqlite3` WAL 状态库）。
+
 ## v3.6.1 · 2026-12-17
 
 ### English
