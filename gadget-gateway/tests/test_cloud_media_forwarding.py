@@ -775,6 +775,43 @@ class TelegramSendVideoAndGatewayTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("publish-pack.md", tg_on.messages[1]["text"])
             gateway_on.store.close()
 
+    def test_telegram_default_max_cloud_media_bytes_is_49_mib(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg_path = tmp_path / "config.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "allowed_user_ids": [1001],
+                        "state_file": str(tmp_path / "state.json"),
+                        "inbox_dir": str(tmp_path / "inbox"),
+                        "turn_db": str(tmp_path / "turns.sqlite3"),
+                        "accounts": [
+                            {
+                                "name": "duoji",
+                                "bot_token": "123456:FAKE_TOKEN_FOR_TEST",
+                                "socket_path": str(tmp_path / "muse.sock"),
+                                "systemd_unit": "musegadget@duoji.service",
+                                "web_wake_profile": "muse-wake-duoji",
+                                "web_wake_vm_sha256": "a" * 64,
+                                "enable_cloud_media_forwarding": True,
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cfg_path.chmod(0o600)
+            cfg = gw.load_config(cfg_path)
+            self.assertEqual(cfg.max_cloud_media_bytes, 49 * 1024 * 1024)
+
+            # Values above 49 MiB are clamped down to 49 MiB
+            raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+            raw["max_cloud_media_bytes"] = 80 * 1024 * 1024
+            cfg_path.write_text(json.dumps(raw), encoding="utf-8")
+            cfg2 = gw.load_config(cfg_path)
+            self.assertEqual(cfg2.max_cloud_media_bytes, 49 * 1024 * 1024)
+
 
 class WebControlPolicyCloudMediaTests(unittest.TestCase):
     def test_cloud_media_forwarding_triggers_web_control_policy(self) -> None:
