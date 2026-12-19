@@ -68,7 +68,7 @@ class PyprojectPackagingTests(unittest.TestCase):
 
         project = data["project"]
         self.assertEqual(project["name"], "telegram-muse-bridge")
-        self.assertEqual(project["version"], "3.6.4")
+        self.assertEqual(project["version"], "3.6.5")
         self.assertEqual(project["requires-python"], ">=3.10")
         self.assertEqual(project["dependencies"], [])
         self.assertIn("build-system", data)

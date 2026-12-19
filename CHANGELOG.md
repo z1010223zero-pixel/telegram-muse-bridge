@@ -1,20 +1,26 @@
 # Telegram Muse Bridge Plus
 
-## Unreleased
+## v3.6.5 · 2026-12-19
 
 ### English
 
-- **Faster Telegram I/O (keep-alive connection pool)**: `TelegramClient` reuses persistent HTTP(S) connections via a checkout/checkin pool instead of a new TCP + TLS handshake per Bot API call, removing typically 100–500 ms from every `sendMessage`, streaming edit, upload and long poll. Only fully consumed 2xx responses are returned to the pool after `close()`, idle sockets are health-checked before reuse to discard peer-closed connections prior to writing, post-send stale-socket retries are restricted to idempotent Bot API methods (never blindly duplicating non-idempotent sends), pooled connections are closed on gateway shutdown, and `HTTPS_PROXY`/`HTTP_PROXY` auth handling and the no-redirect policy are preserved.
-- **Faster wake detection**: readiness probe polls every 0.2 s for the first 20 s after starting the unit (was 1 s).
-- **`/ping` command**: Telegram API and Muse socket latency, mode and gateway uptime. It never wakes Muse.
-- **Setup wizard**: `scripts/setup.py --keep-awake` writes always-on mode into the generated config.
+- **Faster Telegram I/O (keep-alive connection pool) (#63)**: `TelegramClient` reuses persistent HTTP(S) connections via a checkout/checkin pool instead of a new TCP + TLS handshake per Bot API call, removing typically 100–500 ms from every `sendMessage`, streaming edit, upload and long poll. Only fully consumed 2xx responses are returned to the pool after `close()`, idle sockets are health-checked before reuse to discard peer-closed connections prior to writing, post-send stale-socket retries are restricted to idempotent Bot API methods (never blindly duplicating non-idempotent sends), pooled connections are closed on gateway shutdown, and `HTTPS_PROXY`/`HTTP_PROXY` auth handling and the no-redirect policy are preserved.
+- **Faster wake detection (#63)**: readiness probe polls every 0.2 s for the first 20 s after starting the unit (was 1 s).
+- **`/ping` command (#63)**: Telegram API and Muse socket latency, mode and gateway uptime. It never wakes Muse.
+- **Setup wizard (#63)**: `scripts/setup.py --keep-awake` writes always-on mode into the generated config.
+- **`on_record` hook hardening (#62)**: tracks `on_record` hook tasks to preserve record order, enforces a concurrency cap, and kills hung hook process groups on timeout.
+- **Inline Markdown sandbox media embeds & limits (#59, #60, #61)**: raises the default Telegram cloud media limit to 49 MiB (#59), extracts inline Markdown sandbox media embeds with a per-turn cap of 24 (#60), and hardens extraction to visual-only and DM-only with improved Range resume and document upload timeouts (#61).
+- **Cloud media fetch resilience & CI hardening (#55, #56)**: adds HTTP Range resume, stall timeout, and reconnect retries to cloud media fetch (#56); stabilizes the CI hook cleanup race and closes 3 P3 hardening items (#55).
 
 ### 中文
 
-- **Telegram 连接复用（keep-alive 连接池）**：每次 Bot API 调用通过借出-归还（checkout/checkin）连接池复用持久 HTTP(S) 连接，流式编辑、发送与长轮询明显更快；仅在响应 `close()` 后将已完整读取的 2xx 连接归还池中，复用前先用非阻塞健康预检剔除服务端已关闭的空闲连接，请求发出后的断连重试仅限幂等方法（绝不盲目重复发送非幂等消息/媒体），网关退出时统一关闭连接池，并完整保留代理鉴权（含普通 HTTP 代理与 CONNECT 隧道）及禁止重定向策略。
-- **更快的唤醒检测**：启动后前 20 秒每 0.2 秒探测一次（原为 1 秒）。
-- **`/ping` 命令**：显示 Telegram 与 Muse 延迟、模式与网关运行时长（不会唤醒 Muse）。
-- **安装向导**：`scripts/setup.py --keep-awake` 直接生成常驻在线配置。
+- **Telegram 连接复用（keep-alive 连接池）（#63）**：每次 Bot API 调用通过借出-归还（checkout/checkin）连接池复用持久 HTTP(S) 连接，流式编辑、发送与长轮询明显更快；仅在响应 `close()` 后将已完整读取的 2xx 连接归还池中，复用前先用非阻塞健康预检剔除服务端已关闭的空闲连接，请求发出后的断连重试仅限幂等方法（绝不盲目重复发送非幂等消息/媒体），网关退出时统一关闭连接池，并完整保留代理鉴权（含普通 HTTP 代理与 CONNECT 隧道）及禁止重定向策略。
+- **更快的唤醒检测（#63）**：启动后前 20 秒每 0.2 秒探测一次（原为 1 秒）。
+- **`/ping` 命令（#63）**：显示 Telegram 与 Muse 延迟、模式与网关运行时长（不会唤醒 Muse）。
+- **安装向导（#63）**：`scripts/setup.py --keep-awake` 直接生成常驻在线配置。
+- **`on_record` 钩子加固（#62）**：追踪 `on_record` 钩子任务并保持记录顺序，加入并发上限并在超时时按进程组清理卡死脚本。
+- **内联 Markdown 沙盒媒体与上限调整（#59、#60、#61）**：Telegram 默认云端媒体上限提升至 49 MiB（#59）；支持提取内联 Markdown 沙盒媒体嵌入并将单轮上限提至 24（#60）；收紧为仅限可视化媒体且仅限私聊（DM-only），并加固 Range 续传与文档上传超时（#61）。
+- **云端媒体抓取韧性与 CI 加固（#55、#56）**：云端媒体抓取新增 HTTP Range 断点续传、停滞超时与断线重连重试（#56）；修复 CI hook 清理竞态并完成 3 项 P3 加固（#55）。
 
 ## v3.6.4 · 2026-12-18
 

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "telegram-muse-bridge"
-version = "3.6.4"
+version = "3.6.5"
 description = "Telegram and WeChat iLink on-demand bridge and ops diagnostics for Meta Muse"
 readme = "README.md"
 license = { text = "MIT" }
