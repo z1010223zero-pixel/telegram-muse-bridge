@@ -1303,5 +1303,138 @@ class ResumableWorkspaceFileFetchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(recorded[1], {"range": "bytes=1024-"})  # NO weak If-Range!
 
 
+class _FakeWebPage:
+    def __init__(
+        self,
+        *,
+        goto_results: list[object],
+        session_results: list[object] | None = None,
+        token_results: list[object] | None = None,
+    ) -> None:
+        self.url = ""
+        self._goto_results = list(goto_results)
+        self._session_results = list(session_results or [])
+        self._token_results = list(token_results or [])
+        self.goto_calls: list[str] = []
+        self.session_calls = 0
+        self.token_calls = 0
+
+    async def goto(self, url: str, timeout: int = 15000) -> object:
+        self.goto_calls.append(url)
+        if url == "about:blank":
+            self.url = url
+            return SimpleNamespace(ok=True, status=200)
+        item = self._goto_results.pop(0) if self._goto_results else SimpleNamespace(ok=True, status=200)
+        if isinstance(item, Exception):
+            raise item
+        self.url = url
+        return item
+
+    async def evaluate(self, script: str, params=None) -> object:
+        if "/api/hatch/token" in script:
+            self.token_calls += 1
+            item = self._token_results.pop(0)
+        else:
+            self.session_calls += 1
+            item = self._session_results.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+
+class WebSessionRetryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_retries_transient_503_502_on_robots_session_and_token(self) -> None:
+        import muse_web_control as mwc
+
+        vm_id = "vm-ethan-123"
+        vm_sha = hashlib.sha256(vm_id.encode("utf-8")).hexdigest()
+        page = _FakeWebPage(
+            goto_results=[
+                SimpleNamespace(ok=False, status=503),
+                SimpleNamespace(ok=True, status=200),
+            ],
+            session_results=[
+                {"status": 503},
+                {"status": 502},
+                {"status": 200, "vm_id": vm_id, "vm_name": "ethan", "vm_state": "RUNNING", "endpoint_url": ""},
+            ],
+            token_results=[
+                {"token_status": 503, "token": ""},
+                {"token_status": 200, "token": "tok-ok"},
+            ],
+        )
+        with patch.object(mwc.asyncio, "sleep", new=AsyncMock()) as sleep_mock:
+            res = await mwc._fetch_web_session_on_page(
+                page, vm_sha, need_token=True, retry_delays=(0.01, 0.02)
+            )
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["token"], "tok-ok")
+        self.assertEqual(res["vm_state"], "RUNNING")
+        self.assertEqual(page.goto_calls, ["https://muse.ai/robots.txt", "https://muse.ai/robots.txt", "about:blank"])
+        self.assertEqual(page.session_calls, 3)
+        self.assertEqual(page.token_calls, 2)
+        self.assertEqual(sleep_mock.await_count, 4)
+
+    async def test_non_retryable_statuses_fail_immediately_with_about_blank(self) -> None:
+        import muse_web_control as mwc
+
+        vm_sha = hashlib.sha256(b"vm-x").hexdigest()
+        for status, expected_code in ((401, "needs_login"), (403, "access_denied"), (400, "http_400")):
+            page = _FakeWebPage(
+                goto_results=[SimpleNamespace(ok=True, status=200)],
+                session_results=[{"status": status}],
+            )
+            with patch.object(mwc.asyncio, "sleep", new=AsyncMock()) as sleep_mock:
+                res = await mwc._fetch_web_session_on_page(
+                    page, vm_sha, need_token=True, retry_delays=(0.01, 0.02)
+                )
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["code"], expected_code)
+            self.assertEqual(page.session_calls, 1)
+            self.assertEqual(sleep_mock.await_count, 0)
+            self.assertEqual(page.goto_calls[-1], "about:blank")
+
+    async def test_exhausted_503_retries_fail_closed(self) -> None:
+        import muse_web_control as mwc
+
+        vm_id = "vm-ethan-456"
+        vm_sha = hashlib.sha256(vm_id.encode("utf-8")).hexdigest()
+
+        # Session 503 exhausted -> http_503
+        page_sess = _FakeWebPage(
+            goto_results=[SimpleNamespace(ok=True, status=200)],
+            session_results=[{"status": 503}, {"status": 503}, {"status": 503}],
+        )
+        with patch.object(mwc.asyncio, "sleep", new=AsyncMock()) as sleep_mock:
+            res_sess = await mwc._fetch_web_session_on_page(
+                page_sess, vm_sha, need_token=True, retry_delays=(0.01, 0.02)
+            )
+        self.assertFalse(res_sess["ok"])
+        self.assertEqual(res_sess["code"], "http_503")
+        self.assertEqual(page_sess.session_calls, 3)
+        self.assertEqual(sleep_mock.await_count, 2)
+        self.assertEqual(page_sess.goto_calls[-1], "about:blank")
+
+        # Token 503 exhausted -> token_http_503
+        page_tok = _FakeWebPage(
+            goto_results=[SimpleNamespace(ok=True, status=200)],
+            session_results=[{"status": 200, "vm_id": vm_id, "vm_name": "ethan", "vm_state": "RUNNING"}],
+            token_results=[
+                {"token_status": 503, "token": ""},
+                {"token_status": 503, "token": ""},
+                {"token_status": 503, "token": ""},
+            ],
+        )
+        with patch.object(mwc.asyncio, "sleep", new=AsyncMock()) as sleep_mock:
+            res_tok = await mwc._fetch_web_session_on_page(
+                page_tok, vm_sha, need_token=True, retry_delays=(0.01, 0.02)
+            )
+        self.assertFalse(res_tok["ok"])
+        self.assertEqual(res_tok["code"], "token_http_503")
+        self.assertEqual(page_tok.token_calls, 3)
+        self.assertEqual(sleep_mock.await_count, 2)
+        self.assertEqual(page_tok.goto_calls[-1], "about:blank")
+
+
 if __name__ == "__main__":
     unittest.main()

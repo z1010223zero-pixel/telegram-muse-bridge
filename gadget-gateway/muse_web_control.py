@@ -454,6 +454,122 @@ def classify_decide_response(
     }
 
 
+_TRANSIENT_WEB_HTTP_STATUSES = frozenset((502, 503, 504))
+_DEFAULT_WEB_SESSION_RETRY_DELAYS = (1.0, 2.0)
+
+
+async def _fetch_web_session_on_page(
+    page: Any,
+    expected_sha256: str,
+    *,
+    need_token: bool = True,
+    retry_delays: tuple[float, ...] = _DEFAULT_WEB_SESSION_RETRY_DELAYS,
+) -> dict[str, Any]:
+    """Fetch session metadata (and optional Hatch token) on an already-open page.
+
+    Retries transient edge ``502``/``503``/``504`` responses and transient navigation/JS
+    errors on the same Chrome page without relaunching Chromium.
+    """
+    max_attempts = 1 + len(retry_delays)
+
+    # Step A: load https://muse.ai/robots.txt for same-origin credentialed fetches
+    resp = None
+    for attempt in range(max_attempts):
+        try:
+            resp = await page.goto("https://muse.ai/robots.txt", timeout=15000)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            resp = None
+        resp_status = int(getattr(resp, "status", 0) or 0) if resp is not None else 0
+        resp_ok = bool(getattr(resp, "ok", False)) if resp is not None else False
+        if resp is not None and resp_ok:
+            break
+        retryable = resp is None or resp_status in _TRANSIENT_WEB_HTTP_STATUSES
+        if retryable and attempt + 1 < max_attempts:
+            await asyncio.sleep(retry_delays[attempt])
+            continue
+        return {"ok": False, "code": "session_error"}
+    if not str(page.url or "").startswith("https://muse.ai/"):
+        return {"ok": False, "code": "session_error"}
+
+    # Step B: fetch /api/session?vm_state=live
+    data: dict[str, Any] = {}
+    status = 0
+    js_failed = False
+    for attempt in range(max_attempts):
+        js_failed = False
+        try:
+            raw_data = await page.evaluate(_FETCH_SESSION_ONLY_JS)
+            data = raw_data if isinstance(raw_data, dict) else {}
+            status = int(data.get("status", 0) or 0)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            js_failed = True
+            data = {}
+            status = 0
+        if not js_failed and status in (0, 401):
+            await page.goto("about:blank")
+            return {"ok": False, "code": "needs_login"}
+        if not js_failed and status == 403:
+            await page.goto("about:blank")
+            return {"ok": False, "code": "access_denied"}
+        if not js_failed and status == 200:
+            break
+        retryable = js_failed or status in _TRANSIENT_WEB_HTTP_STATUSES
+        if retryable and attempt + 1 < max_attempts:
+            await asyncio.sleep(retry_delays[attempt])
+            continue
+        await page.goto("about:blank")
+        return {"ok": False, "code": "session_error" if js_failed else f"http_{status}"}
+
+    # Step C: pin VM identifier by SHA-256
+    vm_id = str(data.get("vm_id") or "")
+    if not vm_id or hashlib.sha256(vm_id.encode("utf-8")).hexdigest() != expected_sha256:
+        await page.goto("about:blank")
+        return {"ok": False, "code": "vm_mismatch"}
+
+    # Step D: fetch short-lived Hatch token when needed
+    vm_state = str(data.get("vm_state") or "UNKNOWN")
+    token_str = ""
+    if need_token and vm_state not in _SLEEPING_STATES:
+        tok_status = 0
+        for attempt in range(max_attempts):
+            tok_js_failed = False
+            try:
+                raw_tok = await page.evaluate(
+                    _FETCH_HATCH_TOKEN_JS,
+                    {"endpointUrl": data.get("endpoint_url", ""), "vmName": data.get("vm_name", "")},
+                )
+                tok = raw_tok if isinstance(raw_tok, dict) else {}
+                token_str = str(tok.get("token") or "")
+                tok_status = int(tok.get("token_status", 0) or 0)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                tok_js_failed = True
+                token_str = ""
+                tok_status = 0
+            if token_str:
+                break
+            retryable = tok_js_failed or tok_status in _TRANSIENT_WEB_HTTP_STATUSES
+            if retryable and attempt + 1 < max_attempts:
+                await asyncio.sleep(retry_delays[attempt])
+                continue
+            await page.goto("about:blank")
+            return {"ok": False, "code": f"token_http_{tok_status}"}
+
+    await page.goto("about:blank")
+    return {
+        "ok": True,
+        "vm_id": vm_id,
+        "vm_name": str(data.get("vm_name") or ""),
+        "vm_state": vm_state,
+        "token": token_str,
+    }
+
+
 async def _fetch_web_session(expected_sha256: str, *, need_token: bool = True) -> dict[str, Any]:
     from playwright.async_api import async_playwright
 
@@ -482,46 +598,11 @@ async def _fetch_web_session(expected_sha256: str, *, need_token: bool = True) -
             )
             try:
                 page = ctx.pages[0]
-                resp = await page.goto("https://muse.ai/robots.txt", timeout=15000)
-                if not resp or not resp.ok or not str(page.url or "").startswith("https://muse.ai/"):
-                    return {"ok": False, "code": "session_error"}
-                data = await page.evaluate(_FETCH_SESSION_ONLY_JS)
-                status = int(data.get("status", 0))
-                if status in (0, 401):
-                    await page.goto("about:blank")
-                    return {"ok": False, "code": "needs_login"}
-                if status == 403:
-                    await page.goto("about:blank")
-                    return {"ok": False, "code": "access_denied"}
-                if status != 200:
-                    await page.goto("about:blank")
-                    return {"ok": False, "code": f"http_{status}"}
-                vm_id = str(data.get("vm_id") or "")
-                if not vm_id or hashlib.sha256(vm_id.encode("utf-8")).hexdigest() != expected_sha256:
-                    await page.goto("about:blank")
-                    return {"ok": False, "code": "vm_mismatch"}
-                vm_state = str(data.get("vm_state") or "UNKNOWN")
-                token_str = ""
-                if need_token and vm_state not in _SLEEPING_STATES:
-                    tok = await page.evaluate(
-                        _FETCH_HATCH_TOKEN_JS,
-                        {"endpointUrl": data.get("endpoint_url", ""), "vmName": data.get("vm_name", "")},
-                    )
-                    token_str = str(tok.get("token") or "")
-                    if not token_str:
-                        await page.goto("about:blank")
-                        return {"ok": False, "code": f"token_http_{tok.get('token_status', 0)}"}
-                await page.goto("about:blank")
+                return await _fetch_web_session_on_page(
+                    page, expected_sha256, need_token=need_token
+                )
             finally:
                 await ctx.close()
-
-    return {
-        "ok": True,
-        "vm_id": vm_id,
-        "vm_name": str(data.get("vm_name") or ""),
-        "vm_state": vm_state,
-        "token": token_str,
-    }
 
 
 async def _open_noise_session(vm_id: str, vm_name: str, token: str):
