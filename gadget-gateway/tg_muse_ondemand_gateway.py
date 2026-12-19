@@ -2271,6 +2271,7 @@ class Gateway:
                             caption=caption,
                             reply_to_message_id=reply_to,
                             thread_id=thread_id,
+                            timeout=120.0,
                         )
                     else:
                         raise
@@ -2308,6 +2309,7 @@ class Gateway:
                             caption=caption,
                             reply_to_message_id=reply_to,
                             thread_id=thread_id,
+                            timeout=120.0,
                         )
                     else:
                         raise
@@ -2320,6 +2322,7 @@ class Gateway:
                     caption=caption,
                     reply_to_message_id=reply_to,
                     thread_id=thread_id,
+                    timeout=120.0,
                 )
             return True
         except Exception as exc:
@@ -4167,7 +4170,10 @@ class Gateway:
                             # The request is now on disk: a crash from here on is handled
                             # by _resume_open_turns(), so Telegram may forget the update.
                             self._confirm_update(rt.cfg.name, upd_id)
-                            view = TurnView(session_id)
+                            view = TurnView(
+                                session_id,
+                                allow_inline_markdown_media=(int(chat_id) > 0),
+                            )
                             cancel_cb_data = (
                                 f"tc:{turn_entry['token']}" if turn_entry is not None else None
                             )
@@ -4906,7 +4912,11 @@ class Gateway:
                 status_msg_id = meta.get("status_msg_id")
             except Exception:
                 pass
-            view = TurnView(row.get("session_id"), channel="telegram")
+            view = TurnView(
+                row.get("session_id"),
+                channel="telegram",
+                allow_inline_markdown_media=(chat_id is not None and int(chat_id) > 0),
+            )
             resumed_entry = (
                 self._register_active_turn(
                     rt, int(chat_id), thread_id, row.get("session_id"), submitted=True

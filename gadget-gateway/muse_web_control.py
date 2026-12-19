@@ -632,6 +632,11 @@ def _safe_etag(value: str | None) -> str | None:
     return cleaned
 
 
+def _is_strong_etag(etag: str | None) -> bool:
+    """RFC 9110 §13.1.5 forbids weak ETags (``W/...``) in ``If-Range`` headers."""
+    return bool(etag) and not str(etag).startswith(("W/", "w/"))
+
+
 async def _stream_binary_media(
     session: Any,
     path: str,
@@ -1392,7 +1397,9 @@ async def cmd_fetch_workspace_file(
             session, stop, runner = await _open_noise_session(
                 sess_info["vm_id"], sess_info["vm_name"], sess_info["token"]
             )
-        except (ConnectionError, TimeoutError) as exc:
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
             connect_failures += 1
             last_err_type = type(exc).__name__
             if attempt < retries:
@@ -1418,7 +1425,7 @@ async def cmd_fetch_workspace_file(
             if len(buf) > 0 and accepts_ranges:
                 resume_offset = len(buf)
                 req_headers.append(_make_noise_header("Range", f"bytes={resume_offset}-"))
-                if etag:
+                if _is_strong_etag(etag):
                     req_headers.append(_make_noise_header("If-Range", etag))
             elif len(buf) > 0:
                 buf.clear()
