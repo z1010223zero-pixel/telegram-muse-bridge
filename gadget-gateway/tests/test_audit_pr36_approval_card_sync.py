@@ -102,10 +102,14 @@ class AuditPR36ApprovalCardSyncTests(unittest.IsolatedAsyncioTestCase):
                 # Resolve ap-ext-2 externally (e.g. Muse App/Web)
                 gw.store.sync_native_approval_snapshot("demo", pending_ids=[], now=now)
 
-                # Sync loop edits both Telegram cards in-place and clears their buttons in one call
-                synced = await gw._sync_resolved_native_approval_cards()
-                self.assertEqual(synced, 2)
-                self.assertEqual(fake_tg.edit_message.await_count, 2)
+                # One failed edit must not starve another card. Reopen the
+                # shared ledger to exercise durable state between retries.
+                fake_tg.edit_message.side_effect = [ConnectionError(), True, True]
+                self.assertEqual(await gw._sync_resolved_native_approval_cards(), 1)
+                gw.store.close()
+                gw.store = TaskStore(db_path)
+                self.assertEqual(await gw._sync_resolved_native_approval_cards(), 1)
+                self.assertEqual(fake_tg.edit_message.await_count, 3)
                 self.assertEqual(fake_tg.clear_inline_keyboard.await_count, 0)
                 for call in fake_tg.edit_message.await_args_list:
                     self.assertEqual(call.kwargs.get("reply_markup"), {"inline_keyboard": []})

@@ -32,9 +32,11 @@ Repository = "https://github.com/z1010223zero-pixel/telegram-muse-bridge"
 [tool.setuptools]
 package-dir = { "" = "gadget-gateway" }
 py-modules = [
+    "approval_cards",
     "channel_alerts",
     "channel_models",
     "channel_store",
+    "inbound_ledger",
     "muse_artifacts",
     "muse_delivery",
     "muse_doctor",

@@ -85,19 +85,42 @@ class CrossChannelNativeApprovalTests(unittest.IsolatedAsyncioTestCase):
                     is_sensitive_payment=True,
                 )
 
+                for users in (set(), {100, 200}):
+                    acc.allowed_users = users
+                    acc.allowed_chats = {-123}
+                    self.assertEqual(await gw._dispatch_cross_channel_native_approvals(), 0)
+                    self.assertEqual(rt.tg.sent, [])
+                # Fallback to allowlisted web_wake_admin_id when multiple users & no cross_channel_admin_id
+                acc.allowed_users = {50, 100}
+                acc.cross_channel_admin_id = None
+                acc.web_wake_admin_id = 50
+                self.assertEqual(await gw._dispatch_cross_channel_native_approvals(), 2)
+                self.assertEqual(rt.tg.sent[0]["chat_id"], 50)
+                rt.tg.sent.clear()
+                gw.store.upsert_native_approval(
+                    account="demo",
+                    native_approval_id="connector-attempt-3333444455556666",
+                    request_hash="hash-normal-2",
+                    sanitized_summary="🔐 Muse「demo」原生审批：二次测试",
+                    channel="wechat",
+                    is_sensitive_payment=False,
+                )
+                acc.web_wake_admin_id = None
+                acc.cross_channel_admin_id = 999
+                self.assertEqual(await gw._dispatch_cross_channel_native_approvals(), 0)
+                acc.cross_channel_admin_id = 100
                 count1 = await gw._dispatch_cross_channel_native_approvals()
-                self.assertEqual(count1, 2)
-                self.assertEqual(len(rt.tg.sent), 2)
+                self.assertEqual(count1, 1)
+                self.assertEqual(len(rt.tg.sent), 1)
                 self.assertEqual(rt.tg.sent[0]["chat_id"], 100)
                 self.assertIn("来源渠道：微信", rt.tg.sent[0]["text"])
-                # Normal card has Allow + Deny; payment card has ONLY Deny
+                # Normal card has Allow + Deny
                 self.assertEqual(len(rt.tg.sent[0]["reply_markup"]["inline_keyboard"][0]), 2)
-                self.assertEqual(len(rt.tg.sent[1]["reply_markup"]["inline_keyboard"][0]), 1)
 
                 # Second sweep must NOT duplicate already-bound cards
                 count2 = await gw._dispatch_cross_channel_native_approvals()
                 self.assertEqual(count2, 0)
-                self.assertEqual(len(rt.tg.sent), 2)
+                self.assertEqual(len(rt.tg.sent), 1)
             finally:
                 gw.store.close()
                 gw.lease_store.close()

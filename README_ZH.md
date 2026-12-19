@@ -116,8 +116,12 @@ flowchart LR
    ```bash
    sudo systemctl daemon-reload && sudo systemctl enable --now tg-muse-gateway.service
    # 幂等安全生产部署与升级（强制 --chmod=D755,F644、禁用 --delete、重启前校验 --check 与 preflight）：
-   sudo bash /opt/telegram-muse-bridge/scripts/deploy.sh
+   sudo bash /path/to/reviewed-checkout/scripts/deploy.sh --skip-wechat
    ```
+   升级时请从独立的、已审核的源码目录运行，先加 `--dry-run` 预览。双渠道安装请去掉 `--skip-wechat`。预检通过后，`VERSION` 和 `DEPLOYMENT.json` 记录磁盘源码版本和顶层模块哈希，服务重启结果需单独核对。同步会保留宿主机本地语音扩展模块，并在部署成功后仅保留最近 3 份 `.rollback.*` 回滚快照。已有 systemd 单元需单独更新。
+
+   **跨渠道审批**遵循账号生效的 Telegram 用户白名单。只有一个可接收私聊的用户时自动选择该用户。多人时请在账号中设置 `cross_channel_admin_id`，值为白名单内的正整数用户 ID（未设置时回退到白名单内的 `web_wake_admin_id`）。多人均未指定或仅允许群聊时，不推送跨渠道审批卡并记录告警。
+
    完整手动部署、Web Wake、原生审批与 `/screen` 配置指南见：**[`gadget-gateway/DEPLOY.md`](gadget-gateway/DEPLOY.md)**。
 
 ### 方案 B — 叠加启用微信（iLink）渠道

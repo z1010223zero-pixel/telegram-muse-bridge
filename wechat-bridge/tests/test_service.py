@@ -230,6 +230,38 @@ class WeChatServiceTests(unittest.IsolatedAsyncioTestCase):
             "processed",
         )
 
+    async def test_recovery_rejects_outbox_for_removed_recipient(self):
+        service = self.make_service()
+        service.store.record_outbound_delivery(channel="wechat", account=MUSE_ACCOUNT,
+            destination=STRANGER, idempotency_key="removed", chunk_index=0, payload_text="old")
+        def row():
+            return service.store.get_outbound_delivery("wechat", MUSE_ACCOUNT, STRANGER, "removed", 0)
+        self.assertFalse(await service.outbox.attempt(row()))
+        self.assertEqual(row()["status"], "rejected")
+        self.assertEqual(self.requests, [])
+
+    async def test_reopen_shared_inbox_skips_revoked_and_mismatched_rows(self):
+        service = self.make_service()
+        writer = TaskStore(service.store.path)
+        try:
+            for event, sender, embedded in (("bad", OWNER, "wrong"), ("revoked", "removed", "revoked"),
+                                             ("ok", OWNER, "ok")):
+                writer.record_inbound_event(channel="wechat", account=MUSE_ACCOUNT,
+                    external_event_id=event, payload={"event_id": embedded, "from_user_id": sender})
+            writer.record_inbound_event(channel="telegram", account=MUSE_ACCOUNT,
+                                        external_event_id="ok")
+            writer.mark_inbound_processing("wechat", MUSE_ACCOUNT, "ok")
+        finally:
+            writer.close()
+        with patch.object(service, "_coalesce_and_process", new=AsyncMock()) as process:
+            await service._recover()
+            await asyncio.gather(*list(service._tasks))
+            process.assert_awaited_once()
+            self.assertEqual(process.await_args.args[1]["event_id"], "ok")
+        for event in ("bad", "revoked"):
+            self.assertEqual(service.store.get_inbound_event("wechat", MUSE_ACCOUNT, event)["status"], "failed")
+        self.assertEqual(service.store.get_inbound_event("telegram", MUSE_ACCOUNT, "ok")["status"], "pending")
+
     async def test_restart_recovery_respects_batch_bound_and_drains_backlog(self):
         service = self.make_service()
         for index in range(MAX_BATCH_TASKS + 5):

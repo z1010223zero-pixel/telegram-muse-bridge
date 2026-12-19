@@ -31,6 +31,8 @@ if __package__ in (None, ""):
 
 import httpx
 
+from .recovery import WeChatRecovery
+
 from channel_alerts import ChannelAlertStore, default_alert_db_path, sanitize_alert_detail
 from channel_models import InboundEventStatus
 from muse_artifacts import ArtifactStore
@@ -43,7 +45,6 @@ from muse_delivery import (
     TaskStore,
     TurnView,
     format_media_fallback_notice,
-    submit_outcome,
 )
 from muse_native_approvals import format_approval_notice
 from muse_turn_driver import TurnDriver
@@ -305,7 +306,7 @@ class WeChatRuntime:
     typing_tickets: dict[str, tuple[str, float]] = field(default_factory=dict)
 
 
-class WeChatService:
+class WeChatService(WeChatRecovery):
     def __init__(
         self,
         cfg: WeChatGatewayConfig,
@@ -485,6 +486,7 @@ class WeChatService:
             context_tokens=self.context_tokens,
             context_accounts={name: runtime.cfg.name for name, runtime in self.runtimes.items()},
             media_managers={name: runtime.media for name, runtime in self.runtimes.items()},
+            can_deliver=lambda account, dest: self._authorized(self.runtimes[account], dest),
             on_delivered=_record_outbound_quote,
         )
         self._initialized = True
@@ -520,19 +522,7 @@ class WeChatService:
                     capacity = MAX_BATCH_TASKS - len(self._tasks)
                     if capacity < 1:
                         break
-                    rows = self.store.pending_inbound_events(
-                        limit=capacity, channel="wechat", account=runtime.cfg.muse_account
-                    )
-                    for row in rows:
-                        try:
-                            payload = json.loads(row["payload_json"])
-                        except (TypeError, ValueError):
-                            self.store.mark_inbound_failed(
-                                "wechat", runtime.cfg.muse_account, row["external_event_id"]
-                            )
-                            continue
-                        if isinstance(payload, dict) and payload.get("from_user_id"):
-                            self._schedule_batch(runtime, payload)
+                    self._schedule_pending(runtime, capacity)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -2270,85 +2260,6 @@ class WeChatService:
             finally:
                 runtime.rt.in_flight -= 1
                 runtime.rt.last_active_at = time.monotonic()
-
-    async def _recover(self) -> None:
-        assert self.store is not None
-        for runtime in self.runtimes.values():
-            self.store.reset_inbound_processing(
-                channel="wechat", account=runtime.cfg.muse_account
-            )
-        for row in self.store.open_turns(channel="wechat"):
-            if row.get("channel") != "wechat":
-                continue
-            runtime = self.runtimes.get(row["account"])
-            if runtime is None:
-                continue
-            outcome = submit_outcome(row.get("submit_state"), row.get("status"))
-            if outcome == "acked":
-                self._recovery_queue.append((runtime, row))
-            elif outcome == "rejected":
-                self.store.recover_turn_status(row, "failed")
-            else:
-                self.store.recover_turn_status(row, "unknown")
-                destination = row.get("external_chat_id")
-                if destination:
-                    await self._send_notice(
-                        runtime,
-                        str(destination),
-                        "⚠️ 服务重启时上一条消息尚未确认送达 Muse，可能已经丢失，请重新发送。",
-                        key=f"unknown:{row['turn_id']}",
-                        turn_id=row["turn_id"],
-                    )
-        self._drain_recovery()
-        for runtime in self.runtimes.values():
-            for row in self.store.pending_inbound_events(
-                limit=1000, channel="wechat", account=runtime.cfg.muse_account
-            ):
-                try:
-                    payload = json.loads(row["payload_json"])
-                except (TypeError, ValueError):
-                    self.store.mark_inbound_failed(
-                        "wechat", runtime.cfg.muse_account, row["external_event_id"]
-                    )
-                    continue
-                if isinstance(payload, dict) and payload.get("from_user_id"):
-                    self._schedule_batch(runtime, payload)
-        await self._redeliver_finished()
-
-    async def _redeliver_finished(self) -> None:
-        assert self.store is not None
-        assert self.outbox is not None
-        for row in self.store.undelivered_channel_replies("wechat"):
-            runtime = self.runtimes.get(row["account"])
-            destination = row.get("external_chat_id")
-            if runtime is None or not destination:
-                continue
-            full = row.get("text") or ""
-            prefix = row.get("sent_prefix") or ""
-            text = full[len(prefix):].strip() if full.startswith(prefix) else full.strip()
-            notifier = WeChatNotifier(
-                self.outbox,
-                account=row["account"],
-                destination=str(destination),
-                turn_id=row["turn_id"],
-            )
-            if not text:
-                if row.get("done"):
-                    self.store.note_delivered(
-                        row["account"], row["muse_msg_id"], row["turn_id"], channel="wechat"
-                    )
-                continue
-            delivered = await notifier.publish(text, first=True, message_id=row["muse_msg_id"])
-            if delivered is False:
-                continue
-            if row.get("done"):
-                self.store.note_delivered(
-                    row["account"], row["muse_msg_id"], row["turn_id"], channel="wechat"
-                )
-            else:
-                self.store.note_partial_sent(
-                    row["account"], row["muse_msg_id"], full, channel="wechat"
-                )
 
     async def _idle_watchdog(self) -> None:
         """Auto-sleep WeChat-woken Muse units after idle_timeout_sec via shared lease gate."""

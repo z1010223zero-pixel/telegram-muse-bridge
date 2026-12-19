@@ -1252,6 +1252,9 @@ class STTAndAlertRelayTests(unittest.IsolatedAsyncioTestCase):
     def test_pure_stdlib_imports_only_in_gateway_and_driver(self) -> None:
         stdlib = set(getattr(sys, "stdlib_module_names", ()))
         local_allowed = {
+            "approval_cards",
+            "inbound_ledger",
+            "channel_models",
             "muse_delivery",
             "muse_artifacts",
             "muse_native_approvals",
@@ -1266,7 +1269,7 @@ class STTAndAlertRelayTests(unittest.IsolatedAsyncioTestCase):
             "voice_entry",
             "dynamic_credentials",
         }
-        for filename in ("tg_muse_ondemand_gateway.py", "muse_turn_driver.py"):
+        for filename in ("tg_muse_ondemand_gateway.py", "muse_turn_driver.py", "approval_cards.py", "inbound_ledger.py"):
             tree = ast.parse((GATEWAY_DIR / filename).read_text(encoding="utf-8"))
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):

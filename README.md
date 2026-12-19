@@ -118,8 +118,12 @@ flowchart LR
    sudo systemctl daemon-reload && sudo systemctl enable --now tg-muse-gateway.service
    # Safe idempotent production upgrades (enforces --chmod=D755,F644, never uses --delete,
    # validates --check & muse_doctor.py preflight before restarting services):
-   sudo bash /opt/telegram-muse-bridge/scripts/deploy.sh
+   sudo bash /path/to/reviewed-checkout/scripts/deploy.sh --skip-wechat
    ```
+   Run upgrades from a separate, reviewed checkout. Omit `--skip-wechat` for a dual-channel installation. Run with `--dry-run` first. After preflight, `VERSION` and `DEPLOYMENT.json` describe the on-disk revision and top-level module hashes. They do not confirm that services restarted. The sync preserves host-local voice modules and keeps only the 3 most recent `.rollback.*` snapshots on success. Existing systemd units require a separate update.
+
+   **Cross-channel approvals** use the account's effective Telegram user allowlist. For multiple private users, set `accounts[].cross_channel_admin_id` to one authorized positive integer ID (otherwise falls back to an allowlisted `web_wake_admin_id`). Without an explicit or fallback recipient, only a single eligible user receives cards. Chat-only accounts receive none.
+
    Full step-by-step guide (including manual template setup, optional Web Wake, native approvals, and `/screen`): **[`gadget-gateway/DEPLOY.md`](gadget-gateway/DEPLOY.md)**.
 
 ### Option B — Add WeChat (iLink) Channel to Mode 2

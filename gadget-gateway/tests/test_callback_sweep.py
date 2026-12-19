@@ -107,6 +107,15 @@ class ApprovalSweepTest(unittest.IsolatedAsyncioTestCase):
         if self.g._handler_tasks:
             await asyncio.gather(*list(self.g._handler_tasks))
 
+    async def test_revoked_actor_cannot_replay_legacy_approval(self):
+        self.seed()
+        self.rt.cfg.allowed_users = {2}
+        self.rt.cfg.allowed_chats = {7}
+        await self.sweep()
+        self.assertEqual(self.submits, [])
+        self.assertEqual(self.row()["submitted"], 3)
+        self.assertIsNone(self.row()["claim"])
+
     async def test_unknown_notice_retries_across_restart_but_verdict_never_replays(self):
         self.seed()
         self.results = ["unknown"]

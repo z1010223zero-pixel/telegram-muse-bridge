@@ -414,6 +414,10 @@ def render_tg_systemd_unit(
         "",
         "[Service]",
         "Type=simple",
+        "ProtectSystem=full",
+        "ProtectKernelTunables=true",
+        "ProtectKernelModules=true",
+        "ProtectControlGroups=true",
     ]
     if effective_group:
         lines.extend(

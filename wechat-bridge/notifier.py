@@ -58,6 +58,7 @@ class OutboundDeliveryManager:
         context_accounts: Mapping[str, str],
         media_managers: Mapping[str, WeChatMediaManager] | None = None,
         allowed_upload_roots: Mapping[str, Iterable[str | os.PathLike[str]]] | None = None,
+        can_deliver: Callable[[str, str], bool] | None = None,
         on_delivered: Callable[[str, str, str, str, str], None] | None = None,
     ) -> None:
         self.store = store
@@ -69,6 +70,7 @@ class OutboundDeliveryManager:
             key: tuple(roots) for key, roots in (allowed_upload_roots or {}).items()
         }
         self.on_delivered = on_delivered
+        self.can_deliver = can_deliver
         self._locks = tuple(asyncio.Lock() for _ in range(64))
         self._closed = asyncio.Event()
         self._session_backoff_until: dict[str, float] = {}
@@ -267,6 +269,13 @@ class OutboundDeliveryManager:
             client = self.clients.get(account)
             context_account = self.context_accounts.get(account)
             if client is None or context_account is None:
+                return False
+            if self.can_deliver is not None and not self.can_deliver(account, destination):
+                self.store.update_outbound_delivery(
+                    "wechat", account, destination, str(current["idempotency_key"]),
+                    int(current["chunk_index"]), status=DeliveryStatus.REJECTED,
+                    last_error="recipient no longer authorized",
+                )
                 return False
             record = self.context_tokens.get(context_account, destination)
             if record is None or record.invalid:

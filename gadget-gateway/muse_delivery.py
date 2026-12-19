@@ -58,6 +58,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
+from inbound_ledger import InboundLedger, INBOUND_STATUSES
 from channel_models import DeliveryStatus, InboundEventStatus, legacy_int_id
 from channel_store import backup_database
 from muse_native_approvals import (
@@ -1169,7 +1170,6 @@ class ApprovalConsumeResult:
     status: str
     approval: dict[str, Any] | None = None
 OUTBOUND_STATUSES = frozenset(status.value for status in DeliveryStatus)
-INBOUND_STATUSES = frozenset(status.value for status in InboundEventStatus)
 
 OPEN_STATUSES = ("submitting", "submitted", "resumed", "unknown", "running")
 ACTIVE_STATUSES = ("submitting", "submitted", "resumed", "running")
@@ -1253,7 +1253,7 @@ def submit_outcome(state: str | None, status: str | None) -> str:
     return "unknown" if status == "failed" else "pending"
 
 
-class TaskStore:
+class TaskStore(InboundLedger):
     """SQLite ledger for turns, the events seen for them, and subscription gaps."""
 
     def __init__(
@@ -2303,6 +2303,12 @@ class TaskStore:
         if days <= 0 or limit <= 0:
             return zero_counts
         cutoff = (time.time() if now is None else float(now)) - (days * 86400.0)
+        # Both channel processes can own gaps. Only a previous boot rules
+        # out a live owner on this host; never infer recovery from age alone.
+        try:
+            boot = time.time() - time.clock_gettime(time.CLOCK_BOOTTIME)
+        except (AttributeError, OSError, ValueError):
+            boot = 0.0
         with self._lock:
             self._db.execute("BEGIN IMMEDIATE")
             try:
@@ -2393,11 +2399,11 @@ class TaskStore:
                 c_gaps = self._db.execute(
                     "DELETE FROM subscription_gaps WHERE rowid IN ("
                     " SELECT rowid FROM subscription_gaps"
-                    " WHERE ended_at IS NOT NULL"
-                    " AND ended_at < ?"
+                    " WHERE ended_at < ? OR (ended_at IS NULL"
+                    " AND reason LIKE 'subscription dropped:%' AND started_at < ?)"
                     " LIMIT ?"
                     ")",
-                    (cutoff, limit),
+                    (cutoff, min(cutoff, boot), limit),
                 ).rowcount
                 c_updates = self._db.execute(
                     "DELETE FROM processed_updates WHERE rowid IN ("
@@ -2649,155 +2655,6 @@ class TaskStore:
             )
 
     # -- channel-neutral inbound journal -----------------------------------
-    def record_inbound_event(
-        self, *, channel: str, account: str, external_event_id: str,
-        external_message_id: str | None = None, cursor: str | None = None,
-        payload: Any = None, status: str | InboundEventStatus = InboundEventStatus.PENDING,
-    ) -> bool:
-        """Persist an inbound event before any side effect; duplicates are ignored.
-
-        ``payload`` is serialized only to SQLite and is deliberately never
-        included in logs or exception messages by this ledger.
-        """
-        for name, value in (
-            ("channel", channel), ("account", account),
-            ("external_event_id", external_event_id),
-        ):
-            if not isinstance(value, str) or not value:
-                raise ValueError(f"{name} must be a non-empty string")
-        status_value = status.value if isinstance(status, InboundEventStatus) else str(status)
-        if status_value not in INBOUND_STATUSES:
-            raise ValueError(f"invalid inbound status: {status_value}")
-        payload_json = json.dumps(
-            {} if payload is None else payload, ensure_ascii=False, sort_keys=True,
-            separators=(",", ":"), default=str,
-        )
-        now = time.time()
-        with self._lock, self._db:
-            cur = self._db.execute(
-                "INSERT OR IGNORE INTO inbound_events (channel, account, external_event_id,"
-                " external_message_id, cursor, payload_json, status, created_at, updated_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?)",
-                (channel, account, external_event_id, external_message_id,
-                 None if cursor is None else str(cursor), payload_json, status_value, now, now),
-            )
-            return cur.rowcount == 1
-
-    def get_inbound_event(
-        self, channel: str, account: str, external_event_id: str,
-    ) -> dict[str, Any] | None:
-        with self._lock:
-            row = self._db.execute(
-                "SELECT * FROM inbound_events WHERE channel=? AND account=?"
-                " AND external_event_id=?",
-                (channel, account, external_event_id),
-            ).fetchone()
-        return dict(row) if row else None
-
-    def mark_inbound_processing(
-        self, channel: str, account: str, external_event_id: str,
-    ) -> bool:
-        with self._lock, self._db:
-            cur = self._db.execute(
-                "UPDATE inbound_events SET status='processing', updated_at=?"
-                " WHERE channel=? AND account=? AND external_event_id=? AND status='pending'",
-                (time.time(), channel, account, external_event_id),
-            )
-            return cur.rowcount == 1
-
-    def reset_inbound_processing(
-        self, *, channel: str, account: str,
-    ) -> int:
-        with self._lock, self._db:
-            cur = self._db.execute(
-                "UPDATE inbound_events SET status='pending', updated_at=?"
-                " WHERE channel=? AND account=? AND status='processing'",
-                (time.time(), channel, account),
-            )
-            return cur.rowcount
-
-    def release_inbound_event(
-        self, channel: str, account: str, external_event_id: str,
-    ) -> bool:
-        with self._lock, self._db:
-            cur = self._db.execute(
-                "UPDATE inbound_events SET status='pending', updated_at=?"
-                " WHERE channel=? AND account=? AND external_event_id=? AND status='processing'",
-                (time.time(), channel, account, external_event_id),
-            )
-            return cur.rowcount == 1
-
-    def mark_inbound_processed(
-        self, channel: str, account: str, external_event_id: str,
-    ) -> bool:
-        with self._lock, self._db:
-            cur = self._db.execute(
-                "UPDATE inbound_events SET status='processed', updated_at=?"
-                " WHERE channel=? AND account=? AND external_event_id=?",
-                (time.time(), channel, account, external_event_id),
-            )
-            return cur.rowcount == 1
-
-    def mark_inbound_failed(
-        self, channel: str, account: str, external_event_id: str,
-    ) -> bool:
-        with self._lock, self._db:
-            cur = self._db.execute(
-                "UPDATE inbound_events SET status='failed', updated_at=?"
-                " WHERE channel=? AND account=? AND external_event_id=?",
-                (time.time(), channel, account, external_event_id),
-            )
-            return cur.rowcount == 1
-
-    def database_health(
-        self, *, channel: str, account: str,
-    ) -> dict[str, Any]:
-        with self._lock:
-            integrity = [row[0] for row in self._db.execute("PRAGMA integrity_check")]
-            inbound = {
-                row[0]: row[1]
-                for row in self._db.execute(
-                    "SELECT status, COUNT(*) FROM inbound_events"
-                    " WHERE channel=? AND account=? GROUP BY status",
-                    (channel, account),
-                )
-            }
-            outbound = {
-                row[0]: row[1]
-                for row in self._db.execute(
-                    "SELECT status, COUNT(*) FROM outbound_deliveries"
-                    " WHERE channel=? AND account=? GROUP BY status",
-                    (channel, account),
-                )
-            }
-        return {
-            "integrity": integrity,
-            "inbound": inbound,
-            "outbound": outbound,
-        }
-
-    def pending_inbound_events(
-        self, limit: int = 100, *, channel: str | None = None,
-        account: str | None = None,
-    ) -> list[dict[str, Any]]:
-        if limit < 1:
-            return []
-        where = ["status='pending'"]
-        args: list[Any] = []
-        if channel is not None:
-            where.append("channel=?")
-            args.append(channel)
-        if account is not None:
-            where.append("account=?")
-            args.append(account)
-        args.append(limit)
-        with self._lock:
-            rows = self._db.execute(
-                "SELECT * FROM inbound_events WHERE " + " AND ".join(where)
-                + " ORDER BY created_at, rowid LIMIT ?", args,
-            ).fetchall()
-        return [dict(row) for row in rows]
-
     # -- channel-neutral outbound delivery ledger ---------------------------
     def record_outbound_delivery(
         self, *, channel: str, account: str, destination: str,
@@ -3321,6 +3178,15 @@ class TaskStore:
             update("claim=?, next_check=?", token, now + CALLBACK_CLAIM_LEASE)
             return dict(row, claim=token, dedup_id=key)
 
+    def quarantine_callback(self, account: str, cq: str, claim: str) -> None:
+        """Retire a claimed verdict whose original actor is no longer authorized."""
+        with self._lock, self._db:
+            self._db.execute(
+                "UPDATE callbacks SET submitted=3, claim=NULL, notice_due=NULL"
+                " WHERE account=? AND callback_query_id=? AND claim=? AND submitted=0",
+                (account, cq, claim),
+            )
+
     def is_approval_turn(self, account: str, chat_id: int, msg_id: int | None) -> bool:
         if not msg_id:
             return False
@@ -3691,6 +3557,10 @@ class ChatSubscription:
         if self._task is not None:
             self._task.cancel()
             await asyncio.gather(self._task, return_exceptions=True)
+        if self._gap_id is not None:
+            # End observation, without emitting subscription_recovered.
+            self.store.gap_close(self._gap_id)
+            self._gap_id = None
 
     def notify_awake(self) -> None:
         """Interrupt any reconnect backoff immediately after the Muse VM wakes."""
@@ -3699,6 +3569,8 @@ class ChatSubscription:
 
     def attach(self, turn_id: str, view: TurnView) -> None:
         self.views[turn_id] = view
+        if not self.connected:
+            self.notify_awake()
         self.last_used_at = time.monotonic()
         self._assign_unbound_owner()
 
@@ -3724,6 +3596,7 @@ class ChatSubscription:
     # -- transport ----------------------------------------------------------
     async def _run(self) -> None:
         while not self._stop.is_set():
+            self._wake.clear()
             try:
                 await self._connect_once()
             except asyncio.CancelledError:
@@ -3731,6 +3604,16 @@ class ChatSubscription:
             except Exception as exc:
                 self.connected = False
                 self.ready.clear()
+                if isinstance(exc, FileNotFoundError) and not self.views and not os.path.exists(self._socket_file()):
+                    # An on-demand SDK removes its socket when idle. Other
+                    # processes can wake it without notifying this hub.
+                    while not self.views and not self._stop.is_set() and not os.path.exists(self._socket_file()):
+                        try:
+                            await asyncio.wait_for(self._wake.wait(), timeout=2.0)
+                            break
+                        except asyncio.TimeoutError:
+                            pass
+                    continue
                 log.warning(
                     "[%s] chat subscription (%s) dropped: %s",
                     self.account,
@@ -3746,17 +3629,18 @@ class ChatSubscription:
                 self.ready.clear()
             if self._stop.is_set():
                 break
-            self._wake.clear()
             try:
                 await asyncio.wait_for(self._wake.wait(), timeout=self._backoff)
                 self._backoff = 2.0
             except asyncio.TimeoutError:
                 self._backoff = min(self._backoff * 2, DEFAULT_RECONNECT_MAX_SEC)
 
-    async def _connect_once(self) -> None:
+    def _socket_file(self) -> str:
         path = self.socket_path
-        if os.path.isdir(path):
-            path = os.path.join(path, "musegadget.sock")
+        return os.path.join(path, "musegadget.sock") if os.path.isdir(path) else path
+
+    async def _connect_once(self) -> None:
+        path = self._socket_file()
         reader, writer = await asyncio.wait_for(
             asyncio.open_unix_connection(path, limit=MAX_SOCKET_LINE), timeout=10.0
         )

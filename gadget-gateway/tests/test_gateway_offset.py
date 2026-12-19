@@ -202,6 +202,39 @@ class InboundDedupTest(unittest.TestCase):
 
 
 class ReplyPersistenceTest(unittest.TestCase):
+    def test_revoked_recipient_gets_neither_legacy_nor_message_replay(self):
+        from unittest.mock import AsyncMock, patch
+        with tempfile.TemporaryDirectory() as tmp:
+            gateway = make_gateway(tmp)
+            rt = make_rt()
+            gateway.runtimes = [rt]
+            try:
+                for index in (1, 2):
+                    tid = gateway.store.create_turn(account=rt.cfg.name, session_id=None,
+                        session_key="1", chat_id=1, thread_id=None, user_tg_msg_id=index)
+                    gateway.store.update(tid, status="finished", reply_text="reply")
+                    if index == 2:
+                        gateway.store.save_reply(rt.cfg.name, tid, Reply("m", "reply", "", True, True))
+                rt.cfg.allowed_users = set()
+                rt.cfg.allowed_chats = {-456}
+                with patch.object(gateway_mod.TelegramNotifier, "publish", new=AsyncMock()) as publish:
+                    asyncio.run(gateway._redeliver_pending())
+                    publish.assert_not_awaited()
+                    # Withheld rows are closed durably and must NOT leak if the user is later re-added
+                    rt.cfg.allowed_users = {1}
+                    asyncio.run(gateway._redeliver_pending())
+                    publish.assert_not_awaited()
+                    withheld = [
+                        r[0]
+                        for r in gateway.store._db.execute(
+                            "SELECT kind FROM turn_events WHERE kind='redelivery_withheld_acl'"
+                        ).fetchall()
+                    ]
+                    self.assertEqual(len(withheld), 2)
+            finally:
+                gateway.store.close()
+                gateway.lease_store.close()
+
     def test_reply_persisted_and_redelivered_per_message(self) -> None:
         """P0-6: bodies are stored per message; a partially delivered turn still
         redelivers the message that never landed."""

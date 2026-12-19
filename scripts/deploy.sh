@@ -230,6 +230,9 @@ RSYNC_BASE_ARGS=(
   --exclude '__pycache__'
   --exclude '*.pyc'
   --exclude 'tests'
+  --exclude '*.bak*'
+  --exclude '/voice_entry.py'
+  --exclude '/voice_live_worker.py'
 )
 
 run_doctor() {
@@ -295,6 +298,9 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
   exit 0
 fi
 
+# shellcheck source=/dev/null
+source "$SCRIPT_DIR/deploy_guard.sh"
+begin_snapshot
 echo "[deploy] Syncing from $REPO_REAL to $TARGET_REAL"
 for subdir in "${SYNC_SUBDIRS[@]}"; do
   mkdir -p "$TARGET_REAL/$subdir"
@@ -323,6 +329,7 @@ CHECK_ROOT="$TARGET_REAL"
 
 echo "[deploy] Running muse_doctor.py preflight..."
 run_doctor "$CHECK_ROOT" preflight
+"$TG_PYTHON" -I "$SCRIPT_DIR/deploy_state.py" "$REPO_REAL" "$TARGET_REAL"
 
 if [[ "$NO_RESTART" -eq 1 ]]; then
   echo "[deploy] Sync and preflight complete (--no-restart set)."
@@ -335,19 +342,10 @@ if ! command -v systemctl >/dev/null 2>&1; then
 fi
 
 echo "[deploy] Restarting $TG_UNIT..."
-systemctl restart "$TG_UNIT"
-if ! systemctl is-active --quiet "$TG_UNIT"; then
-  echo "ERROR: $TG_UNIT is not active after restart" >&2
-  exit 2
-fi
-
+restart_checked "$TG_UNIT"
 if [[ "$SKIP_WECHAT" -eq 0 ]]; then
   echo "[deploy] Restarting $WECHAT_UNIT..."
-  systemctl restart "$WECHAT_UNIT"
-  if ! systemctl is-active --quiet "$WECHAT_UNIT"; then
-    echo "ERROR: $WECHAT_UNIT is not active after restart" >&2
-    exit 2
-  fi
+  restart_checked "$WECHAT_UNIT"
 fi
 
 if [[ "$SKIP_HEALTH" -eq 0 ]]; then
