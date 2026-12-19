@@ -46,6 +46,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import mimetypes
 import os
 import re
 import sqlite3
@@ -92,7 +93,24 @@ APPROVAL_EVENTS = ("approvals.snapshot",)
 PRESENTATION_EVENTS = ("delta.presentation",)
 RENDERABLE_PRESENTATION_KINDS = frozenset(("external_link", "file_link", "download_link", "link"))
 MEDIA_PRESENTATION_KINDS = frozenset(("video", "image", "file"))
-MAX_MEDIA_ATTACHMENTS_PER_TURN = 16
+MAX_MEDIA_ATTACHMENTS_PER_TURN = 24
+_MARKDOWN_FENCE_RE = re.compile(r"(```|~~~)[\s\S]*?(?:\1|$)")
+_MARKDOWN_INLINE_CODE_RE = re.compile(r"(`+)[^\n]*?\1")
+_MARKDOWN_SANDBOX_EMBED_RE = re.compile(
+    r"!\[([^\]\n]{0,200})\]\((sandbox://workspace/[^)\r\n<>\"']{1,480})\)"
+)
+_MEDIA_SUFFIX_KIND_MIME: dict[str, tuple[str, str]] = {
+    ".mp4": ("video", "video/mp4"),
+    ".mov": ("video", "video/quicktime"),
+    ".webm": ("video", "video/webm"),
+    ".m4v": ("video", "video/x-m4v"),
+    ".mkv": ("video", "video/x-matroska"),
+    ".jpg": ("image", "image/jpeg"),
+    ".jpeg": ("image", "image/jpeg"),
+    ".png": ("image", "image/png"),
+    ".gif": ("image", "image/gif"),
+    ".webp": ("image", "image/webp"),
+}
 _SENSITIVE_WORKSPACE_SEGMENTS = frozenset((
     ".ssh", ".aws", ".gnupg", ".config", ".git", ".kube", ".docker",
     ".npmrc", ".netrc", ".pypirc", "credentials.json", "cookies.json",
@@ -200,6 +218,20 @@ def validate_workspace_sandbox_path(sandbox_path: str) -> tuple[str, str, str]:
         urllib.parse.quote(seg, safe="._-~") for seg in segments
     )
     return normalized, encoded_http, filename
+
+
+def _strip_markdown_code(text: str) -> str:
+    """Remove fenced and inline Markdown code spans before extracting media embeds."""
+    cleaned = _MARKDOWN_FENCE_RE.sub("", text)
+    return _MARKDOWN_INLINE_CODE_RE.sub("", cleaned)
+
+
+def _infer_media_kind_and_mime(filename: str) -> tuple[str, str]:
+    suffix = Path(filename).suffix.lower()
+    if suffix in _MEDIA_SUFFIX_KIND_MIME:
+        return _MEDIA_SUFFIX_KIND_MIME[suffix]
+    guessed, _ = mimetypes.guess_type(filename)
+    return ("file", guessed or "application/octet-stream")
 
 
 def _format_human_bytes(num_bytes: int) -> str:
@@ -572,7 +604,54 @@ class TurnView:
         self.seen_message_ids.add(message_id)
         self.last_activity = time.monotonic()
         self.changed.set()
-        return [("reply", reply)]
+        out: list[tuple] = [("reply", reply)]
+        if done and "sandbox://workspace/" in text:
+            out.extend(self._extract_markdown_media(message_id, text))
+        return out
+
+    def _extract_markdown_media(self, message_id: str, text: str) -> list[tuple]:
+        """Extract inline ``![label](sandbox://workspace/...)`` embeds from finalized text."""
+        scrubbed = _strip_markdown_code(text)
+        if "sandbox://workspace/" not in scrubbed:
+            return []
+        existing_paths = {att.sandbox_path for att in self.media_attachments.values()}
+        out: list[tuple] = []
+        for match in _MARKDOWN_SANDBOX_EMBED_RE.finditer(scrubbed):
+            raw_label = match.group(1).strip()
+            raw_path = match.group(2).strip()
+            try:
+                norm_path, _http_path, filename = validate_workspace_sandbox_path(raw_path)
+            except ValueError:
+                log.info("Skipping unsafe inline Markdown workspace media path")
+                continue
+            if norm_path in existing_paths:
+                continue
+            kind, mime = _infer_media_kind_and_mime(filename)
+            path_hash = hashlib.sha256(norm_path.encode("utf-8")).hexdigest()[:12]
+            media_id = f"media:{message_id}:md:{kind}:{path_hash}"
+            if media_id in self.media_attachments:
+                continue
+            if len(self.media_attachments) >= MAX_MEDIA_ATTACHMENTS_PER_TURN:
+                log.warning(
+                    "Muse returned >%d media attachments for one turn; ignoring %s",
+                    MAX_MEDIA_ATTACHMENTS_PER_TURN,
+                    media_id,
+                )
+                break
+            att = MediaAttachment(
+                media_id=media_id,
+                kind=kind,
+                sandbox_path=norm_path,
+                filename=strip_controls(filename)[:200],
+                mime=mime[:120],
+                byte_len=0,
+                label=strip_controls(raw_label)[:200],
+            )
+            self.media_attachments[media_id] = att
+            self.seen_message_ids.add(media_id)
+            existing_paths.add(norm_path)
+            out.append(("media", att.as_safe_dict()))
+        return out
 
     def _presentation(self, event: dict, payload: dict) -> list[tuple]:
         """Convert Muse presentation cards (links + cloud video/image/file attachments)."""
@@ -707,6 +786,8 @@ class TurnView:
             path_hash = hashlib.sha256(norm_path.encode("utf-8")).hexdigest()[:12]
             media_id = f"{base_key}:{kind}:{path_hash}"
             if media_id in self.media_attachments:
+                continue
+            if any(existing.sandbox_path == norm_path for existing in self.media_attachments.values()):
                 continue
             if len(self.media_attachments) >= MAX_MEDIA_ATTACHMENTS_PER_TURN:
                 log.warning(

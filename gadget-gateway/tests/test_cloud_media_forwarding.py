@@ -360,6 +360,115 @@ class TurnViewAndDriverMediaTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("secret_field", joined)
         self.assertNotIn("TOP_SECRET_VALUE_999", joined)
 
+    def test_turn_view_extracts_inline_markdown_sandbox_media_safely(self) -> None:
+        view = ledger.TurnView(session_id="s1", channel="telegram")
+        view.acknowledge({"message_id": "u-1"})
+
+        # Shot 01 also arrives via structured delta.presentation -> must dedupe & keep richer metadata
+        view.feed(
+            {
+                "type": "event",
+                "event": "delta.presentation",
+                "seq": 5,
+                "payload": {
+                    "message_id": "p-1",
+                    "reply_to_message_id": "u-1",
+                    "kind": "video",
+                    "data": {
+                        "videos": [
+                            {
+                                "path": "sandbox://workspace/dazhao-ep01-v2/shot_01.mp4",
+                                "mime": "video/mp4",
+                                "byte_len": 4_200_000,
+                                "duration_ms": 5000,
+                                "label": "Shot 01",
+                            }
+                        ]
+                    },
+                },
+            }
+        )
+
+        # Partial delta.text_append (done=False) must NOT prematurely extract links
+        partial_events = view.feed(
+            {
+                "type": "event",
+                "event": "delta.text_append",
+                "seq": 6,
+                "payload": {
+                    "message_id": "m-md",
+                    "reply_to_message_id": "u-1",
+                    "role": "assistant",
+                    "text": "![Shot 02](sandbox://workspace/dazhao-ep01-v2/shot_02.mp4)",
+                },
+            }
+        )
+        self.assertFalse(any(k == "media" for k, _ in partial_events))
+
+        lines = ["全 18 镜原片："]
+        for idx in range(1, 19):
+            lines.append(f"![Shot {idx:02d}](sandbox://workspace/dazhao-ep01-v2/shot_{idx:02d}.mp4)")
+        lines.extend(
+            [
+                "![封面](sandbox://workspace/dazhao-ep01-v2/cover.png)",
+                "![脚本](sandbox://workspace/dazhao-ep01-v2/script.pdf)",
+                # Must be ignored: inline code, fenced code, non-embed link, unsafe paths
+                "示例：`![InlineCode](sandbox://workspace/dazhao-ep01-v2/inline.mp4)`",
+                "```markdown\n![FencedCode](sandbox://workspace/dazhao-ep01-v2/fenced.mp4)\n```",
+                "[PlainLink](sandbox://workspace/dazhao-ep01-v2/plain.mp4)",
+                "![Secret](sandbox://workspace/.ssh/id_rsa)",
+                "![Traversal](sandbox://workspace/../etc/passwd)",
+            ]
+        )
+        done_events = view.feed(
+            {
+                "type": "event",
+                "event": "delta.message_done",
+                "seq": 7,
+                "payload": {
+                    "message_id": "m-md",
+                    "reply_to_message_id": "u-1",
+                    "role": "assistant",
+                    "display_text": "\n".join(lines),
+                },
+            }
+        )
+        # 17 new shots (shot_02..18) + cover.png + script.pdf = 19 new media events; total 20 attachments
+        media_events = [v for k, v in done_events if k == "media"]
+        self.assertEqual(len(media_events), 19)
+        all_atts = list(view.media_attachments.values())
+        self.assertEqual(len(all_atts), 20)
+
+        by_name = {a.filename: a for a in all_atts}
+        # Shot 01 preserved richer delta.presentation metadata and was NOT duplicated
+        self.assertEqual(by_name["shot_01.mp4"].byte_len, 4_200_000)
+        self.assertEqual(by_name["shot_01.mp4"].duration_ms, 5000)
+        self.assertEqual(by_name["shot_18.mp4"].kind, "video")
+        self.assertEqual(by_name["shot_18.mp4"].mime, "video/mp4")
+        self.assertEqual(by_name["shot_18.mp4"].label, "Shot 18")
+        self.assertEqual(by_name["cover.png"].kind, "image")
+        self.assertEqual(by_name["cover.png"].mime, "image/png")
+        self.assertEqual(by_name["script.pdf"].kind, "file")
+        for forbidden in ("inline.mp4", "fenced.mp4", "plain.mp4", "id_rsa", "passwd"):
+            self.assertNotIn(forbidden, by_name)
+
+        # Duplicate message_done is idempotent (no duplicate media)
+        dup_events = view.feed(
+            {
+                "type": "event",
+                "event": "delta.message_done",
+                "seq": 8,
+                "payload": {
+                    "message_id": "m-md",
+                    "reply_to_message_id": "u-1",
+                    "role": "assistant",
+                    "display_text": "\n".join(lines),
+                },
+            }
+        )
+        self.assertFalse(any(k == "media" for k, _ in dup_events))
+        self.assertEqual(len(view.media_attachments), 20)
+
     async def test_turn_driver_delivers_media_idempotently_and_falls_back(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "turns.sqlite3"
