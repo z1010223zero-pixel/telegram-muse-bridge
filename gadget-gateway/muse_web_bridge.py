@@ -103,22 +103,26 @@ async def _run_worker(
         "LANG": "C.UTF-8",
         "PYTHONPATH": _discover_extra_pythonpath(extra_pythonpath),
     }
-    proc = await asyncio.create_subprocess_exec(
-        _resolve_worker_python(worker_python),
-        "-s",
-        script_path,
-        *args,
-        user=uid,
-        group=gid,
-        extra_groups=[],
-        umask=0o077,
-        cwd=home_dir,
-        env=env,
-        stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
-        start_new_session=True,
-    )
+    import profile_transport
+    if profile_transport.isolated():
+        proc = await profile_transport.launch(user, args, interactive=False)
+    else:
+        proc = await asyncio.create_subprocess_exec(
+            _resolve_worker_python(worker_python),
+            "-s",
+            script_path,
+            *args,
+            user=uid,
+            group=gid,
+            extra_groups=[],
+            umask=0o077,
+            cwd=home_dir,
+            env=env,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            start_new_session=True,
+        )
     try:
         assert proc.stdout is not None
         chunks: list[bytes] = []
@@ -602,22 +606,26 @@ async def open_browser_watch_session(
         "--idle-timeout-sec",
         str(idle_to),
     ]
-    proc = await asyncio.create_subprocess_exec(
-        _resolve_worker_python(worker_python),
-        "-s",
-        script_path,
-        *args,
-        user=uid,
-        group=gid,
-        extra_groups=[],
-        umask=0o077,
-        cwd=home_dir,
-        env=env,
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
-        start_new_session=True,
-    )
+    import profile_transport
+    if profile_transport.isolated():
+        proc = await profile_transport.launch(user, args, interactive=True)
+    else:
+        proc = await asyncio.create_subprocess_exec(
+            _resolve_worker_python(worker_python),
+            "-s",
+            script_path,
+            *args,
+            user=uid,
+            group=gid,
+            extra_groups=[],
+            umask=0o077,
+            cwd=home_dir,
+            env=env,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            start_new_session=True,
+        )
     session = BrowserWatchSession(account=account, proc=proc)
     try:
         handshake = await session._read_json_line(startup_timeout_sec)
@@ -742,22 +750,26 @@ async def _fetch_workspace_file_once(
         "--max-bytes",
         str(cap),
     ]
-    proc = await asyncio.create_subprocess_exec(
-        _resolve_worker_python(worker_python),
-        "-s",
-        script_path,
-        *args,
-        user=uid,
-        group=gid,
-        extra_groups=[],
-        umask=0o077,
-        cwd=home_dir,
-        env=env,
-        stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
-        start_new_session=True,
-    )
+    import profile_transport
+    if profile_transport.isolated():
+        proc = await profile_transport.launch(user, args, interactive=False)
+    else:
+        proc = await asyncio.create_subprocess_exec(
+            _resolve_worker_python(worker_python),
+            "-s",
+            script_path,
+            *args,
+            user=uid,
+            group=gid,
+            extra_groups=[],
+            umask=0o077,
+            cwd=home_dir,
+            env=env,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            start_new_session=True,
+        )
     try:
         assert proc.stdout is not None
         loop = asyncio.get_running_loop()

@@ -193,6 +193,7 @@ def _inspect_systemd_unit_web_control_directives(
     in_service = False
     directives: dict[str, str] = {}
     rw_paths: list[Path] = []
+    socket_transport = False
     for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#") or line.startswith(";"):
@@ -214,6 +215,12 @@ def _inspect_systemd_unit_web_control_directives(
             "ProtectSystem",
         ):
             directives[key] = val
+        elif key == "Environment":
+            if not val:
+                socket_transport = False
+            for token in shlex.split(val):
+                if token.startswith("MUSE_PROFILE_TRANSPORT="):
+                    socket_transport = token == "MUSE_PROFILE_TRANSPORT=socket"
         elif key == "ReadWritePaths":
             if val == "":
                 rw_paths = []
@@ -228,6 +235,11 @@ def _inspect_systemd_unit_web_control_directives(
                         rw_paths.append(Path(cleaned))
 
     conflicts: list[str] = []
+    if socket_transport:
+        # Profile HOME and identity changes belong to the socket worker.
+        if directives.get("User", "") in ("", "root", "0"):
+            conflicts.append("socket transport requires a non-root User")
+        return True, conflicts
     user_val = directives.get("User")
     if user_val is not None and user_val != "" and user_val not in ("root", "0"):
         conflicts.append(f"User={user_val}")

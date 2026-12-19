@@ -274,3 +274,7 @@ Questions, bug reports, or ideas? Open an [Issue](https://github.com/z1010223zer
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+## Operations
+
+See [non-root service staging, gap review and deployment rollback](docs/isolated-operations.md).

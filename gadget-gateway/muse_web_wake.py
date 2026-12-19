@@ -129,14 +129,18 @@ async def wake_profile(account: str, user: str, expected: str) -> str:
     target = pwd.getpwnam(user)
     if not target.pw_uid or not target.pw_gid or target.pw_dir != "/var/lib/" + user:
         raise ValueError("unsafe Web Wake identity")
-    proc = await asyncio.create_subprocess_exec(
-        "/opt/muse-web-wake/venv/bin/python", "-E", "-s",
-        str(Path(__file__).resolve().with_name("muse_profile.py")), "wake", expected,
-        user=target.pw_uid, group=target.pw_gid, extra_groups=[], umask=0o077,
-        cwd=target.pw_dir, env={"HOME": target.pw_dir, "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
-        stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL, start_new_session=True,
-    )
+    import profile_transport
+    if profile_transport.isolated():
+        proc = await profile_transport.launch(user, ["wake", expected])
+    else:
+        proc = await asyncio.create_subprocess_exec(
+            "/opt/muse-web-wake/venv/bin/python", "-E", "-s",
+            str(Path(__file__).resolve().with_name("muse_profile.py")), "wake", expected,
+            user=target.pw_uid, group=target.pw_gid, extra_groups=[], umask=0o077,
+            cwd=target.pw_dir, env={"HOME": target.pw_dir, "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
+            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL, start_new_session=True,
+        )
     try:
         async for line in proc.stdout:
             event = line.decode("ascii", "ignore").strip()

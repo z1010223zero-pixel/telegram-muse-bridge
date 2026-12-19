@@ -48,6 +48,7 @@ py-modules = [
     "muse_web_bridge",
     "muse_web_control",
     "muse_web_wake",
+    "profile_transport",
     "runtime_lease",
     "tg_api",
     "tg_muse_ondemand_gateway",

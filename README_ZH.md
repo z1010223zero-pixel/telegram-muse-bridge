@@ -271,3 +271,7 @@ PYTHONPATH=gadget-gateway python3 gadget-gateway/tests/test_socket_io.py        
 ## License
 
 MIT — 详见 [LICENSE](LICENSE)。
+
+## 双渠道运维
+
+参见[非 root 服务配置生成、历史断档复核与部署回滚](docs/isolated-operations.md)。隔离模式需要单独生成和审核服务单元，升级源码不会自动切换生产用户。
