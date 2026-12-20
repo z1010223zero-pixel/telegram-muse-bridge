@@ -171,7 +171,7 @@ Mode 1 完整文档见 [`docs/MODE1_IN_VM_GUIDE.md`](docs/MODE1_IN_VM_GUIDE.md)�
 | `/status` | 否 | 查看唤醒/休眠状态、当前会话与空闲休眠倒计时 |
 | `/sleep` | 否 | 立即休眠断开连接（有运行中任务或待处理原生审批时自动拦截） |
 | `/ping` | 否 | 延迟测速：检测 Telegram API 与 Muse 连接往返延迟、当前模式与网关运行时长（不会唤醒休眠 VM） |
-| `/keepawake [on\|off\|default]` | 开启时 | 常驻在线模式：保持预热不自动休眠*（若叠加 `web_wake_profile`，云端挂起时会自动拉起 Chromium 重新唤醒，请注意云端配额与资源开销）* |
+| `/keepawake [daemon\|on\|off\|default]` | `on` 时主动唤醒；`daemon` 仅保活进程 | 常驻模式：`daemon`（推荐）仅保持 `musegadget` 被动运行，云端 VM 主动醒来后 ≤60s 自动上线，不后台拉起 Web Wake/Chromium，且带连续 401/配对失效自动熔断停机保护；`on` 会主动预热*（若叠加 `web_wake_profile`，云端挂起时会自动拉起 Chromium 重新唤醒，请注意云端配额与资源开销）* |
 | `/new` | 否 | 新建一个隔离侧会话（`UUIDv5`） |
 | `/main` | 否 | 切回 Muse 主对话 |
 | `/sessions` | 否 | 列出侧会话（`/use <序号>` 切换，`/rename <序号> <名称>` 命名） |

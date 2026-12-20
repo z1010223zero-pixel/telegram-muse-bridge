@@ -29,6 +29,7 @@ import logging
 import os
 import re
 import secrets
+import shutil
 import signal
 import ssl
 import stat
@@ -229,7 +230,66 @@ ON_RECORD_MAX_CONCURRENT = 4      # max concurrent on_record hook subprocesses
 ON_RECORD_MAX_PENDING = 64        # upper bound on queued/running background hook tasks
 KEEP_AWAKE_RETRY_BASE_SEC = 30.0   # first retry delay after a failed always-on prewarm
 KEEP_AWAKE_RETRY_MAX_SEC = 600.0   # cap for the exponential prewarm backoff
+KEEP_AWAKE_OFF = "off"
+KEEP_AWAKE_DAEMON = "daemon"
+KEEP_AWAKE_ALWAYS = "always"
+DAEMON_AUTH_CHECK_INTERVAL_SEC = 30.0
+DAEMON_AUTH_REJECT_THRESHOLD = 3
+_SAFE_SYSTEMD_UNIT_RE = re.compile(r"^[A-Za-z0-9@_.:-]+$")
 DEFAULT_MAX_CLOUD_MEDIA_PER_TURN = 6  # cap automatic cloud media fetches per turn
+
+
+def _parse_keep_awake_mode(raw: Any, label: str) -> str:
+    if isinstance(raw, bool):
+        return KEEP_AWAKE_ALWAYS if raw else KEEP_AWAKE_OFF
+    if isinstance(raw, str) and raw == KEEP_AWAKE_DAEMON:
+        return KEEP_AWAKE_DAEMON
+    raise ValueError(f"{label}: keep_awake must be a boolean or 'daemon'")
+
+
+def classify_daemon_auth_logs(
+    log_text: str,
+    *,
+    auth_reject_threshold: int = DAEMON_AUTH_REJECT_THRESHOLD,
+) -> tuple[bool, str]:
+    """Classify recent ``musegadget`` journal output for auth-rejection circuit breaking.
+
+    Counts one rejection per failed attempt (never double-counting ``HTTP 401`` paired
+    with ``session ended: auth_rejected``), resets on healthy registration/handshake
+    markers, and trips immediately on revoked/missing pairing.
+    """
+    threshold = max(1, int(auth_reject_threshold))
+    consecutive = 0
+    last_reason = ""
+    for raw_line in (log_text or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if "registered with the Muse" in line or "Noise session established" in line:
+            consecutive = 0
+            last_reason = ""
+            continue
+        if (
+            "pairing revoked" in line
+            or "pairing removed" in line
+            or "not paired; run" in line
+        ):
+            return True, "pairing_revoked"
+        if "session ended: auth_rejected" in line:
+            last_reason = "auth_rejected"
+            consecutive += 1
+        elif "session ended: forbidden" in line:
+            last_reason = "forbidden"
+            consecutive += 1
+        elif "token refresh rejected" in line:
+            last_reason = "token_refresh_rejected"
+            consecutive += 1
+        elif "device token rejected by the API" in line:
+            last_reason = "device_token_rejected"
+            consecutive += 1
+    if consecutive >= threshold:
+        return True, f"{last_reason} ({consecutive}x)"
+    return False, ""
 
 
 @dataclass
@@ -241,9 +301,13 @@ class AccountConfig:
     idle_timeout_sec: int = 600
     wake_timeout_sec: int = DEFAULT_WAKE_TIMEOUT_SEC
     reply_timeout_sec: int = 300
-    # Always-on mode: never auto-sleep and proactively keep the Muse connection warm,
-    # so replies start instantly instead of waiting for a cold start.
+    # Keep-awake mode:
+    # - "off" / False: on-demand start, idle-stop after idle_timeout_sec.
+    # - "daemon": keep musegadget running passively so cloud-woken VMs auto-connect,
+    #   without background ensure_awake()/Web Wake Chrome launches.
+    # - "always" / True: keep musegadget running and proactively prewarm via ensure_awake().
     keep_awake: bool = False
+    keep_awake_mode: str = ""
     use_side_chat: bool = False
     notify_on_wake: bool = True
     parse_mode: str = "HTML"
@@ -269,6 +333,16 @@ class AccountConfig:
     enable_streaming_replies: bool | None = None
     stream_edit_interval_sec: float | None = None
     stt: Any = None
+
+    def __post_init__(self) -> None:
+        if not self.keep_awake_mode:
+            self.keep_awake_mode = KEEP_AWAKE_ALWAYS if self.keep_awake else KEEP_AWAKE_OFF
+        elif self.keep_awake_mode == KEEP_AWAKE_ALWAYS:
+            self.keep_awake = True
+        elif self.keep_awake_mode not in (KEEP_AWAKE_OFF, KEEP_AWAKE_DAEMON):
+            raise ValueError(
+                f"Account {self.name}: invalid keep_awake_mode {self.keep_awake_mode!r}"
+            )
 
     def get_start_cmd(self) -> list[str]:
         return self.start_cmd or ["systemctl", "start", self.systemd_unit]
@@ -617,9 +691,15 @@ def load_config(path: str | Path, *, check_permissions: bool = True) -> GatewayC
         item_enable_streaming = item.get("enable_streaming_replies")
         item_stream_interval = item.get("stream_edit_interval_sec")
         item_stt = _parse_stt_config(item["stt"]) if "stt" in item and item["stt"] is not None else None
-        item_keep_awake = item.get("keep_awake", defaults.get("keep_awake", False))
-        if not isinstance(item_keep_awake, bool):
-            raise ValueError(f"Account {name}: keep_awake must be a boolean")
+        default_keep_awake_mode = _parse_keep_awake_mode(
+            defaults.get("keep_awake", False), "defaults"
+        )
+        if "keep_awake" in item:
+            item_keep_awake_mode = _parse_keep_awake_mode(
+                item["keep_awake"], f"Account {name}"
+            )
+        else:
+            item_keep_awake_mode = default_keep_awake_mode
         accounts.append(
             AccountConfig(
                 name=name,
@@ -645,7 +725,8 @@ def load_config(path: str | Path, *, check_permissions: bool = True) -> GatewayC
                 use_side_chat=bool(
                     item.get("use_side_chat", defaults.get("use_side_chat", False))
                 ),
-                keep_awake=item_keep_awake,
+                keep_awake=(item_keep_awake_mode == KEEP_AWAKE_ALWAYS),
+                keep_awake_mode=item_keep_awake_mode,
                 notify_on_wake=bool(
                     item.get("notify_on_wake", defaults.get("notify_on_wake", True))
                 ),
@@ -897,20 +978,35 @@ class AccountRuntime:
 
     web_alert_at: float = 0
 
-    # Always-on state. ``keep_awake_override`` is set by /keepawake at runtime and
-    # wins over ``cfg.keep_awake`` until the gateway restarts.
-    keep_awake_override: bool | None = None
+    # Keep-awake state. ``keep_awake_override`` is set by /keepawake at runtime and
+    # wins over ``cfg.keep_awake_mode`` until the gateway restarts.
+    keep_awake_override: bool | str | None = None
     keep_awake_holder: str | None = None
     keep_awake_task: "asyncio.Task[Any] | None" = None
     keep_awake_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     keep_awake_failures: int = 0
     keep_awake_retry_at: float = 0.0
+    daemon_circuit_tripped: bool = False
+    daemon_circuit_reason: str = ""
+    daemon_monitor_since_wall: float = field(default_factory=time.time)
+    daemon_auth_check_at: float = 0.0
+
+    @property
+    def keep_awake_mode(self) -> str:
+        if self.daemon_circuit_tripped:
+            return KEEP_AWAKE_OFF
+        ov = self.keep_awake_override
+        if ov is None:
+            return self.cfg.keep_awake_mode
+        if ov is True or ov == KEEP_AWAKE_ALWAYS:
+            return KEEP_AWAKE_ALWAYS
+        if ov == KEEP_AWAKE_DAEMON:
+            return KEEP_AWAKE_DAEMON
+        return KEEP_AWAKE_OFF
 
     @property
     def keep_awake(self) -> bool:
-        if self.keep_awake_override is not None:
-            return self.keep_awake_override
-        return bool(self.cfg.keep_awake)
+        return self.keep_awake_mode != KEEP_AWAKE_OFF
 
     async def _web_fallback(self, cookie_file: str | None) -> None:
         self.web_waking = True
@@ -1765,22 +1861,129 @@ class Gateway(ApprovalCards):
             float(self.cfg.watchdog_interval_sec) * 3.0,
         )
 
-    async def _maintain_keep_awake(self, rt: AccountRuntime) -> None:
-        """Hold the cross-channel keep_awake lease and keep the Muse connection warm.
+    async def _read_unit_recent_logs(self, rt: AccountRuntime, *, since_wall: float) -> str:
+        """Read bounded recent journalctl lines for a systemd-managed musegadget unit."""
+        if (
+            rt.cfg.start_cmd is not None
+            or not _SAFE_SYSTEMD_UNIT_RE.fullmatch(rt.cfg.systemd_unit)
+            or shutil.which("journalctl") is None
+        ):
+            return ""
+        proc = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "journalctl",
+                "--no-pager",
+                "--output=cat",
+                "-u",
+                rt.cfg.systemd_unit,
+                "--since",
+                f"@{int(max(0, since_wall))}",
+                "-n",
+                "80",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            assert proc.stdout is not None
+            buf = bytearray()
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + 5.0
+            while len(buf) < 65536:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise asyncio.TimeoutError
+                chunk = await asyncio.wait_for(
+                    proc.stdout.read(min(8192, 65536 - len(buf))),
+                    timeout=remaining,
+                )
+                if not chunk:
+                    break
+                buf.extend(chunk)
+            await asyncio.wait_for(proc.wait(), timeout=2.0)
+            if proc.returncode != 0:
+                return ""
+            return buf.decode("utf-8", "replace")
+        except Exception:
+            return ""
+        finally:
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=1.0)
+                except Exception:
+                    pass
 
-        Called from the idle watchdog on every tick. The lease is what stops the
-        WeChat bridge (and any other process sharing the ledger) from sleeping the
-        unit; the prewarm task is what removes the cold-start delay for the next
-        message. Failed prewarms back off exponentially so a suspended VM that
-        needs a manual login is not hammered.
+    async def _trip_daemon_circuit_breaker_locked(
+        self, rt: AccountRuntime, reason: str
+    ) -> None:
+        """Trip the auth circuit breaker, release lease FIRST, stop unit, and alert admin."""
+        rt.daemon_circuit_tripped = True
+        rt.daemon_circuit_reason = reason
+        # Release LEASE_KEEP_AWAKE before sleep_now() so our own lease never blocks stopping.
+        await self._release_keep_awake_locked(rt)
+        try:
+            await rt.sleep_now(reason=f"auth circuit breaker: {reason}")
+        except Exception:
+            log.warning("[%s] circuit breaker failed to stop unit", rt.cfg.name, exc_info=True)
+        log.error(
+            "[%s] keep_awake auth circuit breaker TRIPPED (%s); stopped %s and paused keep_awake",
+            rt.cfg.name,
+            reason,
+            rt.cfg.systemd_unit,
+        )
+        admin_id = self._admin_chat_id_for(rt)
+        if admin_id is not None and rt.tg is not None:
+            try:
+                await rt.tg.send_message(
+                    admin_id,
+                    f"🛑 Muse「{rt.cfg.name}」触发鉴权异常熔断（{reason}）。\n"
+                    f"已自动停止 {rt.cfg.systemd_unit} 并暂停常驻模式，避免继续重试触发风控。\n"
+                    "请检查账号登录/配对状态，确认恢复后再发送 /keepawake daemon 或 /keepawake default 重新启用。",
+                )
+            except Exception:
+                log.warning("[%s] failed to send circuit breaker admin alert", rt.cfg.name)
+
+    async def _maintain_keep_awake(self, rt: AccountRuntime) -> None:
+        """Hold the cross-channel keep_awake lease and maintain the selected mode.
+
+        - ``daemon``: keep the ``musegadget`` unit running passively so cloud-woken VMs
+          auto-connect without calling ``ensure_awake()`` or Web Wake Chromium.
+        - ``always``: hold the lease and proactively prewarm via ``ensure_awake()``.
+        Both modes run a bounded auth-rejection circuit breaker on running-but-not-ready
+        units so revoked/401 accounts never spin retrying forever.
         """
         async with rt.keep_awake_lock:
             lease_store = rt.lease_store or self.lease_store
-            if not rt.keep_awake:
+            mode = rt.keep_awake_mode
+            if mode == KEEP_AWAKE_OFF:
                 await self._release_keep_awake_locked(rt)
                 rt.keep_awake_failures = 0
                 rt.keep_awake_retry_at = 0.0
                 return
+
+            now_mono = time.monotonic()
+            if now_mono >= rt.daemon_auth_check_at:
+                rt.daemon_auth_check_at = now_mono + DAEMON_AUTH_CHECK_INTERVAL_SEC
+                try:
+                    active = await rt.is_service_active()
+                except Exception:
+                    active = False
+                if active:
+                    try:
+                        ready, _ = await rt.sock.probe_ready()
+                    except Exception:
+                        ready = False
+                    if not ready:
+                        since_wall = max(rt.daemon_monitor_since_wall, time.time() - 600.0)
+                        logs = await self._read_unit_recent_logs(rt, since_wall=since_wall)
+                        tripped, reason = classify_daemon_auth_logs(logs)
+                        if tripped:
+                            await self._trip_daemon_circuit_breaker_locked(rt, reason)
+                            return
+
             ttl_sec = self._keep_awake_lease_ttl_sec()
             if lease_store is not None:
                 held = False
@@ -1805,7 +2008,7 @@ class Gateway(ApprovalCards):
                             holder_id=rt.keep_awake_holder or uuid.uuid4().hex,
                             channel=rt.channel,
                             ttl_sec=ttl_sec,
-                            metadata={"source": "keep_awake"},
+                            metadata={"source": "keep_awake", "mode": mode},
                         )
                     except Exception:
                         log.warning("[%s] keep_awake lease acquire failed", rt.cfg.name, exc_info=True)
@@ -1816,7 +2019,80 @@ class Gateway(ApprovalCards):
                 return
             if time.monotonic() < rt.keep_awake_retry_at:
                 return
-            rt.keep_awake_task = asyncio.create_task(self._keep_awake_prewarm(rt))
+            if mode == KEEP_AWAKE_DAEMON:
+                rt.keep_awake_task = asyncio.create_task(self._keep_awake_daemon_ensure(rt))
+            else:
+                rt.keep_awake_task = asyncio.create_task(self._keep_awake_prewarm(rt))
+
+    async def _keep_awake_daemon_ensure(self, rt: AccountRuntime) -> None:
+        """Keep ``musegadget`` running passively without ever invoking ``ensure_awake()``."""
+        try:
+            active = await rt.is_service_active()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            rt.keep_awake_failures += 1
+            delay = min(
+                KEEP_AWAKE_RETRY_MAX_SEC,
+                KEEP_AWAKE_RETRY_BASE_SEC * (2 ** (rt.keep_awake_failures - 1)),
+            )
+            rt.keep_awake_retry_at = time.monotonic() + delay
+            log.warning(
+                "[%s] keep_awake=daemon status probe failed (%s); retry in %ds",
+                rt.cfg.name,
+                type(exc).__name__,
+                int(delay),
+            )
+            return
+        if active:
+            try:
+                ready, name = await rt.sock.probe_ready()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                ready, name = False, None
+            rt.awake = ready
+            if ready and name:
+                rt.muse_name = name
+            if (
+                ready
+                and rt.hub is not None
+                and (self._native_approvals_enabled(rt) or self._native_approval_notices_enabled(rt))
+            ):
+                try:
+                    rt.hub.get(None)
+                except Exception:
+                    log.debug("[%s] keep_awake=daemon hub attach failed", rt.cfg.name, exc_info=True)
+            rt.keep_awake_failures = 0
+            rt.keep_awake_retry_at = 0.0
+            return
+        try:
+            rc, _, err = await rt._run_cmd(rt.cfg.get_start_cmd(), timeout=20.0)
+            if rc != 0:
+                raise RuntimeError(f"start_cmd rc={rc}: {err}")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            rt.keep_awake_failures += 1
+            delay = min(
+                KEEP_AWAKE_RETRY_MAX_SEC,
+                KEEP_AWAKE_RETRY_BASE_SEC * (2 ** (rt.keep_awake_failures - 1)),
+            )
+            rt.keep_awake_retry_at = time.monotonic() + delay
+            log.warning(
+                "[%s] keep_awake=daemon start failed (%s); retry in %ds",
+                rt.cfg.name,
+                exc,
+                int(delay),
+            )
+            return
+        rt.keep_awake_failures = 0
+        rt.keep_awake_retry_at = 0.0
+        log.info(
+            "[%s] keep_awake=daemon: started %s (passive mode, no Web Wake)",
+            rt.cfg.name,
+            rt.cfg.systemd_unit,
+        )
 
     async def _keep_awake_prewarm(self, rt: AccountRuntime) -> None:
         try:
@@ -1900,10 +2176,22 @@ class Gateway(ApprovalCards):
             t1 = time.monotonic()
             ready, name = await rt.sock.probe_ready()
             ms = int((time.monotonic() - t1) * 1000)
-            muse_line = f"✅ {ms} ms ({name or rt.cfg.name})" if ready else f"🟡 服务运行中，尚未就绪（{ms} ms）"
+            if ready:
+                muse_line = f"✅ {ms} ms ({name or rt.cfg.name})"
+            elif rt.keep_awake_mode == KEEP_AWAKE_DAEMON:
+                muse_line = f"🟡 被动常驻中（等待云端 VM 唤醒或发消息唤醒，{ms} ms）"
+            else:
+                muse_line = f"🟡 服务运行中，尚未就绪（{ms} ms）"
         else:
             muse_line = "💤 已休眠（发消息自动唤醒）"
-        mode = "⚡ 常驻在线" if rt.keep_awake else f"按需唤醒（空闲 {rt.cfg.idle_timeout_sec}s 休眠）"
+        if rt.daemon_circuit_tripped:
+            mode = f"🛑 熔断暂停（{rt.daemon_circuit_reason}）"
+        elif rt.keep_awake_mode == KEEP_AWAKE_DAEMON:
+            mode = "🔌 被动常驻（仅保持 musegadget 运行，不主动唤醒云端 VM）"
+        elif rt.keep_awake_mode == KEEP_AWAKE_ALWAYS:
+            mode = "⚡ 常驻在线（主动预热）"
+        else:
+            mode = f"按需唤醒（空闲 {rt.cfg.idle_timeout_sec}s 休眠）"
         return (
             f"🏓 Pong · {rt.cfg.name}\n"
             f"Telegram API：{tg_line}\n"
@@ -1925,7 +2213,7 @@ class Gateway(ApprovalCards):
             {"command": "new", "description": "新建一个隔离侧会话"},
             {"command": "rename", "description": "给指定侧会话重命名"},
             {"command": "main", "description": "切回 Muse 主对话"},
-            {"command": "keepawake", "description": "常驻在线模式：on / off / default"},
+            {"command": "keepawake", "description": "常驻模式：daemon / on / off / default"},
         ]
         if self._native_approvals_enabled(rt) or self._native_approval_notices_enabled(rt):
             commands.append(
@@ -1948,7 +2236,7 @@ class Gateway(ApprovalCards):
             "use": "/use <序号> — 切换到指定侧会话（0 = 主对话）",
             "rename": "/rename <序号> <名称> — 给侧会话起名",
             "watch": "/watch [秒数] — 低帧率原地实时预览云端浏览器（默认30秒）",
-            "keepawake": "/keepawake [on|off|default] — 常驻在线：不自动休眠，消息秒回",
+            "keepawake": "/keepawake [daemon|on|off|default] — 常驻模式（daemon=被动等 VM 醒，推荐；on=主动预热）",
         }
         cmd_lines = [
             usage_overrides.get(c["command"], f"/{c['command']} — {c['description']}")
@@ -3628,20 +3916,33 @@ class Gateway(ApprovalCards):
             active = await rt.is_service_active()
             ready, name = await rt.sock.probe_ready() if active else (False, None)
             sid = rt.resolve_session_id(chat_id, thread_id) or "main (主对话)"
-            if ready and rt.keep_awake:
+            if rt.daemon_circuit_tripped:
+                status_line = f"🛑 已熔断暂停（{rt.daemon_circuit_reason}），检查登录/配对后发送 /keepawake daemon 或 /keepawake default 恢复"
+                idle_desc = f"熔断暂停（默认 {rt.cfg.idle_timeout_sec}s 休眠）"
+            elif ready and rt.keep_awake_mode == KEEP_AWAKE_DAEMON:
+                status_line = f"🟢 在线 ({name or rt.cfg.name})，被动常驻模式（仅保持 musegadget 运行，不主动唤醒云端 VM）"
+                idle_desc = "关闭（被动常驻）"
+            elif ready and rt.keep_awake:
                 status_line = f"🟢 在线 ({name or rt.cfg.name})，常驻在线模式（不会自动休眠）"
+                idle_desc = "关闭（常驻在线）"
             elif ready:
                 idle_left = max(0, int(rt.cfg.idle_timeout_sec - (time.monotonic() - rt.last_active_at)))
                 status_line = f"🟢 在线 ({name or rt.cfg.name})，空闲约 {idle_left}s 后自动休眠"
+                idle_desc = f"{rt.cfg.idle_timeout_sec}s"
+            elif active and rt.keep_awake_mode == KEEP_AWAKE_DAEMON:
+                status_line = "🟡 被动常驻中（等待云端 VM 唤醒或发消息唤醒）"
+                idle_desc = "关闭（被动常驻）"
             elif active:
                 status_line = "🟡 服务已启动，正在连接 Muse..."
+                idle_desc = f"{rt.cfg.idle_timeout_sec}s"
             else:
                 status_line = "💤 已休眠（未连接 Muse，发消息自动唤醒）"
+                idle_desc = f"{rt.cfg.idle_timeout_sec}s"
             text = (
                 f"账号：{rt.cfg.name}\n"
                 f"状态：{status_line}\n"
                 f"当前会话：{sid}\n"
-                f"空闲休眠：{'关闭（常驻在线）' if rt.keep_awake else f'{rt.cfg.idle_timeout_sec}s'}"
+                f"空闲休眠：{idle_desc}"
             )
             await rt.tg.send_message(chat_id, text, reply_to_message_id=reply_to, thread_id=thread_id)
             return True
@@ -3673,7 +3974,9 @@ class Gateway(ApprovalCards):
         if base_cmd == "/keepawake":
             parts = cmd.split()
             arg = parts[1].strip().lower() if len(parts) > 1 else ""
-            if arg in ("on", "1", "true", "yes"):
+            if arg in ("daemon", "passive"):
+                rt.keep_awake_override = KEEP_AWAKE_DAEMON
+            elif arg in ("on", "always", "1", "true", "yes"):
                 rt.keep_awake_override = True
             elif arg in ("off", "0", "false", "no"):
                 rt.keep_awake_override = False
@@ -3682,17 +3985,32 @@ class Gateway(ApprovalCards):
             elif arg:
                 await rt.tg.send_message(
                     chat_id,
-                    "用法：/keepawake [on|off|default]",
+                    "用法：/keepawake [daemon|on|off|default]",
                     reply_to_message_id=reply_to,
                     thread_id=thread_id,
                 )
                 return True
             if arg:
+                rt.daemon_circuit_tripped = False
+                rt.daemon_circuit_reason = ""
+                rt.daemon_monitor_since_wall = time.time()
+                rt.daemon_auth_check_at = 0.0
                 rt.keep_awake_retry_at = 0.0
                 rt.keep_awake_failures = 0
                 await self._maintain_keep_awake(rt)
             source = "运行时覆盖" if rt.keep_awake_override is not None else "配置文件 keep_awake"
-            if rt.keep_awake:
+            if rt.daemon_circuit_tripped:
+                reply = (
+                    f"🛑 常驻模式已因鉴权异常熔断暂停（{rt.daemon_circuit_reason}，来源：{source}）。\n"
+                    "请检查账号登录/配对状态，确认恢复后再发送 /keepawake daemon 或 /keepawake default 重新启用。"
+                )
+            elif rt.keep_awake_mode == KEEP_AWAKE_DAEMON:
+                reply = (
+                    f"🔌 被动常驻模式：开启（来源：{source}）\n"
+                    "仅保持 musegadget 运行，不后台主动唤醒云端 VM / 不拉起 Chromium；"
+                    "云端 VM 主动醒来后 ≤60s 自动上线，并带连续鉴权失败熔断保护。"
+                )
+            elif rt.keep_awake_mode == KEEP_AWAKE_ALWAYS:
                 reply = (
                     f"⚡ 常驻在线模式：开启（来源：{source}）\n"
                     "Muse 连接保持预热，不会自动休眠，消息无需等待冷启动。"
@@ -3701,6 +4019,7 @@ class Gateway(ApprovalCards):
                     reply += (
                         "\n⚠️ 注意：当前账号已启用 Web Wake；当云端 VM 被 Meta 挂起时，"
                         "常驻在线会自动拉起 Chromium 重新唤醒云端 VM，会持续消耗云端配额与本机资源。"
+                        "如需低风险常驻，建议改用 /keepawake daemon。"
                     )
             else:
                 reply = (
@@ -5699,7 +6018,13 @@ class Gateway(ApprovalCards):
                 if rt.awake and self._native_approvals_enabled(rt):
                     rt.hub.get(None)
             for rt in self.runtimes:
-                if rt.keep_awake:
+                if rt.keep_awake_mode == KEEP_AWAKE_DAEMON:
+                    log.info("[%s] keep_awake=daemon enabled: keeping %s running passively (no Web Wake)", rt.cfg.name, rt.cfg.systemd_unit)
+                    try:
+                        await self._maintain_keep_awake(rt)
+                    except Exception:
+                        log.warning("[%s] keep_awake=daemon startup check failed", rt.cfg.name, exc_info=True)
+                elif rt.keep_awake:
                     log.info("[%s] keep_awake enabled: prewarming Muse connection on startup", rt.cfg.name)
                     try:
                         await self._maintain_keep_awake(rt)

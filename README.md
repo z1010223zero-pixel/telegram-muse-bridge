@@ -173,7 +173,7 @@ See [`docs/MODE1_IN_VM_GUIDE.md`](docs/MODE1_IN_VM_GUIDE.md) for the complete Mo
 | `/status` | No | Show awake/sleeping state, active session, and idle sleep countdown |
 | `/sleep` | No | Immediately disconnect `musegadget` (blocked safely if a turn or native approval is pending) |
 | `/ping` | No | Latency check: Telegram API round-trip, Muse socket round-trip (only if already running), mode and gateway uptime |
-| `/keepawake [on\|off\|default]` | On enable | Always-on mode: keep the Muse connection prewarmed and never auto-sleep (note: when combined with `web_wake_profile`, suspended cloud VMs are periodically woken via Chromium) |
+| `/keepawake [daemon\|on\|off\|default]` | On `on` / keeps unit running on `daemon` | Keep-awake mode: `daemon` (recommended) keeps `musegadget` running passively so cloud-woken VMs auto-connect within ≤60s without background Web Wake/Chromium, with an automatic auth-rejection/pairing-revoked circuit breaker; `on` proactively prewarms via `ensure_awake()` (note: with `web_wake_profile`, suspended cloud VMs are periodically woken via Chromium) |
 | `/new` | No | Create a fresh isolated Side Chat (`UUIDv5`) |
 | `/main` | No | Switch back to Muse main chat |
 | `/sessions` | No | List tracked side chats (`/use <n>` to switch, `/rename <n> <name>` to label) |

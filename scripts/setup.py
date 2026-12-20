@@ -220,9 +220,11 @@ def build_tg_config(
     web_wake_vm_sha256: str = "",
     web_wake_admin_id: int | None = None,
     web_control_python: str | None = None,
-    keep_awake: bool = False,
+    keep_awake: bool | str = False,
 ) -> dict[str, Any]:
     """Build a schema-valid Telegram gateway config dict preserving fail-closed defaults."""
+    if not isinstance(keep_awake, bool) and keep_awake != "daemon":
+        raise ValueError("keep_awake must be a boolean or 'daemon'")
     acct = validate_account_identifier(account_name, "account")
     token = str(bot_token or "").strip()
     if not token or any(ch in token for ch in ("\r", "\n", "\x00")):
@@ -271,7 +273,7 @@ def build_tg_config(
         },
         "defaults": {
             "idle_timeout_sec": 600,
-            "keep_awake": bool(keep_awake),
+            "keep_awake": keep_awake,
             "wake_timeout_sec": 600,
             "reply_timeout_sec": 300,
             "use_side_chat": eff_use_side_chat,

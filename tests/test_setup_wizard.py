@@ -335,6 +335,12 @@ class SetupWizardSecurityAndValidationTests(unittest.TestCase):
         base = dict(account_name="demo", bot_token=_FAKE_TOKEN, allowed_user_ids=[123456789])
         self.assertFalse(setup_wizard.build_tg_config(**base)["defaults"]["keep_awake"])
         self.assertTrue(setup_wizard.build_tg_config(**base, keep_awake=True)["defaults"]["keep_awake"])
+        self.assertEqual(
+            setup_wizard.build_tg_config(**base, keep_awake="daemon")["defaults"]["keep_awake"],
+            "daemon",
+        )
+        with self.assertRaises(ValueError):
+            setup_wizard.build_tg_config(**base, keep_awake="invalid")
         with tempfile.TemporaryDirectory() as td:
             cfg_path = Path(td) / "config.json"
             cfg_path.write_text(
@@ -342,6 +348,15 @@ class SetupWizardSecurityAndValidationTests(unittest.TestCase):
             )
             loaded = tg_gw.load_config(cfg_path, check_permissions=False)
             self.assertTrue(loaded.accounts[0].keep_awake)
+            self.assertEqual(loaded.accounts[0].keep_awake_mode, "always")
+
+            cfg_path.write_text(
+                json.dumps(setup_wizard.build_tg_config(**base, keep_awake="daemon")),
+                encoding="utf-8",
+            )
+            loaded_daemon = tg_gw.load_config(cfg_path, check_permissions=False)
+            self.assertFalse(loaded_daemon.accounts[0].keep_awake)
+            self.assertEqual(loaded_daemon.accounts[0].keep_awake_mode, "daemon")
 
     def test_plaintext_bot_token_cli_flag_not_accepted(self) -> None:
         parser = setup_wizard.build_arg_parser()
