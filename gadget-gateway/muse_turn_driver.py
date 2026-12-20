@@ -993,15 +993,63 @@ class TurnDriver:
         attachments = getattr(self.view, "media_attachments", None)
         if not attachments:
             return
-        publish_media = getattr(self.notifier, "publish_cloud_media", None)
+        pending: list[tuple[str, Any]] = []
         for media_id, att in list(attachments.items()):
-            if self._is_cancel_requested():
-                break
             if media_id in self._delivered:
                 continue
             if self.store.was_delivered(self.account, media_id, channel=self.channel):
                 self._delivered.add(media_id)
                 continue
+            pending.append((media_id, att))
+        if not pending:
+            return
+
+        def _record_delivered(media_id: str, att: Any) -> None:
+            self.store.note_delivered(
+                self.account, media_id, self.turn_id, channel=self.channel
+            )
+            self._first_published = True
+            self._delivered.add(media_id)
+            self.store.event(
+                self.turn_id,
+                "delivered_media",
+                {
+                    "id": media_id,
+                    "kind": att.kind,
+                    "filename": att.filename,
+                    "bytes": att.byte_len,
+                    "final": final,
+                },
+            )
+
+        publish_media_batch = getattr(self.notifier, "publish_cloud_media_batch", None)
+        if len(pending) > 1 and callable(publish_media_batch):
+            if self._is_cancel_requested():
+                return
+            try:
+                await publish_media_batch(
+                    pending,
+                    on_delivered=_record_delivered,
+                    is_cancelled=self._is_cancel_requested,
+                )
+            except Exception as exc:
+                self.store.event(
+                    self.turn_id,
+                    "deliver_media_batch_failed",
+                    {"count": len(pending), "error": type(exc).__name__},
+                )
+                log.warning(
+                    "[%s] could not deliver media batch (%d items): %s",
+                    self.account,
+                    len(pending),
+                    type(exc).__name__,
+                )
+            return
+
+        publish_media = getattr(self.notifier, "publish_cloud_media", None)
+        for media_id, att in pending:
+            if self._is_cancel_requested():
+                break
             try:
                 if callable(publish_media):
                     delivered = await publish_media(att)
@@ -1028,22 +1076,7 @@ class TurnDriver:
                     type(exc).__name__,
                 )
                 continue
-            self.store.note_delivered(
-                self.account, media_id, self.turn_id, channel=self.channel
-            )
-            self._first_published = True
-            self._delivered.add(media_id)
-            self.store.event(
-                self.turn_id,
-                "delivered_media",
-                {
-                    "id": media_id,
-                    "kind": att.kind,
-                    "filename": att.filename,
-                    "bytes": att.byte_len,
-                    "final": final,
-                },
-            )
+            _record_delivered(media_id, att)
 
     async def _maybe_stream_draft(self, now: float) -> None:
         """Best-effort incremental streaming for in-progress reply text.

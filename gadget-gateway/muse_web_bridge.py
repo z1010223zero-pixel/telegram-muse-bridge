@@ -870,3 +870,310 @@ async def _fetch_workspace_file_once(
                     await asyncio.wait_for(asyncio.shield(proc.wait()), timeout=2.0)
                 except (asyncio.TimeoutError, asyncio.CancelledError):
                     pass
+
+
+async def fetch_workspace_files(
+    account: str,
+    user: str,
+    expected_sha256: str,
+    sandbox_paths: list[str] | tuple[str, ...],
+    *,
+    on_file: Any,
+    max_bytes: int = DEFAULT_WORKSPACE_FILE_MAX_BYTES,
+    per_file_timeout_sec: float = 120.0,
+    worker_python: str | None = None,
+    extra_pythonpath: str | None = None,
+    busy_retries: int = 3,
+    is_cancelled: Any = None,
+) -> dict[str, Any]:
+    """Fetch a batch of ``sandbox://workspace/...`` files using ONE worker & Chrome session.
+
+    Invokes ``await on_file(orig_idx, data, meta)`` immediately as each framed record
+    arrives and discards ``data`` before reading the next record, keeping memory bounded
+    to a single file. Retries ``profile_busy`` only when reported before any file in
+    the batch has been delivered.
+    """
+    valid_entries: list[tuple[int, str]] = []
+    invalid_indices: list[int] = []
+    for orig_idx, raw_path in enumerate(sandbox_paths):
+        try:
+            norm_path, _http_path, _filename = validate_workspace_sandbox_path(raw_path)
+            valid_entries.append((orig_idx, norm_path))
+        except ValueError:
+            invalid_indices.append(orig_idx)
+
+    delivered = 0
+    failed = 0
+    for inv_idx in invalid_indices:
+        if callable(is_cancelled) and is_cancelled():
+            return {"ok": False, "cancelled": True, "delivered": delivered, "failed": failed}
+        await on_file(inv_idx, None, {"ok": False, "code": "invalid_workspace_path"})
+        failed += 1
+
+    if not valid_entries:
+        return {"ok": False, "delivered": delivered, "failed": failed}
+
+    sem = _profile_fetch_semaphore(user)
+    retry_delays = (0.5, 1.5, 3.0)
+    max_attempts = 1 + max(0, min(int(busy_retries), len(retry_delays)))
+
+    for attempt in range(max_attempts):
+        if callable(is_cancelled) and is_cancelled():
+            return {"ok": False, "cancelled": True, "delivered": delivered, "failed": failed}
+        async with sem:
+            res = await _fetch_workspace_files_once(
+                account,
+                user,
+                expected_sha256,
+                valid_entries,
+                on_file=on_file,
+                max_bytes=max_bytes,
+                per_file_timeout_sec=per_file_timeout_sec,
+                worker_python=worker_python,
+                extra_pythonpath=extra_pythonpath,
+                allow_busy_retry=(attempt + 1 < max_attempts),
+                is_cancelled=is_cancelled,
+            )
+        if res.get("retry_busy") and attempt + 1 < max_attempts:
+            await asyncio.sleep(retry_delays[attempt])
+            continue
+        delivered += int(res.get("delivered", 0))
+        failed += int(res.get("failed", 0))
+        out = {
+            "ok": delivered > 0 and not res.get("cancelled"),
+            "delivered": delivered,
+            "failed": failed,
+        }
+        if res.get("cancelled"):
+            out["cancelled"] = True
+        if res.get("session_error"):
+            out["session_error"] = True
+            out["code"] = res.get("code", "unavailable")
+        return out
+
+    return {"ok": False, "delivered": delivered, "failed": failed}
+
+
+async def _fetch_workspace_files_once(
+    account: str,
+    user: str,
+    expected_sha256: str,
+    valid_entries: list[tuple[int, str]],
+    *,
+    on_file: Any,
+    max_bytes: int = DEFAULT_WORKSPACE_FILE_MAX_BYTES,
+    per_file_timeout_sec: float = 120.0,
+    worker_python: str | None = None,
+    extra_pythonpath: str | None = None,
+    allow_busy_retry: bool = False,
+    is_cancelled: Any = None,
+) -> dict[str, Any]:
+    cap = max(1024, min(HARD_WORKSPACE_FILE_MAX_BYTES, int(max_bytes)))
+    uid, gid, home_dir = _validate_worker_identity(user, expected_sha256)
+    script_path = str(_WEB_CONTROL_SCRIPT)
+    env = {
+        "HOME": home_dir,
+        "PATH": "/usr/bin:/bin",
+        "LANG": "C.UTF-8",
+        "PYTHONPATH": _discover_extra_pythonpath(extra_pythonpath),
+    }
+    args = [
+        "fetch-workspace-files",
+        expected_sha256,
+        "--max-bytes",
+        str(cap),
+        *[norm_path for _orig_idx, norm_path in valid_entries],
+    ]
+    import profile_transport
+    if profile_transport.isolated():
+        proc = await profile_transport.launch(user, args, interactive=False)
+    else:
+        proc = await asyncio.create_subprocess_exec(
+            _resolve_worker_python(worker_python),
+            "-s",
+            script_path,
+            *args,
+            user=uid,
+            group=gid,
+            extra_groups=[],
+            umask=0o077,
+            cwd=home_dir,
+            env=env,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            start_new_session=True,
+        )
+
+    delivered = 0
+    failed = 0
+    leftover = bytearray()
+    emitted_count = 0
+
+    async def _fail_remaining(meta: dict[str, Any]) -> None:
+        nonlocal failed, emitted_count
+        while emitted_count < len(valid_entries):
+            if callable(is_cancelled) and is_cancelled():
+                return
+            rem_orig_idx, _ = valid_entries[emitted_count]
+            emitted_count += 1
+            await on_file(rem_orig_idx, None, meta)
+            failed += 1
+
+    try:
+        assert proc.stdout is not None
+        loop = asyncio.get_running_loop()
+
+        while emitted_count < len(valid_entries):
+            if callable(is_cancelled) and is_cancelled():
+                return {
+                    "delivered": delivered,
+                    "failed": failed,
+                    "cancelled": True,
+                    "retry_busy": False,
+                }
+            file_deadline = loop.time() + float(per_file_timeout_sec)
+            header_buf = bytearray(leftover)
+            leftover.clear()
+
+            # 1. Read the single newline-terminated JSON header line
+            while True:
+                nl = header_buf.find(b"\n")
+                if nl >= 0:
+                    raw_header = bytes(header_buf[:nl])
+                    if nl + 1 < len(header_buf):
+                        leftover.extend(header_buf[nl + 1:])
+                    break
+                if len(header_buf) > _MAX_FRAMED_HEADER_BYTES:
+                    await _fail_remaining({"ok": False, "session_error": True, "code": "header_overflow"})
+                    return {"delivered": delivered, "failed": failed, "session_error": True, "code": "header_overflow"}
+                remaining = file_deadline - loop.time()
+                if remaining <= 0:
+                    raise asyncio.TimeoutError
+                chunk = await asyncio.wait_for(proc.stdout.read(65536), timeout=remaining)
+                if not chunk:
+                    raw_header = bytes(header_buf)
+                    break
+                header_buf.extend(chunk)
+
+            text = raw_header.decode("utf-8", "replace").strip()
+            if not text:
+                if emitted_count == 0:
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=5.0)
+                    except asyncio.TimeoutError:
+                        pass
+                    code = f"empty_exit_{proc.returncode}"
+                else:
+                    code = "truncated_batch"
+                err_meta = {"ok": False, "session_error": True, "code": code}
+                await _fail_remaining(err_meta)
+                return {"delivered": delivered, "failed": failed, "session_error": True, "code": code}
+
+            try:
+                meta = json.loads(text)
+            except (ValueError, json.JSONDecodeError):
+                err_meta = {"ok": False, "session_error": True, "code": "malformed_json"}
+                await _fail_remaining(err_meta)
+                return {"delivered": delivered, "failed": failed, "session_error": True, "code": "malformed_json"}
+            if not isinstance(meta, dict):
+                err_meta = {"ok": False, "session_error": True, "code": "invalid_json_type"}
+                await _fail_remaining(err_meta)
+                return {"delivered": delivered, "failed": failed, "session_error": True, "code": "invalid_json_type"}
+
+            if meta.get("session_error") and not meta.get("ok"):
+                code = str(meta.get("code") or "unavailable")
+                if code == "profile_busy" and emitted_count == 0 and allow_busy_retry:
+                    return {"delivered": 0, "failed": 0, "retry_busy": True, "code": code}
+                await _fail_remaining(meta)
+                return {"delivered": delivered, "failed": failed, "session_error": True, "code": code}
+
+            orig_idx, _ = valid_entries[emitted_count]
+            if not meta.get("ok"):
+                emitted_count += 1
+                await on_file(orig_idx, None, meta)
+                failed += 1
+                continue
+
+            raw_len = meta.get("byte_len")
+            if isinstance(raw_len, bool):
+                err_meta = {"ok": False, "session_error": True, "code": "invalid_file_metadata"}
+                await _fail_remaining(err_meta)
+                return {"delivered": delivered, "failed": failed, "session_error": True, "code": "invalid_file_metadata"}
+            try:
+                expected_len = int(raw_len or 0)
+            except (TypeError, ValueError):
+                err_meta = {"ok": False, "session_error": True, "code": "invalid_file_metadata"}
+                await _fail_remaining(err_meta)
+                return {"delivered": delivered, "failed": failed, "session_error": True, "code": "invalid_file_metadata"}
+            expected_digest = str(meta.get("sha256") or "").strip().lower()
+            if expected_len <= 0 or expected_len > cap or not _SHA256_RE.fullmatch(expected_digest):
+                err_meta = {"ok": False, "session_error": True, "code": "invalid_file_metadata"}
+                await _fail_remaining(err_meta)
+                return {"delivered": delivered, "failed": failed, "session_error": True, "code": "invalid_file_metadata"}
+
+            # 2. Consume exact expected_len raw bytes without over-reading the next header
+            take = min(len(leftover), expected_len)
+            body_buf = bytearray(leftover[:take])
+            if take:
+                del leftover[:take]
+            while len(body_buf) < expected_len:
+                remaining = file_deadline - loop.time()
+                if remaining <= 0:
+                    raise asyncio.TimeoutError
+                need = min(65536, expected_len - len(body_buf))
+                chunk = await asyncio.wait_for(proc.stdout.read(need), timeout=remaining)
+                if not chunk:
+                    break
+                body_buf.extend(chunk)
+
+            if len(body_buf) != expected_len:
+                err_meta = {"ok": False, "session_error": True, "code": "truncated_stream"}
+                await _fail_remaining(err_meta)
+                return {"delivered": delivered, "failed": failed, "session_error": True, "code": "truncated_stream"}
+
+            data = bytes(body_buf)
+            del body_buf
+            if hashlib.sha256(data).hexdigest() != expected_digest:
+                del data
+                err_meta = {"ok": False, "session_error": True, "code": "sha256_mismatch"}
+                await _fail_remaining(err_meta)
+                return {"delivered": delivered, "failed": failed, "session_error": True, "code": "sha256_mismatch"}
+
+            emitted_count += 1
+            await on_file(orig_idx, data, meta)
+            del data
+            delivered += 1
+
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=5.0)
+        except asyncio.TimeoutError:
+            pass
+        return {"delivered": delivered, "failed": failed, "retry_busy": False}
+    except asyncio.TimeoutError:
+        log.warning("[%s] Web control batch workspace file fetch timed out", account)
+        await _fail_remaining({"ok": False, "session_error": True, "code": "timeout"})
+        return {"delivered": delivered, "failed": failed, "session_error": True, "code": "timeout"}
+    finally:
+        if proc.returncode is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError, OSError):
+                try:
+                    proc.terminate()
+                except ProcessLookupError:
+                    pass
+            try:
+                await asyncio.wait_for(asyncio.shield(proc.wait()), timeout=5.0)
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
+                try:
+                    await asyncio.wait_for(asyncio.shield(proc.wait()), timeout=2.0)
+                except (asyncio.TimeoutError, asyncio.CancelledError):
+                    pass

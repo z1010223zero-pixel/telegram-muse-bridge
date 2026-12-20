@@ -342,6 +342,92 @@ class WeChatCloudMediaTests(unittest.IsolatedAsyncioTestCase):
         # Target directory mode must remain untouched (0o755, NOT 0o700)
         self.assertEqual(stat.S_IMODE(os.stat(outside).st_mode), 0o755)
 
+    def test_load_wechat_config_validates_max_cloud_media_per_turn(self) -> None:
+        cfg_file = self.root / "batch-cap.json"
+        base = {
+            "turn_db": str(self.root / "turns.sqlite3"),
+            "state_file": str(self.root / "state.json"),
+            "credential_dir": str(self.root / "creds"),
+            "inbox_dir": str(self.root / "inbox"),
+            "accounts": [
+                {
+                    "name": "wx1",
+                    "muse_account": "duoji",
+                    "socket_path": str(self.root / "muse.sock"),
+                    "systemd_unit": "musegadget@duoji.service",
+                }
+            ],
+        }
+        cfg_file.write_text(json.dumps(base), encoding="utf-8")
+        os.chmod(cfg_file, 0o600)
+        self.assertEqual(load_wechat_config(cfg_file).max_cloud_media_per_turn, 6)
+
+        for bad in (0, 25, True):
+            cfg_file.write_text(json.dumps({**base, "max_cloud_media_per_turn": bad}), encoding="utf-8")
+            os.chmod(cfg_file, 0o600)
+            with self.assertRaises(ValueError):
+                load_wechat_config(cfg_file)
+
+    async def test_deliver_cloud_media_batch_cap_overflow_and_pending_refresh(self) -> None:
+        svc = self._make_service(enable_forwarding=True)
+        rt = svc.runtimes["duoji"]
+        assert svc.outbox is not None
+        notifier = WeChatNotifier(
+            svc.outbox, account="duoji", destination="owner-1", turn_id="t-batch"
+        )
+        notifier.publish = AsyncMock(return_value=True)  # type: ignore[method-assign]
+        notifier.publish_video = AsyncMock(return_value=True)  # type: ignore[method-assign]
+        items = [
+            (
+                f"media:mb{i}",
+                MediaAttachment(
+                    media_id=f"media:mb{i}",
+                    kind="video",
+                    sandbox_path=f"sandbox://workspace/shot_{i + 1:02d}.mp4",
+                    filename=f"shot_{i + 1:02d}.mp4",
+                    mime="video/mp4",
+                    byte_len=1024,
+                ),
+            )
+            for i in range(8)
+        ]
+        batch_calls: list[list[str]] = []
+
+        async def _fake_batch(account, user, sha, paths, *, on_file, **kwargs):
+            batch_calls.append(list(paths))
+            for i, p in enumerate(paths):
+                await on_file(i, b"\x00\x00\x00\x18ftypmp42DATA", {"ok": True, "filename": Path(p).name})
+            return {"ok": True, "delivered": len(paths), "failed": 0}
+
+        svc._fetch_workspace_files = _fake_batch
+        delivered: list[str] = []
+        await svc._deliver_cloud_media_batch(
+            rt, notifier, items, on_delivered=lambda mid, _att: delivered.append(mid)
+        )
+        self.assertEqual(len(batch_calls), 1)
+        self.assertEqual(len(batch_calls[0]), 6)
+        self.assertEqual(notifier.publish_video.await_count, 6)
+        notifier.publish.assert_awaited_once()
+        self.assertIn("另有 2 个云端媒体文件", notifier.publish.await_args.args[0])
+        self.assertEqual(len(delivered), 8)
+
+        # pending_refresh on batch session error must still hand off cleanly (no loop!)
+        notifier_pending = WeChatNotifier(
+            svc.outbox, account="duoji", destination="owner-1", turn_id="t-batch-pending"
+        )
+
+        async def _fake_batch_sleep(account, user, sha, paths, *, on_file, **kwargs):
+            for i in range(len(paths)):
+                await on_file(i, None, {"ok": False, "session_error": True, "code": "vm_sleeping"})
+            return {"ok": False, "session_error": True, "code": "vm_sleeping", "delivered": 0, "failed": len(paths)}
+
+        svc._fetch_workspace_files = _fake_batch_sleep
+        delivered_pending: list[str] = []
+        await svc._deliver_cloud_media_batch(
+            rt, notifier_pending, items[:6], on_delivered=lambda mid, _att: delivered_pending.append(mid)
+        )
+        self.assertEqual(len(delivered_pending), 6)
+
 
 if __name__ == "__main__":
     unittest.main()

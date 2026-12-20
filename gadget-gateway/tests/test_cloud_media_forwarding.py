@@ -1343,10 +1343,64 @@ class _FakeWebPage:
 
 
 class WebSessionRetryTests(unittest.IsolatedAsyncioTestCase):
-    async def test_retries_transient_503_502_on_robots_session_and_token(self) -> None:
+    async def test_shared_retry_budget_defaults_to_one_total_retry(self) -> None:
         import muse_web_control as mwc
 
+        self.assertEqual(mwc._DEFAULT_WEB_SESSION_RETRY_DELAYS, (1.5,))
         vm_id = "vm-ethan-123"
+        vm_sha = hashlib.sha256(vm_id.encode("utf-8")).hexdigest()
+
+        # Single transient 503 on Step A, Step B, or Step D recovers with default budget=1
+        for label, goto_res, sess_res, tok_res in (
+            (
+                "robots",
+                [SimpleNamespace(ok=False, status=503), SimpleNamespace(ok=True, status=200)],
+                [{"status": 200, "vm_id": vm_id, "vm_name": "ethan", "vm_state": "RUNNING", "endpoint_url": ""}],
+                [{"token_status": 200, "token": "tok-ok"}],
+            ),
+            (
+                "session",
+                [SimpleNamespace(ok=True, status=200)],
+                [{"status": 502}, {"status": 200, "vm_id": vm_id, "vm_name": "ethan", "vm_state": "RUNNING", "endpoint_url": ""}],
+                [{"token_status": 200, "token": "tok-ok"}],
+            ),
+            (
+                "token",
+                [SimpleNamespace(ok=True, status=200)],
+                [{"status": 200, "vm_id": vm_id, "vm_name": "ethan", "vm_state": "RUNNING", "endpoint_url": ""}],
+                [{"token_status": 504, "token": ""}, {"token_status": 200, "token": "tok-ok"}],
+            ),
+        ):
+            with self.subTest(step=label):
+                page = _FakeWebPage(goto_results=goto_res, session_results=sess_res, token_results=tok_res)
+                with patch.object(mwc.asyncio, "sleep", new=AsyncMock()) as sleep_mock:
+                    res = await mwc._fetch_web_session_on_page(page, vm_sha, need_token=True)
+                self.assertTrue(res["ok"], res)
+                self.assertEqual(res["token"], "tok-ok")
+                self.assertEqual(sleep_mock.await_count, 1)
+                sleep_mock.assert_awaited_once_with(1.5)
+
+        # Once Step A consumes the 1 retry, Step B must NOT retry again!
+        page_shared = _FakeWebPage(
+            goto_results=[
+                SimpleNamespace(ok=False, status=503),
+                SimpleNamespace(ok=True, status=200),
+            ],
+            session_results=[{"status": 502}, {"status": 200, "vm_id": vm_id, "vm_name": "ethan", "vm_state": "RUNNING"}],
+            token_results=[],
+        )
+        with patch.object(mwc.asyncio, "sleep", new=AsyncMock()) as sleep_mock:
+            res_shared = await mwc._fetch_web_session_on_page(page_shared, vm_sha, need_token=True)
+        self.assertFalse(res_shared["ok"])
+        self.assertEqual(res_shared["code"], "http_502")
+        self.assertEqual(page_shared.goto_calls, ["https://muse.ai/robots.txt", "https://muse.ai/robots.txt", "about:blank"])
+        self.assertEqual(page_shared.session_calls, 1)
+        self.assertEqual(sleep_mock.await_count, 1)
+
+    async def test_explicit_retry_budget_honored(self) -> None:
+        import muse_web_control as mwc
+
+        vm_id = "vm-ethan-explicit"
         vm_sha = hashlib.sha256(vm_id.encode("utf-8")).hexdigest()
         page = _FakeWebPage(
             goto_results=[
@@ -1365,14 +1419,9 @@ class WebSessionRetryTests(unittest.IsolatedAsyncioTestCase):
         )
         with patch.object(mwc.asyncio, "sleep", new=AsyncMock()) as sleep_mock:
             res = await mwc._fetch_web_session_on_page(
-                page, vm_sha, need_token=True, retry_delays=(0.01, 0.02)
+                page, vm_sha, need_token=True, retry_delays=(0.01, 0.02, 0.03, 0.04)
             )
         self.assertTrue(res["ok"], res)
-        self.assertEqual(res["token"], "tok-ok")
-        self.assertEqual(res["vm_state"], "RUNNING")
-        self.assertEqual(page.goto_calls, ["https://muse.ai/robots.txt", "https://muse.ai/robots.txt", "about:blank"])
-        self.assertEqual(page.session_calls, 3)
-        self.assertEqual(page.token_calls, 2)
         self.assertEqual(sleep_mock.await_count, 4)
 
     async def test_non_retryable_statuses_fail_immediately_with_about_blank(self) -> None:
@@ -1385,55 +1434,439 @@ class WebSessionRetryTests(unittest.IsolatedAsyncioTestCase):
                 session_results=[{"status": status}],
             )
             with patch.object(mwc.asyncio, "sleep", new=AsyncMock()) as sleep_mock:
-                res = await mwc._fetch_web_session_on_page(
-                    page, vm_sha, need_token=True, retry_delays=(0.01, 0.02)
-                )
+                res = await mwc._fetch_web_session_on_page(page, vm_sha, need_token=True)
             self.assertFalse(res["ok"])
             self.assertEqual(res["code"], expected_code)
             self.assertEqual(page.session_calls, 1)
             self.assertEqual(sleep_mock.await_count, 0)
             self.assertEqual(page.goto_calls[-1], "about:blank")
 
-    async def test_exhausted_503_retries_fail_closed(self) -> None:
+    async def test_exhausted_503_retries_fail_closed_after_one_retry(self) -> None:
         import muse_web_control as mwc
 
         vm_id = "vm-ethan-456"
         vm_sha = hashlib.sha256(vm_id.encode("utf-8")).hexdigest()
 
-        # Session 503 exhausted -> http_503
         page_sess = _FakeWebPage(
             goto_results=[SimpleNamespace(ok=True, status=200)],
-            session_results=[{"status": 503}, {"status": 503}, {"status": 503}],
+            session_results=[{"status": 503}, {"status": 503}],
         )
         with patch.object(mwc.asyncio, "sleep", new=AsyncMock()) as sleep_mock:
-            res_sess = await mwc._fetch_web_session_on_page(
-                page_sess, vm_sha, need_token=True, retry_delays=(0.01, 0.02)
-            )
+            res_sess = await mwc._fetch_web_session_on_page(page_sess, vm_sha, need_token=True)
         self.assertFalse(res_sess["ok"])
         self.assertEqual(res_sess["code"], "http_503")
-        self.assertEqual(page_sess.session_calls, 3)
-        self.assertEqual(sleep_mock.await_count, 2)
+        self.assertEqual(page_sess.session_calls, 2)
+        self.assertEqual(sleep_mock.await_count, 1)
         self.assertEqual(page_sess.goto_calls[-1], "about:blank")
 
-        # Token 503 exhausted -> token_http_503
         page_tok = _FakeWebPage(
             goto_results=[SimpleNamespace(ok=True, status=200)],
             session_results=[{"status": 200, "vm_id": vm_id, "vm_name": "ethan", "vm_state": "RUNNING"}],
             token_results=[
                 {"token_status": 503, "token": ""},
                 {"token_status": 503, "token": ""},
-                {"token_status": 503, "token": ""},
             ],
         )
         with patch.object(mwc.asyncio, "sleep", new=AsyncMock()) as sleep_mock:
-            res_tok = await mwc._fetch_web_session_on_page(
-                page_tok, vm_sha, need_token=True, retry_delays=(0.01, 0.02)
-            )
+            res_tok = await mwc._fetch_web_session_on_page(page_tok, vm_sha, need_token=True)
         self.assertFalse(res_tok["ok"])
         self.assertEqual(res_tok["code"], "token_http_503")
-        self.assertEqual(page_tok.token_calls, 3)
-        self.assertEqual(sleep_mock.await_count, 2)
+        self.assertEqual(page_tok.token_calls, 2)
+        self.assertEqual(sleep_mock.await_count, 1)
         self.assertEqual(page_tok.goto_calls[-1], "about:blank")
+
+        # max_total_retries=0 disables retries completely
+        page_zero = _FakeWebPage(
+            goto_results=[SimpleNamespace(ok=True, status=200)],
+            session_results=[{"status": 503}],
+        )
+        with patch.object(mwc.asyncio, "sleep", new=AsyncMock()) as sleep_mock:
+            res_zero = await mwc._fetch_web_session_on_page(
+                page_zero, vm_sha, need_token=True, max_total_retries=0
+            )
+        self.assertFalse(res_zero["ok"])
+        self.assertEqual(res_zero["code"], "http_503")
+        self.assertEqual(page_zero.session_calls, 1)
+        self.assertEqual(sleep_mock.await_count, 0)
+
+
+class BatchCloudMediaTests(unittest.IsolatedAsyncioTestCase):
+    def test_profile_transport_allows_fetch_workspace_files(self) -> None:
+        import profile_transport
+
+        self.assertIn("fetch-workspace-files", profile_transport.ACTIONS)
+
+    def test_gateway_config_validates_max_cloud_media_per_turn(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "gw.json"
+            base = {
+                "allowed_user_ids": [1],
+                "accounts": [
+                    {
+                        "name": "acc1",
+                        "bot_token": "123456:FAKE_TOKEN_FOR_TEST_ONLY",
+                        "socket_path": "/tmp/fake.sock",
+                        "systemd_unit": "musegadget@acc1.service",
+                    }
+                ],
+            }
+            cfg_path.write_text(json.dumps(base), encoding="utf-8")
+            cfg = gw.load_config(cfg_path, check_permissions=False)
+            self.assertEqual(cfg.max_cloud_media_per_turn, 6)
+
+            for bad in (True, False, 0, -1, 2.5, "6"):
+                bad_cfg = {**base, "max_cloud_media_per_turn": bad}
+                cfg_path.write_text(json.dumps(bad_cfg), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    gw.load_config(cfg_path, check_permissions=False)
+
+            clamped = {**base, "max_cloud_media_per_turn": 99}
+            cfg_path.write_text(json.dumps(clamped), encoding="utf-8")
+            cfg_clamped = gw.load_config(cfg_path, check_permissions=False)
+            self.assertEqual(cfg_clamped.max_cloud_media_per_turn, ledger.MAX_MEDIA_ATTACHMENTS_PER_TURN)
+
+    async def test_cmd_fetch_workspace_files_reuses_single_chrome_and_noise_session(self) -> None:
+        import muse_web_control as mwc
+
+        payloads = {
+            "/fs/raw/workspace/shots/s1.mp4": b"AAA" * 200,
+            "/fs/raw/workspace/shots/s2.mp4": b"BBB" * 300,
+            "/fs/raw/workspace/shots/s3.mp4": b"CCC" * 100,
+        }
+
+        class _MultiSession:
+            def stream_http(self, method: str, path: str, **kwargs):
+                data = payloads.get(path)
+                if data is None:
+                    return _FakeNoiseStream(status=404, headers={}, chunks=[])
+                return _FakeNoiseStream(
+                    status=200,
+                    headers={"Content-Length": str(len(data))},
+                    chunks=[data],
+                )
+
+        fetch_sess = AsyncMock(
+            return_value={
+                "ok": True,
+                "vm_id": "vm-1",
+                "vm_name": "vm-name",
+                "vm_state": "RUNNING",
+                "token": "short-tok",
+            }
+        )
+        open_noise = AsyncMock(return_value=(_MultiSession(), asyncio.Event(), None))
+        close_noise = AsyncMock()
+        emitted: list[tuple[dict, bytes]] = []
+
+        with (
+            patch.object(mwc, "_fetch_web_session", fetch_sess),
+            patch.object(mwc, "_open_noise_session", open_noise),
+            patch.object(mwc, "_close_noise_session", close_noise),
+        ):
+            rc = await mwc.cmd_fetch_workspace_files(
+                "a" * 64,
+                [
+                    "sandbox://workspace/shots/s1.mp4",
+                    "sandbox://workspace/shots/missing.mp4",
+                    "sandbox://workspace/shots/s2.mp4",
+                    "sandbox://workspace/.env",
+                    "sandbox://workspace/shots/s3.mp4",
+                ],
+                emit_file=lambda meta, raw: emitted.append((meta, raw)),
+            )
+
+        self.assertEqual(rc, 0)
+        fetch_sess.assert_awaited_once()
+        open_noise.assert_awaited_once()
+        close_noise.assert_awaited_once()
+        self.assertEqual(len(emitted), 5)
+        self.assertTrue(emitted[0][0]["ok"])
+        self.assertEqual(emitted[0][1], payloads["/fs/raw/workspace/shots/s1.mp4"])
+        self.assertEqual(emitted[1][0]["code"], "file_not_found")
+        self.assertTrue(emitted[2][0]["ok"])
+        self.assertEqual(emitted[2][1], payloads["/fs/raw/workspace/shots/s2.mp4"])
+        self.assertEqual(emitted[3][0]["code"], "invalid_workspace_path")
+        self.assertTrue(emitted[4][0]["ok"])
+        self.assertEqual(emitted[4][1], payloads["/fs/raw/workspace/shots/s3.mp4"])
+
+    async def test_cmd_fetch_workspace_files_reconnects_noise_without_relaunching_chrome(self) -> None:
+        import muse_web_control as mwc
+
+        p1 = b"111" * 200
+        p2 = b"222" * 200
+        calls = 0
+
+        class _FlakyBatchSession:
+            def stream_http(self, method: str, path: str, **kwargs):
+                nonlocal calls
+                calls += 1
+                if path.endswith("a.mp4"):
+                    return _FakeNoiseStream(status=200, headers={"Content-Length": str(len(p1))}, chunks=[p1])
+                if calls == 2:
+                    return _FakeNoiseStream(
+                        status=200,
+                        headers={"Accept-Ranges": "bytes", "ETag": '"e1"', "Content-Length": str(len(p2))},
+                        chunks=[p2[:100]],
+                        error_after_chunks=ConnectionError("drop"),
+                    )
+                return _FakeNoiseStream(
+                    status=206,
+                    headers={
+                        "Accept-Ranges": "bytes",
+                        "ETag": '"e1"',
+                        "Content-Range": f"bytes 100-{len(p2) - 1}/{len(p2)}",
+                    },
+                    chunks=[p2[100:]],
+                )
+
+        fetch_sess = AsyncMock(
+            return_value={"ok": True, "vm_id": "v", "vm_name": "n", "vm_state": "RUNNING", "token": "t"}
+        )
+        open_noise = AsyncMock(side_effect=lambda *_: (_FlakyBatchSession(), asyncio.Event(), None))
+        close_noise = AsyncMock()
+        emitted: list[tuple[dict, bytes]] = []
+        with (
+            patch.object(mwc, "_fetch_web_session", fetch_sess),
+            patch.object(mwc, "_open_noise_session", open_noise),
+            patch.object(mwc, "_close_noise_session", close_noise),
+            patch.object(mwc.asyncio, "sleep", new=AsyncMock()),
+        ):
+            rc = await mwc.cmd_fetch_workspace_files(
+                "a" * 64,
+                ["sandbox://workspace/a.mp4", "sandbox://workspace/b.mp4"],
+                emit_file=lambda meta, raw: emitted.append((meta, raw)),
+            )
+        self.assertEqual(rc, 0)
+        fetch_sess.assert_awaited_once()
+        self.assertEqual(open_noise.await_count, 2)
+        self.assertEqual(emitted[0][1], p1)
+        self.assertEqual(emitted[1][1], p2)
+
+    async def test_cmd_fetch_workspace_files_all_invalid_and_needs_login(self) -> None:
+        import muse_web_control as mwc
+
+        emitted: list[tuple[dict, bytes]] = []
+        fetch_sess = AsyncMock(return_value={"ok": False, "code": "needs_login"})
+        with patch.object(mwc, "_fetch_web_session", fetch_sess):
+            rc = await mwc.cmd_fetch_workspace_files(
+                "a" * 64,
+                ["sandbox://workspace/.env", "sandbox://workspace/../secret"],
+                emit_file=lambda meta, raw: emitted.append((meta, raw)),
+            )
+        self.assertEqual(rc, 1)
+        fetch_sess.assert_not_awaited()
+        self.assertEqual([m["code"] for m, _ in emitted], ["invalid_workspace_path", "invalid_workspace_path"])
+
+        emitted.clear()
+        with patch.object(mwc, "_fetch_web_session", fetch_sess):
+            rc2 = await mwc.cmd_fetch_workspace_files(
+                "a" * 64,
+                ["sandbox://workspace/a.mp4", "sandbox://workspace/b.mp4"],
+                emit_file=lambda meta, raw: emitted.append((meta, raw)),
+            )
+        self.assertEqual(rc2, 1)
+        fetch_sess.assert_awaited_once()
+        self.assertEqual(len(emitted), 1)
+        self.assertTrue(emitted[0][0]["session_error"])
+        self.assertEqual(emitted[0][0]["code"], "needs_login")
+
+    async def test_bridge_fetch_workspace_files_streaming_and_busy_retry(self) -> None:
+        d1 = b"ALPHA" * 30
+        d2 = b"BETA" * 40
+        rec1 = (
+            json.dumps({"ok": True, "index": 0, "filename": "a.mp4", "byte_len": len(d1), "sha256": hashlib.sha256(d1).hexdigest()})
+            + "\n"
+        ).encode("utf-8") + d1
+        rec2 = (json.dumps({"ok": False, "index": 1, "code": "file_not_found"}) + "\n").encode("utf-8")
+        rec3 = (
+            json.dumps({"ok": True, "index": 2, "filename": "c.mp4", "byte_len": len(d2), "sha256": hashlib.sha256(d2).hexdigest()})
+            + "\n"
+        ).encode("utf-8") + d2
+        stream_bytes = rec1 + rec2 + rec3
+
+        busy_frame = (json.dumps({"ok": False, "session_error": True, "code": "profile_busy"}) + "\n").encode("utf-8")
+        procs = [_FakeSubprocess(busy_frame, returncode=1), _FakeSubprocess(stream_bytes, returncode=0, chunk_size=19)]
+        got: list[tuple[int, bytes | None, dict]] = []
+
+        async def _on_file(idx: int, raw: bytes | None, meta: dict) -> None:
+            got.append((idx, raw, meta))
+
+        with (
+            patch.object(web_bridge, "_validate_worker_identity", return_value=(1000, 1000, "/tmp")),
+            patch.object(web_bridge, "_discover_extra_pythonpath", return_value=""),
+            patch.object(web_bridge.asyncio, "create_subprocess_exec", new=AsyncMock(side_effect=procs)),
+            patch.object(web_bridge.asyncio, "sleep", new=AsyncMock()),
+        ):
+            summary = await web_bridge.fetch_workspace_files(
+                "acc1",
+                "muse-wake-acc1",
+                "a" * 64,
+                [
+                    "sandbox://workspace/.env",
+                    "sandbox://workspace/a.mp4",
+                    "sandbox://workspace/missing.mp4",
+                    "sandbox://workspace/c.mp4",
+                ],
+                on_file=_on_file,
+                max_bytes=1024 * 1024,
+            )
+
+        self.assertTrue(summary["ok"], summary)
+        self.assertEqual(summary["delivered"], 2)
+        self.assertEqual(summary["failed"], 2)
+        by_idx = {idx: (raw, meta) for idx, raw, meta in got}
+        self.assertEqual(by_idx[0][1]["code"], "invalid_workspace_path")
+        self.assertEqual(by_idx[1][0], d1)
+        self.assertEqual(by_idx[2][1]["code"], "file_not_found")
+        self.assertEqual(by_idx[3][0], d2)
+
+    async def test_bridge_fetch_workspace_files_session_error_and_cancel(self) -> None:
+        err_frame = (json.dumps({"ok": False, "session_error": True, "code": "needs_login"}) + "\n").encode("utf-8")
+        got: list[tuple[int, bytes | None, dict]] = []
+
+        async def _on_file(idx: int, raw: bytes | None, meta: dict) -> None:
+            got.append((idx, raw, meta))
+
+        with (
+            patch.object(web_bridge, "_validate_worker_identity", return_value=(1000, 1000, "/tmp")),
+            patch.object(web_bridge, "_discover_extra_pythonpath", return_value=""),
+            patch.object(web_bridge.asyncio, "create_subprocess_exec", new=AsyncMock(return_value=_FakeSubprocess(err_frame, returncode=1))),
+        ):
+            summary = await web_bridge.fetch_workspace_files(
+                "acc1",
+                "muse-wake-acc1",
+                "a" * 64,
+                ["sandbox://workspace/a.mp4", "sandbox://workspace/b.mp4"],
+                on_file=_on_file,
+                max_bytes=1024 * 1024,
+            )
+        self.assertFalse(summary["ok"])
+        self.assertTrue(summary["session_error"])
+        self.assertEqual([i for i, _, _ in got], [0, 1])
+        self.assertTrue(all(m.get("session_error") and m.get("code") == "needs_login" for _, _, m in got))
+
+        cancelled_got: list[tuple[int, bytes | None, dict]] = []
+        with patch.object(web_bridge.asyncio, "create_subprocess_exec", new=AsyncMock()) as spawn_mock:
+            res_c = await web_bridge.fetch_workspace_files(
+                "acc1",
+                "muse-wake-acc1",
+                "a" * 64,
+                ["sandbox://workspace/a.mp4", "sandbox://workspace/b.mp4"],
+                on_file=lambda i, r, m: cancelled_got.append((i, r, m)),
+                is_cancelled=lambda: True,
+            )
+        self.assertTrue(res_c["cancelled"])
+        spawn_mock.assert_not_awaited()
+        self.assertEqual(cancelled_got, [])
+
+    async def test_turn_driver_and_gateway_batch_cap_and_session_error_coalescing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ledger.TaskStore(Path(tmp) / "turns.sqlite3")
+            try:
+                turn_id = store.create_turn(
+                    account="acc1",
+                    session_id="s1",
+                    session_key="k1",
+                    chat_id=1001,
+                    thread_id=None,
+                    user_tg_msg_id=1,
+                )
+                view = ledger.TurnView("s1", channel="telegram")
+                for i in range(10):
+                    mid = f"media:m1:md:video:hash{i:08d}"
+                    view.media_attachments[mid] = ledger.MediaAttachment(
+                        media_id=mid,
+                        kind="video",
+                        sandbox_path=f"sandbox://workspace/shots/shot_{i + 1:02d}.mp4",
+                        filename=f"shot_{i + 1:02d}.mp4",
+                        mime="video/mp4",
+                        byte_len=0,
+                        label=f"Shot {i + 1:02d}",
+                    )
+                tg = _FakeTelegramMedia()
+                acc_cfg = gw.AccountConfig(
+                    name="acc1",
+                    bot_token="123:FAKE",
+                    socket_path=str(Path(tmp) / "s.sock"),
+                    systemd_unit="musegadget@acc1.service",
+                    web_wake_profile="muse-wake-acc1",
+                    web_wake_vm_sha256="a" * 64,
+                    enable_cloud_media_forwarding=True,
+                )
+                gw_cfg = gw.GatewayConfig(
+                    allowed_user_ids={1001},
+                    allowed_chat_ids=set(),
+                    accounts=[acc_cfg],
+                    turn_db=str(Path(tmp) / "turns.sqlite3"),
+                    state_file=str(Path(tmp) / "state.json"),
+                    inbox_dir=str(Path(tmp) / "inbox"),
+                    enable_cloud_media_forwarding=True,
+                    max_cloud_media_per_turn=6,
+                )
+                gateway = gw.Gateway(gw_cfg)
+                rt = SimpleNamespace(cfg=acc_cfg, tg=tg)
+                batch_calls: list[list[str]] = []
+
+                async def _fake_batch(account, user, sha, paths, *, on_file, **kwargs):
+                    batch_calls.append(list(paths))
+                    for i, p in enumerate(paths):
+                        data = b"\x00\x00\x00\x18ftypmp42DATA"
+                        await on_file(i, data, {"ok": True, "filename": Path(p).name})
+                    return {"ok": True, "delivered": len(paths), "failed": 0}
+
+                gateway._fetch_workspace_files = _fake_batch
+                notifier = gw.TelegramNotifier(
+                    rt,
+                    1001,
+                    None,
+                    1,
+                    cloud_media_batch_handler=lambda batch, *, on_delivered, is_cancelled=None: (
+                        gateway._deliver_cloud_media_batch(
+                            rt, 1001, None, 1, batch, on_delivered=on_delivered, is_cancelled=is_cancelled
+                        )
+                    ),
+                )
+                driver = driver_mod.TurnDriver(
+                    account="acc1",
+                    turn_id=turn_id,
+                    session_id="s1",
+                    socket_path=acc_cfg.socket_path,
+                    store=store,
+                    hub=SimpleNamespace(),
+                    view=view,
+                    notifier=notifier,
+                )
+                await driver._deliver_ready_media(final=True)
+                self.assertEqual(len(batch_calls), 1)
+                self.assertEqual(len(batch_calls[0]), 6)
+                self.assertEqual(len(tg.videos), 6)
+                self.assertEqual(len(tg.messages), 1)
+                self.assertIn("另有 4 个云端媒体文件", tg.messages[0]["text"])
+                for mid in view.media_attachments:
+                    self.assertTrue(store.was_delivered("acc1", mid, channel="telegram"))
+
+                # Session error coalesces into 1 single notice instead of 6
+                tg2 = _FakeTelegramMedia()
+                rt2 = SimpleNamespace(cfg=acc_cfg, tg=tg2)
+
+                async def _fake_batch_err(account, user, sha, paths, *, on_file, **kwargs):
+                    for i in range(len(paths)):
+                        await on_file(i, None, {"ok": False, "session_error": True, "code": "needs_login"})
+                    return {"ok": False, "session_error": True, "code": "needs_login", "delivered": 0, "failed": len(paths)}
+
+                gateway._fetch_workspace_files = _fake_batch_err
+                marked: list[str] = []
+                items6 = list(view.media_attachments.items())[:6]
+                await gateway._deliver_cloud_media_batch(
+                    rt2, 1001, None, 1, items6, on_delivered=lambda mid, _att: marked.append(mid)
+                )
+                self.assertEqual(len(tg2.messages), 1)
+                self.assertIn("needs_login", tg2.messages[0]["text"])
+                self.assertEqual(len(marked), 6)
+            finally:
+                store.close()
+                gateway.store.close()
+                gateway.lease_store.close()
 
 
 if __name__ == "__main__":

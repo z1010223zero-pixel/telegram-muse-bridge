@@ -455,7 +455,7 @@ def classify_decide_response(
 
 
 _TRANSIENT_WEB_HTTP_STATUSES = frozenset((502, 503, 504))
-_DEFAULT_WEB_SESSION_RETRY_DELAYS = (1.0, 2.0)
+_DEFAULT_WEB_SESSION_RETRY_DELAYS = (1.5,)
 
 
 async def _fetch_web_session_on_page(
@@ -464,17 +464,24 @@ async def _fetch_web_session_on_page(
     *,
     need_token: bool = True,
     retry_delays: tuple[float, ...] = _DEFAULT_WEB_SESSION_RETRY_DELAYS,
+    max_total_retries: int | None = None,
 ) -> dict[str, Any]:
     """Fetch session metadata (and optional Hatch token) on an already-open page.
 
-    Retries transient edge ``502``/``503``/``504`` responses and transient navigation/JS
-    errors on the same Chrome page without relaunching Chromium.
+    Shares a single bounded transient retry budget across navigation, session fetch,
+    and token fetch (default: at most 1 retry total) so degraded edges are never
+    hammered across multiple steps.
     """
-    max_attempts = 1 + len(retry_delays)
+    budget = (
+        len(retry_delays)
+        if max_total_retries is None
+        else min(len(retry_delays), max(0, int(max_total_retries)))
+    )
+    retries_used = 0
 
     # Step A: load https://muse.ai/robots.txt for same-origin credentialed fetches
     resp = None
-    for attempt in range(max_attempts):
+    while True:
         try:
             resp = await page.goto("https://muse.ai/robots.txt", timeout=15000)
         except asyncio.CancelledError:
@@ -486,8 +493,10 @@ async def _fetch_web_session_on_page(
         if resp is not None and resp_ok:
             break
         retryable = resp is None or resp_status in _TRANSIENT_WEB_HTTP_STATUSES
-        if retryable and attempt + 1 < max_attempts:
-            await asyncio.sleep(retry_delays[attempt])
+        if retryable and retries_used < budget:
+            delay = retry_delays[retries_used]
+            retries_used += 1
+            await asyncio.sleep(delay)
             continue
         return {"ok": False, "code": "session_error"}
     if not str(page.url or "").startswith("https://muse.ai/"):
@@ -497,7 +506,7 @@ async def _fetch_web_session_on_page(
     data: dict[str, Any] = {}
     status = 0
     js_failed = False
-    for attempt in range(max_attempts):
+    while True:
         js_failed = False
         try:
             raw_data = await page.evaluate(_FETCH_SESSION_ONLY_JS)
@@ -518,8 +527,10 @@ async def _fetch_web_session_on_page(
         if not js_failed and status == 200:
             break
         retryable = js_failed or status in _TRANSIENT_WEB_HTTP_STATUSES
-        if retryable and attempt + 1 < max_attempts:
-            await asyncio.sleep(retry_delays[attempt])
+        if retryable and retries_used < budget:
+            delay = retry_delays[retries_used]
+            retries_used += 1
+            await asyncio.sleep(delay)
             continue
         await page.goto("about:blank")
         return {"ok": False, "code": "session_error" if js_failed else f"http_{status}"}
@@ -535,7 +546,7 @@ async def _fetch_web_session_on_page(
     token_str = ""
     if need_token and vm_state not in _SLEEPING_STATES:
         tok_status = 0
-        for attempt in range(max_attempts):
+        while True:
             tok_js_failed = False
             try:
                 raw_tok = await page.evaluate(
@@ -554,8 +565,10 @@ async def _fetch_web_session_on_page(
             if token_str:
                 break
             retryable = tok_js_failed or tok_status in _TRANSIENT_WEB_HTTP_STATUSES
-            if retryable and attempt + 1 < max_attempts:
-                await asyncio.sleep(retry_delays[attempt])
+            if retryable and retries_used < budget:
+                delay = retry_delays[retries_used]
+                retries_used += 1
+                await asyncio.sleep(delay)
                 continue
             await page.goto("about:blank")
             return {"ok": False, "code": f"token_http_{tok_status}"}
@@ -1433,36 +1446,25 @@ async def cmd_watch_browser(
         await _close_noise_session(stop, runner)
 
 
-async def cmd_fetch_workspace_file(
-    expected_sha256: str,
-    sandbox_path: str,
+async def _stream_one_workspace_file(
+    sess_info: dict[str, Any],
+    norm_path: str,
+    encoded_http_path: str,
+    filename: str,
     *,
-    max_bytes: int = DEFAULT_MAX_WORKSPACE_FILE_BYTES,
-    max_retries: int = DEFAULT_WORKSPACE_STREAM_RETRIES,
-    stall_timeout_sec: float = DEFAULT_STREAM_STALL_TIMEOUT_SEC,
+    cap: int,
+    retries: int,
+    stall_to: float,
+    session_state: dict[str, Any],
 ) -> tuple[dict[str, Any], bytes]:
-    """Stream an allowlisted ``sandbox://workspace/...`` file from the Muse VM over Noise.
+    """Stream one validated workspace file reusing ``session_state`` when healthy.
 
-    Resumes transparently across transient Noise WebSocket drops or mid-stream stalls
-    using HTTP ``Range`` / ``If-Range`` (206 Partial Content) while reusing the already
-    fetched short-lived session token without re-launching Chromium.
+    Leaves the Noise session open on clean stream completion (200/206 complete, 404,
+    or non-retryable 4xx). Closes and clears ``session_state`` on any retryable
+    transport error, ``ArtifactError``, cancellation, or unexpected exception so
+    subsequent files in a batch never read corrupt framing.
     """
-    try:
-        norm_path, encoded_http_path, filename = validate_workspace_sandbox_path(sandbox_path)
-    except ValueError:
-        return {"ok": False, "code": "invalid_workspace_path"}, b""
-
-    cap = max(1024, min(HARD_MAX_WORKSPACE_FILE_BYTES, int(max_bytes)))
-    stall_to = max(0.05, float(stall_timeout_sec))
-    retries = max(0, min(5, int(max_retries)))
     retry_delays = (0.5, 1.5, 3.0, 4.0, 5.0)
-
-    sess_info = await _fetch_web_session(expected_sha256, need_token=True)
-    if not sess_info.get("ok"):
-        return sess_info, b""
-    if sess_info["vm_state"] in _SLEEPING_STATES:
-        return {"ok": False, "code": "vm_sleeping", "vm_state": sess_info["vm_state"]}, b""
-
     buf = bytearray()
     expected_total: int | None = None
     etag: str | None = None
@@ -1473,33 +1475,45 @@ async def cmd_fetch_workspace_file(
 
     for attempt in range(retries + 1):
         attempts_made = attempt + 1
-        session = stop = runner = None
-        try:
-            session, stop, runner = await _open_noise_session(
-                sess_info["vm_id"], sess_info["vm_name"], sess_info["token"]
-            )
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            connect_failures += 1
-            last_err_type = type(exc).__name__
-            if attempt < retries:
-                await asyncio.sleep(retry_delays[min(attempt, len(retry_delays) - 1)])
-                continue
-            if len(buf) == 0 and connect_failures == attempts_made:
-                return {"ok": False, "code": "vm_sleeping", "vm_state": sess_info["vm_state"]}, b""
-            return (
-                {
-                    "ok": False,
-                    "code": "stream_error",
-                    "error_type": last_err_type,
-                    "bytes_received": len(buf),
-                    "attempts": attempts_made,
-                },
-                b"",
-            )
+        session = session_state.get("session")
+        stop = session_state.get("stop")
+        runner = session_state.get("runner")
+        if session is None or (callable(getattr(runner, "done", None)) and runner.done()):
+            if stop is not None or runner is not None:
+                await _close_noise_session(stop, runner)
+                session_state["session"] = None
+                session_state["stop"] = None
+                session_state["runner"] = None
+            try:
+                session, stop, runner = await _open_noise_session(
+                    sess_info["vm_id"], sess_info["vm_name"], sess_info["token"]
+                )
+                session_state["session"] = session
+                session_state["stop"] = stop
+                session_state["runner"] = runner
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                connect_failures += 1
+                last_err_type = type(exc).__name__
+                if attempt < retries:
+                    await asyncio.sleep(retry_delays[min(attempt, len(retry_delays) - 1)])
+                    continue
+                if len(buf) == 0 and connect_failures == attempts_made:
+                    return {"ok": False, "code": "vm_sleeping", "vm_state": sess_info["vm_state"]}, b""
+                return (
+                    {
+                        "ok": False,
+                        "code": "stream_error",
+                        "error_type": last_err_type,
+                        "bytes_received": len(buf),
+                        "attempts": attempts_made,
+                    },
+                    b"",
+                )
 
         retry_needed = False
+        close_session = True
         try:
             req_headers: list[Any] = []
             resume_offset = 0
@@ -1521,10 +1535,12 @@ async def cmd_fetch_workspace_file(
                 hdrs = _extract_stream_headers(stream)
 
                 if status == 404:
+                    close_session = False
                     return {"ok": False, "code": "file_not_found", "status": status}, b""
 
                 if status == 416:
                     if expected_total is not None and len(buf) == expected_total and len(buf) > 0:
+                        close_session = False
                         break
                     # File shrank or changed on VM; restart cleanly from byte 0
                     buf.clear()
@@ -1581,6 +1597,7 @@ async def cmd_fetch_workspace_file(
                     last_err_type = f"Http{status}"
                     retry_needed = True
                 else:
+                    close_session = False
                     return {"ok": False, "code": f"daemon_http_{status}", "status": status}, b""
 
                 if not retry_needed:
@@ -1606,6 +1623,8 @@ async def cmd_fetch_workspace_file(
                         accepts_ranges = False
                         last_err_type = "OversizedStream"
                         retry_needed = True
+                    else:
+                        close_session = False
         except ArtifactError:
             return {"ok": False, "code": "file_too_large", "max_bytes": cap}, b""
         except asyncio.CancelledError:
@@ -1614,7 +1633,11 @@ async def cmd_fetch_workspace_file(
             last_err_type = type(exc).__name__
             retry_needed = True
         finally:
-            await _close_noise_session(stop, runner)
+            if close_session:
+                await _close_noise_session(stop, runner)
+                session_state["session"] = None
+                session_state["stop"] = None
+                session_state["runner"] = None
 
         if not retry_needed:
             break
@@ -1650,6 +1673,141 @@ async def cmd_fetch_workspace_file(
     )
 
 
+async def cmd_fetch_workspace_file(
+    expected_sha256: str,
+    sandbox_path: str,
+    *,
+    max_bytes: int = DEFAULT_MAX_WORKSPACE_FILE_BYTES,
+    max_retries: int = DEFAULT_WORKSPACE_STREAM_RETRIES,
+    stall_timeout_sec: float = DEFAULT_STREAM_STALL_TIMEOUT_SEC,
+) -> tuple[dict[str, Any], bytes]:
+    """Stream an allowlisted ``sandbox://workspace/...`` file from the Muse VM over Noise.
+
+    Resumes transparently across transient Noise WebSocket drops or mid-stream stalls
+    using HTTP ``Range`` / ``If-Range`` (206 Partial Content) while reusing the already
+    fetched short-lived session token without re-launching Chromium.
+    """
+    try:
+        norm_path, encoded_http_path, filename = validate_workspace_sandbox_path(sandbox_path)
+    except ValueError:
+        return {"ok": False, "code": "invalid_workspace_path"}, b""
+
+    cap = max(1024, min(HARD_MAX_WORKSPACE_FILE_BYTES, int(max_bytes)))
+    stall_to = max(0.05, float(stall_timeout_sec))
+    retries = max(0, min(5, int(max_retries)))
+
+    sess_info = await _fetch_web_session(expected_sha256, need_token=True)
+    if not sess_info.get("ok"):
+        return sess_info, b""
+    if sess_info["vm_state"] in _SLEEPING_STATES:
+        return {"ok": False, "code": "vm_sleeping", "vm_state": sess_info["vm_state"]}, b""
+
+    session_state: dict[str, Any] = {"session": None, "stop": None, "runner": None}
+    try:
+        return await _stream_one_workspace_file(
+            sess_info,
+            norm_path,
+            encoded_http_path,
+            filename,
+            cap=cap,
+            retries=retries,
+            stall_to=stall_to,
+            session_state=session_state,
+        )
+    finally:
+        if session_state["stop"] is not None or session_state["runner"] is not None:
+            await _close_noise_session(session_state["stop"], session_state["runner"])
+            session_state["session"] = None
+            session_state["stop"] = None
+            session_state["runner"] = None
+
+
+async def cmd_fetch_workspace_files(
+    expected_sha256: str,
+    sandbox_paths: list[str],
+    *,
+    max_bytes: int = DEFAULT_MAX_WORKSPACE_FILE_BYTES,
+    max_retries: int = DEFAULT_WORKSPACE_STREAM_RETRIES,
+    stall_timeout_sec: float = DEFAULT_STREAM_STALL_TIMEOUT_SEC,
+    emit_file: Any = None,
+) -> int:
+    """Fetch a batch of allowlisted workspace files using ONE Chrome session & token.
+
+    Emits one framed record per requested path (or a single ``session_error: True``
+    frame if the shared Chrome/token lookup fails) while freeing each file buffer
+    immediately after emission so peak worker memory stays bounded to one file.
+    """
+    parsed: list[tuple[str, str, str] | None] = []
+    any_valid = False
+    for raw_path in sandbox_paths:
+        try:
+            parsed.append(validate_workspace_sandbox_path(raw_path))
+            any_valid = True
+        except ValueError:
+            parsed.append(None)
+
+    def _emit_one(meta: dict[str, Any], payload: bytes = b"") -> None:
+        if callable(emit_file):
+            emit_file(meta, payload)
+
+    if not any_valid:
+        for i in range(len(parsed)):
+            _emit_one({"ok": False, "index": i, "code": "invalid_workspace_path"}, b"")
+        return 1
+
+    cap = max(1024, min(HARD_MAX_WORKSPACE_FILE_BYTES, int(max_bytes)))
+    stall_to = max(0.05, float(stall_timeout_sec))
+    retries = max(0, min(5, int(max_retries)))
+
+    sess_info = await _fetch_web_session(expected_sha256, need_token=True)
+    if not sess_info.get("ok"):
+        _emit_one({"ok": False, "session_error": True, **sess_info}, b"")
+        return 1
+    if sess_info["vm_state"] in _SLEEPING_STATES:
+        _emit_one(
+            {
+                "ok": False,
+                "session_error": True,
+                "code": "vm_sleeping",
+                "vm_state": sess_info["vm_state"],
+            },
+            b"",
+        )
+        return 1
+
+    any_ok = False
+    session_state: dict[str, Any] = {"session": None, "stop": None, "runner": None}
+    try:
+        for i, item in enumerate(parsed):
+            if item is None:
+                _emit_one({"ok": False, "index": i, "code": "invalid_workspace_path"}, b"")
+                continue
+            norm_path, encoded_http_path, filename = item
+            meta, raw = await _stream_one_workspace_file(
+                sess_info,
+                norm_path,
+                encoded_http_path,
+                filename,
+                cap=cap,
+                retries=retries,
+                stall_to=stall_to,
+                session_state=session_state,
+            )
+            if meta.get("ok"):
+                any_ok = True
+                _emit_one({"index": i, **meta}, raw)
+            else:
+                _emit_one({"index": i, **meta}, b"")
+            del raw
+    finally:
+        if session_state["stop"] is not None or session_state["runner"] is not None:
+            await _close_noise_session(session_state["stop"], session_state["runner"])
+            session_state["session"] = None
+            session_state["stop"] = None
+            session_state["runner"] = None
+    return 0 if any_ok else 1
+
+
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Isolated Muse Web Noise control worker")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -1681,6 +1839,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_fetch.add_argument("expected_sha256")
     p_fetch.add_argument("sandbox_path")
     p_fetch.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_WORKSPACE_FILE_BYTES)
+
+    p_fetch_batch = sub.add_parser("fetch-workspace-files")
+    p_fetch_batch.add_argument("expected_sha256")
+    p_fetch_batch.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_WORKSPACE_FILE_BYTES)
+    p_fetch_batch.add_argument("sandbox_paths", nargs="+")
     return p
 
 
@@ -1733,7 +1896,7 @@ async def _dispatch(args: argparse.Namespace) -> int:
         finally:
             sys.stdout = proto_stdout
 
-    if args.cmd == "fetch-workspace-file":
+    if args.cmd in ("fetch-workspace-file", "fetch-workspace-files"):
         raw_fd = os.dup(1)
         proto_bin = os.fdopen(raw_fd, "wb")
         try:
@@ -1753,18 +1916,37 @@ async def _dispatch(args: argparse.Namespace) -> int:
                 pass
 
         try:
-            meta, raw_bytes = await cmd_fetch_workspace_file(
+            if args.cmd == "fetch-workspace-file":
+                meta, raw_bytes = await cmd_fetch_workspace_file(
+                    args.expected_sha256,
+                    args.sandbox_path,
+                    max_bytes=int(args.max_bytes),
+                )
+                _write_framed(meta, raw_bytes if meta.get("ok") else b"")
+                return 0 if meta.get("ok") else 1
+            return await cmd_fetch_workspace_files(
                 args.expected_sha256,
-                args.sandbox_path,
+                list(args.sandbox_paths),
                 max_bytes=int(args.max_bytes),
+                emit_file=_write_framed,
             )
-            _write_framed(meta, raw_bytes if meta.get("ok") else b"")
-            return 0 if meta.get("ok") else 1
         except asyncio.CancelledError:
-            _write_framed({"ok": False, "code": "cancelled"})
+            _write_framed(
+                {
+                    "ok": False,
+                    "session_error": args.cmd == "fetch-workspace-files",
+                    "code": "cancelled",
+                }
+            )
             return 130
         except Exception as exc:
-            _write_framed({"ok": False, "code": type(exc).__name__})
+            _write_framed(
+                {
+                    "ok": False,
+                    "session_error": args.cmd == "fetch-workspace-files",
+                    "code": type(exc).__name__,
+                }
+            )
             return 1
         finally:
             try:

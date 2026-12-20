@@ -51,6 +51,7 @@ from approval_cards import ApprovalCards
 from muse_delivery import (
     DEFAULT_NO_EVENT_STALE_SEC,
     DEFAULT_TURN_MAX_SEC,
+    MAX_MEDIA_ATTACHMENTS_PER_TURN,
     MediaAttachment,
     SubscriptionHub,
     StaleCallbackClaim,
@@ -74,6 +75,7 @@ from muse_web_bridge import (
     HARD_WORKSPACE_FILE_MAX_BYTES,
     capture_browser_screenshot,
     fetch_workspace_file,
+    fetch_workspace_files,
     list_native_approvals,
     open_browser_watch_session,
     submit_native_approval,
@@ -227,6 +229,7 @@ ON_RECORD_MAX_CONCURRENT = 4      # max concurrent on_record hook subprocesses
 ON_RECORD_MAX_PENDING = 64        # upper bound on queued/running background hook tasks
 KEEP_AWAKE_RETRY_BASE_SEC = 30.0   # first retry delay after a failed always-on prewarm
 KEEP_AWAKE_RETRY_MAX_SEC = 600.0   # cap for the exponential prewarm backoff
+DEFAULT_MAX_CLOUD_MEDIA_PER_TURN = 6  # cap automatic cloud media fetches per turn
 
 
 @dataclass
@@ -305,6 +308,7 @@ class GatewayConfig:
     enable_live_browser_preview: bool = False
     enable_cloud_media_forwarding: bool = False
     max_cloud_media_bytes: int = DEFAULT_TG_CLOUD_MEDIA_MAX_BYTES
+    max_cloud_media_per_turn: int = DEFAULT_MAX_CLOUD_MEDIA_PER_TURN
     live_preview_interval_sec: float = 5.0
     live_preview_max_duration_sec: int = 60
     web_control_python: str | None = None
@@ -469,6 +473,17 @@ def load_config(path: str | Path, *, check_permissions: bool = True) -> GatewayC
     # Clamp Telegram upload limit to 49 MiB so multipart boundaries never trigger HTTP 413.
     tg_hard_media_cap = min(HARD_WORKSPACE_FILE_MAX_BYTES, 49 * 1024 * 1024)
     max_cloud_media_bytes = max(1024 * 1024, min(tg_hard_media_cap, parsed_max_cloud_media))
+    raw_max_cloud_media_per_turn = raw.get(
+        "max_cloud_media_per_turn",
+        defaults.get("max_cloud_media_per_turn", DEFAULT_MAX_CLOUD_MEDIA_PER_TURN),
+    )
+    if (
+        isinstance(raw_max_cloud_media_per_turn, bool)
+        or not isinstance(raw_max_cloud_media_per_turn, int)
+        or raw_max_cloud_media_per_turn <= 0
+    ):
+        raise ValueError("max_cloud_media_per_turn must be a positive integer")
+    max_cloud_media_per_turn = min(MAX_MEDIA_ATTACHMENTS_PER_TURN, raw_max_cloud_media_per_turn)
     global_enable_streaming = bool(
         raw.get(
             "enable_streaming_replies",
@@ -764,6 +779,7 @@ def load_config(path: str | Path, *, check_permissions: bool = True) -> GatewayC
         enable_live_browser_preview=global_enable_live_preview,
         enable_cloud_media_forwarding=global_enable_cloud_media,
         max_cloud_media_bytes=max_cloud_media_bytes,
+        max_cloud_media_per_turn=max_cloud_media_per_turn,
         live_preview_interval_sec=live_preview_interval,
         live_preview_max_duration_sec=live_preview_max_duration,
         web_control_python=(str(raw.get("web_control_python") or "").strip() or None),
@@ -1248,6 +1264,7 @@ class TelegramNotifier:
         cancel_callback_data: str | None = None,
         draft_id: int | None = None,
         cloud_media_handler: Any = None,
+        cloud_media_batch_handler: Any = None,
     ) -> None:
         self.rt = rt
         self.chat_id = chat_id
@@ -1258,6 +1275,7 @@ class TelegramNotifier:
         self.cancel_callback_data = cancel_callback_data
         self.draft_id = int(draft_id) if draft_id else (secrets.randbelow(2**31 - 1) + 1)
         self.cloud_media_handler = cloud_media_handler
+        self.cloud_media_batch_handler = cloud_media_batch_handler
         self._status_text = ""
         self._using_status_for_stream = False
         self._last_preview_text = ""
@@ -1456,6 +1474,27 @@ class TelegramNotifier:
         )
         return True
 
+    async def publish_cloud_media_batch(
+        self,
+        items: list[tuple[str, MediaAttachment]],
+        *,
+        on_delivered: Any,
+        is_cancelled: Any = None,
+    ) -> None:
+        if self.cloud_media_batch_handler is not None:
+            await self.cloud_media_batch_handler(
+                items,
+                on_delivered=on_delivered,
+                is_cancelled=is_cancelled,
+            )
+            return
+        for media_id, att in items:
+            if callable(is_cancelled) and is_cancelled():
+                return
+            ok = await self.publish_cloud_media(att)
+            if ok is not False:
+                on_delivered(media_id, att)
+
 
 class Gateway(ApprovalCards):
     def __init__(self, cfg: GatewayConfig) -> None:
@@ -1480,6 +1519,7 @@ class Gateway(ApprovalCards):
         self._capture_browser_screenshot = capture_browser_screenshot
         self._open_browser_watch_session = open_browser_watch_session
         self._fetch_workspace_file = fetch_workspace_file
+        self._fetch_workspace_files = fetch_workspace_files
         self._transcribe_audio = transcribe_audio
         self.alert_store: Any = None
         self.scheduler_store: Any = None
@@ -2297,6 +2337,17 @@ class Gateway(ApprovalCards):
             )
             return True
 
+        return await self._upload_cloud_media_bytes(rt, chat_id, thread_id, reply_to, att, raw)
+
+    async def _upload_cloud_media_bytes(
+        self,
+        rt: AccountRuntime,
+        chat_id: int,
+        thread_id: int | None,
+        reply_to: int | None,
+        att: MediaAttachment,
+        raw: bytes,
+    ) -> bool:
         caption = (
             f"📎 {att.label}"
             if att.label and att.label != att.filename
@@ -2402,6 +2453,179 @@ class Gateway(ApprovalCards):
                 thread_id=thread_id,
             )
             return True
+
+    async def _deliver_cloud_media_batch(
+        self,
+        rt: AccountRuntime,
+        chat_id: int,
+        thread_id: int | None,
+        reply_to: int | None,
+        items: list[tuple[str, MediaAttachment]],
+        *,
+        on_delivered: Any,
+        is_cancelled: Any = None,
+    ) -> None:
+        if not items:
+            return
+        if (
+            not self._cloud_media_forwarding_enabled(rt)
+            or not rt.cfg.web_wake_profile
+            or not rt.cfg.web_wake_vm_sha256
+        ):
+            if len(items) <= 2:
+                for media_id, att in items:
+                    if callable(is_cancelled) and is_cancelled():
+                        return
+                    await rt.tg.send_message(
+                        chat_id,
+                        format_media_fallback_notice(att),
+                        reply_to_message_id=reply_to,
+                        thread_id=thread_id,
+                    )
+                    on_delivered(media_id, att)
+            else:
+                sample = "、".join(
+                    (att.filename or att.sandbox_path.rsplit("/", 1)[-1])
+                    for _, att in items[:3]
+                )
+                suffix = " 等" if len(items) > 3 else ""
+                await rt.tg.send_message(
+                    chat_id,
+                    f"📎 Muse 附带了 {len(items)} 个云端媒体文件（未启用直传：{sample}{suffix}），可回复让 Muse 生成临时下载链接。",
+                    reply_to_message_id=reply_to,
+                    thread_id=thread_id,
+                )
+                for media_id, att in items:
+                    on_delivered(media_id, att)
+            return
+
+        max_bytes = int(getattr(self.cfg, "max_cloud_media_bytes", DEFAULT_TG_CLOUD_MEDIA_MAX_BYTES))
+        per_turn_cap = max(
+            1,
+            min(
+                MAX_MEDIA_ATTACHMENTS_PER_TURN,
+                int(getattr(self.cfg, "max_cloud_media_per_turn", DEFAULT_MAX_CLOUD_MEDIA_PER_TURN)),
+            ),
+        )
+        eligible: list[tuple[str, MediaAttachment]] = []
+        limit_mb = max(1, max_bytes // (1024 * 1024))
+        for media_id, att in items:
+            if callable(is_cancelled) and is_cancelled():
+                return
+            if att.byte_len > max_bytes:
+                await rt.tg.send_message(
+                    chat_id,
+                    format_media_fallback_notice(att, reason=f"文件超过直传上限 {limit_mb} MB"),
+                    reply_to_message_id=reply_to,
+                    thread_id=thread_id,
+                )
+                on_delivered(media_id, att)
+            else:
+                eligible.append((media_id, att))
+
+        to_fetch = eligible[:per_turn_cap]
+        overflow = eligible[per_turn_cap:]
+
+        if to_fetch:
+            # Backward-compat guard for callers/tests patching only self._fetch_workspace_file.
+            if (
+                self._fetch_workspace_file is not fetch_workspace_file
+                and self._fetch_workspace_files is fetch_workspace_files
+            ):
+                for media_id, att in to_fetch:
+                    if callable(is_cancelled) and is_cancelled():
+                        return
+                    ok = await self._deliver_cloud_media(rt, chat_id, thread_id, reply_to, att)
+                    if ok is not False:
+                        on_delivered(media_id, att)
+            else:
+                extra_kw = {"worker_python": self.cfg.web_control_python} if self.cfg.web_control_python else {}
+                session_notice_sent = False
+
+                async def _on_file(idx: int, raw: bytes | None, meta: dict[str, Any]) -> None:
+                    nonlocal session_notice_sent
+                    media_id, att = to_fetch[idx]
+                    meta_d = meta if isinstance(meta, dict) else {}
+                    code = str(meta_d.get("code") or "unavailable")
+                    if meta_d.get("session_error") and raw is None:
+                        if not session_notice_sent:
+                            session_notice_sent = True
+                            log.warning(
+                                "[%s] Telegram cloud media batch session failed (count=%d code=%s)",
+                                rt.cfg.name,
+                                len(to_fetch),
+                                code,
+                            )
+                            await rt.tg.send_message(
+                                chat_id,
+                                f"📎 Muse 附带了 {len(to_fetch)} 个云端媒体文件，本次直传失败（{code}），可回复让 Muse 生成临时下载链接。",
+                                reply_to_message_id=reply_to,
+                                thread_id=thread_id,
+                            )
+                        on_delivered(media_id, att)
+                        return
+                    if raw is None:
+                        err_type = str(meta_d.get("error_type") or "")
+                        got_bytes = meta_d.get("bytes_received")
+                        attempts = meta_d.get("attempts")
+                        log.warning(
+                            "[%s] Telegram cloud media fetch unavailable (file=%s code=%s error_type=%s bytes=%s attempts=%s)",
+                            rt.cfg.name,
+                            att.filename,
+                            code,
+                            err_type or "-",
+                            got_bytes if got_bytes is not None else "-",
+                            attempts if attempts is not None else "-",
+                        )
+                        await rt.tg.send_message(
+                            chat_id,
+                            format_media_fallback_notice(att, reason=code),
+                            reply_to_message_id=reply_to,
+                            thread_id=thread_id,
+                        )
+                        on_delivered(media_id, att)
+                        return
+                    await self._upload_cloud_media_bytes(rt, chat_id, thread_id, reply_to, att, raw)
+                    on_delivered(media_id, att)
+
+                try:
+                    await self._fetch_workspace_files(
+                        rt.cfg.name,
+                        rt.cfg.web_wake_profile,
+                        rt.cfg.web_wake_vm_sha256,
+                        [att.sandbox_path for _, att in to_fetch],
+                        on_file=_on_file,
+                        max_bytes=max_bytes,
+                        is_cancelled=is_cancelled,
+                        **extra_kw,
+                    )
+                except (PermissionError, FileNotFoundError, OSError, ValueError) as exc:
+                    log.warning("[%s] Cloud media batch fetch failed (%s)", rt.cfg.name, type(exc).__name__)
+                    if not session_notice_sent:
+                        session_notice_sent = True
+                        await rt.tg.send_message(
+                            chat_id,
+                            f"📎 Muse 附带了 {len(to_fetch)} 个云端媒体文件，本次直传失败（{type(exc).__name__}），可回复让 Muse 生成临时下载链接。",
+                            reply_to_message_id=reply_to,
+                            thread_id=thread_id,
+                        )
+                    for media_id, att in to_fetch:
+                        on_delivered(media_id, att)
+
+        if overflow and not (callable(is_cancelled) and is_cancelled()):
+            sample = "、".join(
+                (att.filename or att.sandbox_path.rsplit("/", 1)[-1])
+                for _, att in overflow[:3]
+            )
+            suffix = " 等" if len(overflow) > 3 else ""
+            await rt.tg.send_message(
+                chat_id,
+                f"📎 另有 {len(overflow)} 个云端媒体文件超过单轮直传上限（{per_turn_cap} 个），未自动拉取：{sample}{suffix}。如需下载，请让 Muse 分批发送或生成临时链接。",
+                reply_to_message_id=reply_to,
+                thread_id=thread_id,
+            )
+            for media_id, att in overflow:
+                on_delivered(media_id, att)
 
     @staticmethod
     def _parse_watch_callback_data(data: str) -> tuple[str, str] | None:
@@ -4318,6 +4542,15 @@ class Gateway(ApprovalCards):
                                 cloud_media_handler=lambda att, _rt=rt, _cid=chat_id, _tid=thread_id, _rto=reply_to: (
                                     self._deliver_cloud_media(_rt, _cid, _tid, _rto, att)
                                 ),
+                                cloud_media_batch_handler=(
+                                    lambda batch, *, on_delivered, is_cancelled=None, _rt=rt, _cid=chat_id, _tid=thread_id, _rto=reply_to: (
+                                        self._deliver_cloud_media_batch(
+                                            _rt, _cid, _tid, _rto, batch,
+                                            on_delivered=on_delivered,
+                                            is_cancelled=is_cancelled,
+                                        )
+                                    )
+                                ),
                             )
                             driver = TurnDriver(
                                 account=rt.cfg.name,
@@ -5075,6 +5308,15 @@ class Gateway(ApprovalCards):
                 ),
                 cloud_media_handler=lambda att, _rt=rt, _cid=chat_id, _tid=thread_id: (
                     self._deliver_cloud_media(_rt, _cid, _tid, None, att)
+                ),
+                cloud_media_batch_handler=(
+                    lambda batch, *, on_delivered, is_cancelled=None, _rt=rt, _cid=chat_id, _tid=thread_id: (
+                        self._deliver_cloud_media_batch(
+                            _rt, _cid, _tid, None, batch,
+                            on_delivered=on_delivered,
+                            is_cancelled=is_cancelled,
+                        )
+                    )
                 ),
             )
             driver = TurnDriver(

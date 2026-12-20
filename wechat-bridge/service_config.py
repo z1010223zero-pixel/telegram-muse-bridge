@@ -17,6 +17,7 @@ DEFAULT_TOKEN_STALE_GRACE_SEC = 3600
 DEFAULT_EXPIRY_ALERT_REPEAT_SEC = 3600
 DEFAULT_POLL_FAIL_ALERT_SEC = 600
 DEFAULT_ALERT_WEBHOOK_TIMEOUT_SEC = 10.0
+DEFAULT_MAX_CLOUD_MEDIA_PER_TURN = 6
 WAKE_PROFILE_RE = re.compile(r"muse-wake-[a-z0-9-]+")
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
 
@@ -81,6 +82,7 @@ class WeChatGatewayConfig:
     enable_native_approvals: bool = False
     enable_browser_screenshots: bool = False
     enable_cloud_media_forwarding: bool = False
+    max_cloud_media_per_turn: int = DEFAULT_MAX_CLOUD_MEDIA_PER_TURN
     web_control_python: str | None = None
     accounts: tuple[WeChatAccountConfig, ...] = ()
 
@@ -199,6 +201,8 @@ def _optional_command(raw: object, field_name: str) -> list[str] | None:
 
 
 def _bounded_int(raw: object, default: int, minimum: int, maximum: int, name: str) -> int:
+    if isinstance(raw, bool):
+        raise ValueError(f"{name} must be an integer")
     try:
         value = int(raw if raw is not None else default)
     except (TypeError, ValueError) as exc:
@@ -429,6 +433,13 @@ def load_wechat_config(path: str | Path) -> WeChatGatewayConfig:
         enable_native_approvals=enable_native_approvals,
         enable_browser_screenshots=enable_browser_screenshots,
         enable_cloud_media_forwarding=enable_cloud_media_forwarding,
+        max_cloud_media_per_turn=_bounded_int(
+            raw.get("max_cloud_media_per_turn"),
+            DEFAULT_MAX_CLOUD_MEDIA_PER_TURN,
+            1,
+            24,
+            "max_cloud_media_per_turn",
+        ),
         web_control_python=web_control_python,
         accounts=tuple(accounts),
     )

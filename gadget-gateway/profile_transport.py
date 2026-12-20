@@ -16,7 +16,7 @@ import subprocess
 import sys
 
 ACTIONS = {"wake", "list-approvals", "decide-approval", "capture-browser",
-           "watch-browser", "fetch-workspace-file"}
+           "watch-browser", "fetch-workspace-file", "fetch-workspace-files"}
 MAX_HEADER = 16384
 ROOT = Path(__file__).resolve().parent
 
@@ -65,7 +65,7 @@ def serve(sock, binding):
                 raise ValueError("incomplete worker request")
             data += part
         args = json.loads(data)
-        if (not isinstance(args, list) or not 2 <= len(args) <= 24
+        if (not isinstance(args, list) or not 2 <= len(args) <= 32
                 or not all(isinstance(x, str) and "\x00" not in x for x in args)
                 or args[0] not in ACTIONS or args[1] != binding
                 or (args[0] == "wake" and len(args) != 2)

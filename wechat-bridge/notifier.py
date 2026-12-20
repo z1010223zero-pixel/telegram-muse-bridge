@@ -483,6 +483,7 @@ class WeChatNotifier:
         turn_id: str,
         emit_status_messages: bool = False,
         cloud_media_handler: Callable[[MediaAttachment], Awaitable[bool]] | None = None,
+        cloud_media_batch_handler: Callable[..., Awaitable[None]] | None = None,
     ) -> None:
         self.manager = manager
         self.account = account
@@ -490,6 +491,7 @@ class WeChatNotifier:
         self.turn_id = turn_id
         self.emit_status_messages = emit_status_messages
         self.cloud_media_handler = cloud_media_handler
+        self.cloud_media_batch_handler = cloud_media_batch_handler
         self._status_visible = False
 
     @property
@@ -576,6 +578,27 @@ class WeChatNotifier:
             first=False,
             message_id=f"media-fallback:{attachment.media_id}",
         )
+
+    async def publish_cloud_media_batch(
+        self,
+        items: list[tuple[str, MediaAttachment]],
+        *,
+        on_delivered: Callable[[str, MediaAttachment], None],
+        is_cancelled: Callable[[], bool] | None = None,
+    ) -> None:
+        if self.cloud_media_batch_handler is not None:
+            await self.cloud_media_batch_handler(
+                items,
+                on_delivered=on_delivered,
+                is_cancelled=is_cancelled,
+            )
+            return
+        for media_id, att in items:
+            if callable(is_cancelled) and is_cancelled():
+                return
+            ok = await self.publish_cloud_media(att)
+            if ok is not False:
+                on_delivered(media_id, att)
 
     async def publish(
         self, text: str, *, first: bool, message_id: str | None = None

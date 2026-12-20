@@ -35,7 +35,8 @@
     "enable_streaming_replies": true,
     "stream_edit_interval_sec": 1.5,
     "enable_cloud_media_forwarding": false,
-    "max_cloud_media_bytes": 51380224
+    "max_cloud_media_bytes": 51380224,
+    "max_cloud_media_per_turn": 6
   },
   "accounts": [
     {
