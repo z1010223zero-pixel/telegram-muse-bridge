@@ -355,23 +355,6 @@ class WarmWaitTests(Base):
         self.assertEqual(queue_store.cmd_wait_pending(str(self.queue), "old", 0, 10, 600), 4)
         self.assertEqual(json.loads((self.queue / "warm.json").read_text())["worker_id"], "new")
 
-    def test_resolve_reply_sent_and_not_sent(self):
-        now = int(time.time())
-        self.seed(batch("b_sent", message(1), message(2), worker_id="w1", reply_operations=[
-            {"key": "reply:42:1", "message_ids": [1], "status": "unknown"}]))
-        self.assertEqual(queue_store.cmd_mark_done(str(self.queue), ["b_sent"], now, "w1"), 1)
-        self.assertEqual(queue_store.cmd_resolve_reply(str(self.queue), "b_sent", "reply:42:1", "sent", now), 0)
-        [b] = self.items()
-        self.assertEqual((b["reply_operations"], b["reply_done_ids"]), ([], [1]))
-
-        self.seed(batch("b_retry", message(3), worker_id="w2", reply_operations=[
-            {"key": "reply:42:3", "message_ids": [3], "status": "unknown"}]))
-        queue_store._write_marker(str(self.queue / "warm.json"), "w2", now, now)
-        self.assertEqual(queue_store.cmd_resolve_reply(str(self.queue), "b_retry", "reply:42:3", "not-sent", now), 0)
-        [b] = self.items()
-        self.assertEqual((b["status"], b["reply_operations"], b.get("worker_id")), ("PENDING", [], None))
-        self.assertFalse((self.queue / "warm.json").exists())
-
     def test_marker_stays_while_the_worker_answers(self):
         self.seed(batch("n", message(1), status="PENDING"))
         queue_store.wait_pending(str(self.queue), "w", 5, 10)

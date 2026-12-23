@@ -81,7 +81,7 @@ def record(state_dir, config_path, chat_id, thread_id, messages, text, reply_id,
         if not entries:
             return
         source = int(messages[-1]["message_id"])
-        entries.append((source, {"at": at, "message_id": int(reply_id or source), "role": "assistant", "text": text}))
+        entries.append((source, {"at": at, "message_id": int(reply_id) if reply_id is not None else None, "role": "assistant", "text": text}))
         data["recorded_reply_operations"] = (operations + [operation_id])[-200:]
         data["handled_message_ids"] = handled[-50:]
         data["recent_turns"] = ((data.get("recent_turns") or []) + [e for _, e in entries])[-100:]
@@ -276,6 +276,9 @@ def main():
         completed = set(current.get("reply_done_ids") or []) | set(current.get("reply_skipped_ids") or [])
         remaining = [i for i in by_id if i not in completed]
         result["remaining_message_ids"] = remaining
+        if current.get("manual_resolutions"):
+            result["manually_reconciled"] = True
+            result["remaining_callback_ids"] = [c["callback_id"] for c in current.get("callbacks", [])]
         result["acked"] = not remaining and not current.get("callbacks")
         if result["acked"]:
             if queue_store.cmd_mark_done(queue_dir, [args.batch_id], int(time.time()), owner) != 0:

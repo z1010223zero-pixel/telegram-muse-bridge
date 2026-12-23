@@ -74,7 +74,7 @@ Telegram ── long-poll getUpdates (.watch.lock 单消费者) ──> telegram
 | :--- | :--- | :--- |
 | **消息卡在 `PROCESSING` 未回复** | `python3 ~/workspace/telegram-bridge/bin/queue_store.py inspect` | 超过 600s 自动进入 `RETRY`；未发送的任务可立即重投：先确认当前 worker_id，再执行 `release-batch.sh --worker-id <worker_id> <batch_id>`。已尝试发送的任务必须消耗有限重试额度；永久拒绝（如 403）进入死信，429 遵守退避及 retry_after |
 | **出现死信任务（`DEAD_LETTER > 0`）** | `cat ~/workspace/telegram-bridge/queue/dead_letter.jsonl` | 排查 `last_error` 字段，人工确认后可重新入队或归档清理 |
-| **发送超时进入 `UNKNOWN` 态** | `cat ~/.cache/telegram-send-ledger.json` | 在 Telegram 人工核实是否已送达；确认后再执行 `python3 ~/workspace/telegram-bridge/bin/queue_store.py resolve-reply --batch-id <batch_id> --key <op_key> --outcome sent\|not-sent`（`sent` 会标记已完成以便 `ack-batch.sh` 结单；`not-sent` 会重新入队，若 ledger 中同 `key` 仍为 `UNKNOWN`，仅在确认未送达后清理该条 ledger 记录再重试） |
+| **发送状态 UNKNOWN** | 核实 Telegram 实际投递情况 | 见下文「人工对账」；不要编辑 ledger 或直接 ACK。 |
 | **维护期间需要临时停机** | `touch ~/workspace/telegram-bridge/queue/bridge.stop` | 轮询脚本立刻进入静默暂停；恢复只需 `rm ~/workspace/telegram-bridge/queue/bridge.stop` |
 | **未授权用户/群被拦截需放行** | `cat ~/workspace/telegram-bridge/queue/unknown_senders.json` | 仅在 Muse 主会话确认后，将用户 ID 加入 Hook `allowlist` 或将群 ID 加入 `config.json` 的 `security.allowed_group_ids` |
 
@@ -93,3 +93,31 @@ cp -a ~/workspace/custom-connectors/custom.telegram-bot.bak-<TS>/bin/telegram_bo
 rm -f ~/workspace/telegram-bridge/queue/bridge.stop
 bash ~/workspace/telegram-bridge/bin/doctor.sh
 ```
+
+
+### 人工对账（Mode 1）
+
+先在 Telegram 核实整个回复（含全部分片）。仅对已停止发送的
+`unknown` / `sending` 操作，使用运行 bridge 的同一用户、HOME 和
+`TELEGRAM_SEND_LEDGER` 环境。若命令报告 chat 正忙，稍后重新查看 Telegram 再决定。
+
+```sh
+# 确认整条回复已送达：只让 worker 补记原文，不重新发送。
+python3 ~/workspace/telegram-bridge/bin/queue_store.py resolve-reply \
+  --batch-id BATCH --key KEY --outcome sent
+# 仅当所有分片均确定未送达时，用新尝试键重试原正文、原分组：
+python3 ~/workspace/telegram-bridge/bin/queue_store.py resolve-reply \
+  --batch-id BATCH --key KEY --outcome not-sent --confirm-none-delivered
+```
+
+命令本身不发送、不整批 ACK，释放旧 owner、重设本批重试预算，将原操作交回
+worker。原 ledger 不作删除或覆盖。如果任一分片为 SENT、只有部分收到、或无法
+确定全部结果，不要重发全文；保留记录，人工补齐/核实后才能按 sent 补记。
+若是已耗尽预算的 UNKNOWN 死信，命令额外加 `--from-dead-letter`；
+使用该批最新死信记录，原件不变，永久恢复回执在 `queue/resolution-receipts/`。
+若在写入中途退出，以同样的参数重跑；勿删除回执或自行修改队列。
+
+对账后的批次会用新 owner 正常处理剩余消息和 callback。仅在主会话**已完成**
+相应工作时，对这个批次用 `ack-batch.sh --worker-id OWNER` 并逐个提供剩余
+`--handled-message-id ID`、`--handled-callback-id ID`；普通回复由 reply.py 自动处理。
+不要把未处理项的 ID 当作批量清除参数。
