@@ -265,6 +265,11 @@ PYTHONPATH=gadget-gateway python3 gadget-gateway/tests/test_socket_io.py        
 - [x] **v3.6.0**: Single-session persistent `/watch` Noise streaming, SQLite 30-day TTL retention + periodic `WAL TRUNCATE`, cross-user `muse_doctor.py preflight` worker probe, pure-stdlib `scripts/setup.py` onboarding wizard, and idempotent `scripts/deploy.sh`
 - [ ] **Phase 4B (Gated)**: Exclusive human takeover (`browser_task.takeover`) — intentionally fail-closed until Muse exposes a third-party pause-write-lock API (X11 `:98` / `403` debug lease evidence documented in `docs/MUSE_REMOTE_CONTROL_PHASE4_NOTES.md`)
 
+## Contributors
+
+- [@z1010223zero-pixel](https://github.com/z1010223zero-pixel) — creator and maintainer
+- [@sinamp00](https://github.com/sinamp00) — always-on mode, keep-alive Telegram connections, `/ping`, `on_record` hook fixes, Mode 1 fast replies, Persian documentation
+
 ## Star & Support
 
 If **Telegram & WeChat Muse Bridge** helps you run your Meta Muse 24/7 from your phone, consider giving this repo a **Star ⭐** — it helps more Meta Muse & self-hosted AI builders discover the project!

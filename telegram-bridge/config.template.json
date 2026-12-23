@@ -36,7 +36,8 @@
     "typing_keeper_enabled": true,
     "typing_max_secs": 300,
     "stuck_watchdog_enabled": true,
-    "stuck_threshold_secs": 240
+    "stuck_threshold_secs": 240,
+    "stuck_hint": ""
   },
   "notifications": {
     "default_chat_id": "",

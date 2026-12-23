@@ -42,6 +42,7 @@ TYPING_KEEPER_ENABLED="true"
 TYPING_MAX_SECS=300
 STUCK_WATCHDOG_ENABLED="true"
 STUCK_THRESHOLD_SECS=240
+STUCK_HINT=""
 
 if [[ -s "$CONFIG_FILE" ]]; then
   cfg_bot="$(jq -r '.bot_username // empty' "$CONFIG_FILE" 2>/dev/null || true)"
@@ -62,6 +63,7 @@ if [[ -s "$CONFIG_FILE" ]]; then
   if [[ -n "$cfg_upd" ]]; then
     ALLOWED_UPDATES="$cfg_upd"
   fi
+  STUCK_HINT="$(jq -r '.companions.stuck_hint // empty' "$CONFIG_FILE" 2>/dev/null || true)"
 fi
 
 QUEUE_DIR="$HOME/workspace/telegram-bridge/queue"
@@ -184,10 +186,28 @@ touch_heartbeat() {
   chmod 600 "$HEARTBEAT" 2>/dev/null || true
 }
 
+WARM="$QUEUE_DIR/warm.json"
+# A worker is waiting for messages, answering one, or just starting.
+warm_worker_active() {
+  local hb
+  [[ -s "$WARM" ]] || return 1
+  hb="$(jq -r '.last_heartbeat // 0' "$WARM" 2>/dev/null || printf '0')"
+  [[ "$hb" =~ ^[0-9]+$ ]] && (( $1 - hb < 60 ))
+}
+
 state="$(hook_state_get)"
 offset="$(printf '%s' "$state" | jq -r '.offset // empty')"
 
-args=(get-updates --timeout 25 --allowed-updates "$ALLOWED_UPDATES")
+# Work that is already waiting (released batch, due retry) must not sit behind a
+# 25s long poll.
+poll_timeout=25
+if [[ "$(jq -r --argjson now "$(date +%s)" 'any(.[]; .status == "PENDING" or .status == "queued" or (.status == "RETRY" and (.next_retry_at // 0) <= $now))' "$PENDING" 2>/dev/null || printf 'false')" == "true" ]]; then
+  poll_timeout=0
+  # A busy worker will collect it: keep listening briefly instead of spinning.
+  if warm_worker_active "$(date +%s)"; then poll_timeout=4; fi
+fi
+
+args=(get-updates --timeout "$poll_timeout" --allowed-updates "$ALLOWED_UPDATES")
 if [[ -n "$offset" ]]; then
   args+=(--offset "$offset")
 fi
@@ -392,26 +412,30 @@ if [[ "$(printf '%s' "$new_messages" | jq -r 'length')" != "0" || "$(printf '%s'
   printf '%s' "$new_batches" | python3 "$QUEUE_STORE" --queue-dir "$QUEUE_DIR" enqueue --now "$now_s" >/dev/null
 fi
 
-# Light "typing..." in each (chat_id, message_thread_id) bucket. Best-effort only.
-if [[ "$(printf '%s' "$new_messages" | jq -r 'length')" != "0" ]]; then
-  while IFS=$'\t' read -r cid tid; do
-    [[ -n "$cid" ]] || continue
-    if [[ -n "$tid" && "$tid" != "null" ]]; then
-      python3 "$HELPER" send-chat-action --chat-id "$cid" --message-thread-id "$tid" --action typing >/dev/null 2>&1 || true
-    else
-      python3 "$HELPER" send-chat-action --chat-id "$cid" --action typing >/dev/null 2>&1 || true
-    fi
-  done < <(printf '%s' "$new_messages" | jq -r 'unique_by([.chat_id, .message_thread_id])[] | "\(.chat_id)\t\(.message_thread_id // "")"')
+# "typing..." and the ack reaction are cosmetic network calls, so they run in the
+# background and never delay the wake. typing_keeper.py (below) sends its first
+# "typing..." immediately, so a separate one is only needed without it.
+if [[ "$DRY" != "1" && "$(printf '%s' "$new_messages" | jq -r 'length')" != "0" ]]; then
+  if [[ "$TYPING_KEEPER_ENABLED" != "true" || ! -f "$HOME/workspace/telegram-bridge/bin/typing_keeper.py" ]]; then
+    while IFS=$'\t' read -r cid tid; do
+      [[ -n "$cid" ]] || continue
+      tid_args=()
+      if [[ -n "$tid" && "$tid" != "null" ]]; then tid_args=(--message-thread-id "$tid"); fi
+      nohup python3 "$HELPER" send-chat-action --chat-id "$cid" "${tid_args[@]}" --action typing >/dev/null 2>&1 </dev/null 8>&- &
+    done < <(printf '%s' "$new_messages" | jq -r 'unique_by([.chat_id, .message_thread_id])[] | "\(.chat_id)\t\(.message_thread_id // "")"')
+  fi
   if [[ "$ACK_REACTIONS" == "true" ]]; then
-    while IFS=$'	' read -r cid mid; do
+    while IFS=$'\t' read -r cid mid; do
       [[ -n "$cid" && -n "$mid" ]] || continue
-      python3 "$HELPER" react --chat-id "$cid" --message-id "$mid" --emoji "👀" >/dev/null 2>&1 || true
+      nohup python3 "$HELPER" react --chat-id "$cid" --message-id "$mid" --emoji "👀" >/dev/null 2>&1 </dev/null 8>&- &
     done < <(printf '%s' "$new_messages" | jq -r '.[] | select(.media_kind != "service") | "\(.chat_id)\t\(.message_id)"')
   fi
 fi
 
 if [[ "$DRY" != "1" && "$(printf '%s' "$new_messages" | jq -r 'length')" != "0" ]]; then
   _BIN_DIR="$HOME/workspace/telegram-bridge/bin"
+  hint_args=()
+  if [[ -n "$STUCK_HINT" ]]; then hint_args=(--hint "$STUCK_HINT"); fi
   while IFS=$'\t' read -r cid tid mid; do
     [[ -n "$cid" && -n "$mid" ]] || continue
     [[ "$tid" == "-" ]] && tid=""
@@ -419,7 +443,7 @@ if [[ "$DRY" != "1" && "$(printf '%s' "$new_messages" | jq -r 'length')" != "0" 
       nohup python3 "$_BIN_DIR/typing_keeper.py" --chat-id "$cid" --message-id "$mid" --thread-id "${tid:-null}" --max-secs "$TYPING_MAX_SECS" >/dev/null 2>&1 </dev/null 8>&- &
     fi
     if [[ "$STUCK_WATCHDOG_ENABLED" == "true" && -f "$_BIN_DIR/stuck_watchdog.py" ]]; then
-      nohup python3 "$_BIN_DIR/stuck_watchdog.py" --chat-id "$cid" --message-id "$mid" --thread-id "${tid:-null}" --threshold "$STUCK_THRESHOLD_SECS" >/dev/null 2>&1 </dev/null 8>&- &
+      nohup python3 "$_BIN_DIR/stuck_watchdog.py" --chat-id "$cid" --message-id "$mid" --thread-id "${tid:-null}" --threshold "$STUCK_THRESHOLD_SECS" "${hint_args[@]}" >/dev/null 2>&1 </dev/null 8>&- &
     fi
   done < <(printf '%s' "$new_messages" | jq -r '[.[] | select(.media_kind != "service")] | group_by([.chat_id, .message_thread_id])[] | max_by(.message_id) | "\(.chat_id)\t\(.message_thread_id // "-")\t\(.message_id)"')
 fi
@@ -435,39 +459,34 @@ fi
 if [[ "$DRY" == "1" ]]; then
   silent "dry run: poll finished cleanly"
 fi
-to_wake="$(python3 "$QUEUE_STORE" --queue-dir "$QUEUE_DIR" reclaim-and-list --now "$now_s" --reclaim-secs "$RECLAIM_SECS")"
-
-if [[ "$(printf '%s' "$to_wake" | jq -r 'length')" == "0" ]]; then
+claim="$(python3 "$QUEUE_STORE" --queue-dir "$QUEUE_DIR" poller-claim --now "$(date +%s)" --reclaim-secs "$RECLAIM_SECS")"
+claim_status="$(printf '%s' "$claim" | jq -r '.status')"
+if [[ "$claim_status" == "warm" ]]; then
+  log "warm_worker_active" '{}'
+  silent "warm worker active"
+elif [[ "$claim_status" != "claimed" ]]; then
   silent "no new telegram messages"
 fi
+worker_id="$(printf '%s' "$claim" | jq -r '.worker_id')"
+to_wake="$(printf '%s' "$claim" | jq -c '.batches')"
 
-# --- warm worker owns queued batches while its heartbeat is fresh ---
-WARM="$QUEUE_DIR/warm.json"
-if [[ -s "$WARM" ]]; then
-  warm_hb="$(jq -r '.last_heartbeat // 0' "$WARM" 2>/dev/null || printf '0')"
-  if [[ "$warm_hb" =~ ^[0-9]+$ ]] && (( now_s - warm_hb < 60 )); then
-    log "warm_worker_active" "$(jq -cn --argjson n "$(printf '%s' "$to_wake" | jq -r 'length')" '{queued_batches: $n}')"
-    silent "warm worker active"
-  fi
-fi
-
+# poller-claim already attached public chat context without internal reply journals.
 wake_messages="$(printf '%s' "$to_wake" | jq -c '[.[].messages[]]')"
 wake_callbacks="$(printf '%s' "$to_wake" | jq -c '[.[].callbacks[]]')"
 wake_batch_ids="$(printf '%s' "$to_wake" | jq -c '[.[].batch_id]')"
 allowlist="$(printf '%s' "$state" | jq -c '.allowlist // []')"
 payload="$(jq -cn --argjson batches "$to_wake" --argjson messages "$wake_messages" \
   --argjson callbacks "$wake_callbacks" --argjson allowlist "$allowlist" \
-  --argjson batch_ids "$wake_batch_ids" \
-  '{batches: $batches, messages: $messages, callbacks: $callbacks, allowlist: $allowlist, batch_ids: $batch_ids}')"
+  --argjson batch_ids "$wake_batch_ids" --arg worker_id "$worker_id" \
+  '{batches: $batches, messages: $messages, callbacks: $callbacks, allowlist: $allowlist, batch_ids: $batch_ids, worker_id: $worker_id}')"
 log "messages_received" "$(jq -cn --argjson n "$(printf '%s' "$wake_messages" | jq -r 'length')" \
   --argjson c "$(printf '%s' "$wake_callbacks" | jq -r 'length')" '{count: $n, callbacks: $c}')"
 
-# Mark inflight BEFORE wake under lock; revert on wake failure.
+# Claim and lease were set atomically before constructing this payload.
 mapfile -t wake_id_arr < <(printf '%s' "$wake_batch_ids" | jq -r '.[]')
-python3 "$QUEUE_STORE" --queue-dir "$QUEUE_DIR" mark-processing --now "$now_s" "${wake_id_arr[@]}"
 if wake "telegram messages received" "$payload"; then
   : # unreachable on success: wake() exits 0 inside _hatch_hook_emit
 else
   log "wake_failed" "$(jq -cn --argjson ids "$wake_batch_ids" '{batch_ids: $ids}')"
-  python3 "$QUEUE_STORE" --queue-dir "$QUEUE_DIR" mark-retry --now "$now_s" --reason "wake_failed" "${wake_id_arr[@]}"
+  python3 "$QUEUE_STORE" --queue-dir "$QUEUE_DIR" mark-retry --now "$(date +%s)" --worker-id "$worker_id" --reason "wake_failed" "${wake_id_arr[@]}"
 fi

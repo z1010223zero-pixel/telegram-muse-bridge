@@ -97,6 +97,144 @@ class TestPhase2Reliability(unittest.TestCase):
             self.assertEqual(r2["status"], "UNKNOWN")
             self.assertEqual(call_count["n"], 1)
 
+    def test_real_send_transport_does_not_retry_ambiguous_response(self):
+        import urllib.error
+        from unittest.mock import patch
+        tb = load_tb()
+        for failure in (TimeoutError("accepted then timeout"),
+                        urllib.error.HTTPError("https://mock.invalid", 503, "ambiguous", {}, None)):
+            with self.subTest(failure=type(failure).__name__), tempfile.TemporaryDirectory() as tmp:
+                tb.LEDGER_PATH = os.path.join(tmp, "ledger.json")
+                attempts = []
+                class Opener:
+                    def open(self, request, timeout):
+                        attempts.append(request)
+                        if len(attempts) == 1:
+                            if isinstance(failure, urllib.error.HTTPError):
+                                import io
+                                failure.fp = io.BytesIO(b'{"ok":false,"error_code":503}')
+                            raise failure
+                        raise AssertionError("sendMessage must not retry an ambiguous response")
+                with patch.object(tb.urllib.request, "build_opener", return_value=Opener()), patch.object(tb.time, "sleep"):
+                    r = tb.send_text("123", "hello", idempotency_key="ambiguous")
+                    self.assertEqual(r["status"], "UNKNOWN")
+                    self.assertEqual(len(attempts), 1)
+                    r = tb.send_text("123", "hello", idempotency_key="ambiguous")
+                    self.assertEqual(r["status"], "UNKNOWN")
+                    self.assertEqual(len(attempts), 1)
+
+    def test_send_transport_defers_rate_limit_to_queue(self):
+        import io
+        import urllib.error
+        from unittest.mock import Mock, patch
+
+        tb = load_tb()
+        bodies = [
+            (b'{"ok":false,"error_code":429,"parameters":{"retry_after":120}}', "FAILED"),
+            (b"not JSON", "UNKNOWN"),
+            (b'{"ok":false,"error_code":429,"parameters":{"retry_after":"oops"}}', "UNKNOWN"),
+            (b'{"ok":true,"result":{"message_id":123}}', "UNKNOWN"),
+        ]
+        for body, ledger_status in bodies:
+            with self.subTest(body=body), tempfile.TemporaryDirectory() as tmp:
+                tb.LEDGER_PATH = os.path.join(tmp, "ledger.json")
+                opener = Mock()
+                opener.open.side_effect = urllib.error.HTTPError(
+                    "https://mock.invalid", 429, "rate limited", {}, io.BytesIO(body))
+                with patch.object(tb.urllib.request, "build_opener", return_value=opener), patch.object(tb.time, "sleep") as sleep:
+                    result = tb.send_text("123", "hello", idempotency_key="rate-limit", structured_failure=True)
+                    self.assertFalse(result["ok"])
+                    if ledger_status == "FAILED":
+                        self.assertEqual((result["error_code"], result["parameters"]["retry_after"]), (429, 120))
+                    else:
+                        self.assertEqual(result["status"], "UNKNOWN")
+                    self.assertEqual(tb._ledger_lookup("123", "rate-limit")["status"], ledger_status)
+                    self.assertEqual(opener.open.call_count, 1)
+                    sleep.assert_not_called()
+
+    def test_direct_send_retries_short_rate_limit_and_defers_long_one(self):
+        import io
+        import urllib.error
+        from unittest.mock import Mock, patch
+
+        tb = load_tb()
+        with tempfile.TemporaryDirectory() as tmp:
+            tb.LEDGER_PATH = os.path.join(tmp, "ledger.json")
+            ok_resp = Mock()
+            ok_resp.__enter__ = Mock(return_value=ok_resp)
+            ok_resp.__exit__ = Mock(return_value=False)
+            ok_resp.read.return_value = b'{"ok":true,"result":{"message_id":777}}'
+            err_429 = urllib.error.HTTPError(
+                "https://mock.invalid", 429, "rate limited", {},
+                io.BytesIO(b'{"ok":false,"error_code":429,"parameters":{"retry_after":2}}'),
+            )
+            opener = Mock()
+            opener.open.side_effect = [err_429, ok_resp]
+            with patch.object(tb.urllib.request, "build_opener", return_value=opener), patch.object(tb.time, "sleep") as sleep:
+                result = tb.send_text("123", "hello", idempotency_key="direct-short")
+                self.assertTrue(result["ok"])
+                self.assertEqual(opener.open.call_count, 2)
+                sleep.assert_called_once_with(2)
+
+            long_err = urllib.error.HTTPError(
+                "https://mock.invalid", 429, "rate limited", {},
+                io.BytesIO(b'{"ok":false,"error_code":429,"parameters":{"retry_after":120}}'),
+            )
+            opener2 = Mock()
+            opener2.open.side_effect = long_err
+            with patch.object(tb.urllib.request, "build_opener", return_value=opener2), patch.object(tb.time, "sleep") as sleep:
+                result = tb.send_text("123", "hello", idempotency_key="direct-long")
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["error_code"], 429)
+                self.assertEqual(opener2.open.call_count, 1)
+                sleep.assert_not_called()
+
+    def test_incomplete_or_invalid_transport_response_is_journaled_unknown(self):
+        import http.client
+        from unittest.mock import patch
+        tb = load_tb()
+        for failure in (http.client.IncompleteRead(b'{"ok":'), ValueError("malformed JSON")):
+            with self.subTest(failure=type(failure).__name__), tempfile.TemporaryDirectory() as tmp:
+                tb.LEDGER_PATH = os.path.join(tmp, "ledger.json")
+                attempts = []
+                def broken(method, payload=None, retries=None):
+                    attempts.append(method)
+                    raise failure
+                with patch.object(tb, "call", side_effect=broken):
+                    first = tb.send_text("123", "hello", idempotency_key="bad-response")
+                    second = tb.send_text("123", "hello", idempotency_key="bad-response")
+                    self.assertEqual((first["status"], second["status"], len(attempts)), ("UNKNOWN", "UNKNOWN", 1))
+                    self.assertEqual(tb._ledger_lookup("123", "bad-response")["status"], "UNKNOWN")
+
+    def test_malformed_rate_limit_even_in_success_http_is_unknown(self):
+        from unittest.mock import patch
+        tb = load_tb()
+        with tempfile.TemporaryDirectory() as tmp:
+            tb.LEDGER_PATH = os.path.join(tmp, "ledger.json")
+            malformed = {"ok": False, "error_code": 429, "parameters": {"retry_after": "soon"}}
+            with patch.object(tb, "call", return_value=malformed) as call:
+                first = tb.send_text("123", "hello", idempotency_key="bad-delay")
+                second = tb.send_text("123", "hello", idempotency_key="bad-delay")
+                self.assertEqual((first["status"], second["status"], call.call_count), ("UNKNOWN", "UNKNOWN", 1))
+
+    def test_structured_multichunk_rejection_allows_safe_retry(self):
+        tb = load_tb()
+        with tempfile.TemporaryDirectory() as tmp:
+            tb.LEDGER_PATH = os.path.join(tmp, "ledger.json")
+            calls = []
+            def fake(method, payload=None, retries=None, defer_rate_limit=False):
+                calls.append(payload)
+                if len(calls) == 2:
+                    return {"ok": False, "error_code": 429, "description": "rate limited"}
+                return {"ok": True, "result": {"message_id": 900 + len(calls)}}
+            tb.call = fake
+            long_text = "A" * 2500 + "\n\n" + "B" * 2500
+            r = tb.send_text("123", long_text, idempotency_key="group", structured_failure=True)
+            self.assertEqual((r["ok"], r["error_code"], r["failed_chunk"]), (False, 429, 1))
+            r = tb.send_text("123", long_text, idempotency_key="group", structured_failure=True)
+            self.assertTrue(r["ok"])
+            self.assertEqual(len(calls), 3, "already confirmed chunk must not be sent again")
+
     def test_dry_run_and_bridge_stop_and_failure_throttle(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp) / "home"

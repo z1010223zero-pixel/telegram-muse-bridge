@@ -21,64 +21,9 @@ done
 [[ -n "$WORKER_ID" ]] || { echo "--worker-id is required" >&2; exit 1; }
 [[ "$IDLE_SECS" =~ ^[0-9]+$ ]] && [[ "$TOTAL_SECS" =~ ^[0-9]+$ ]] || { echo "secs must be integers" >&2; exit 1; }
 
-PENDING="$QUEUE_DIR/pending.json"
-WARM="$QUEUE_DIR/warm.json"
-LOCK_FILE="$QUEUE_DIR/.queue.lock"
 mkdir -p "$QUEUE_DIR"
 chmod 700 "$QUEUE_DIR" 2>/dev/null || true
-[[ -s "$PENDING" ]] || { printf '%s' '[]' > "$PENDING.tmp.$$" && mv "$PENDING.tmp.$$" "$PENDING"; chmod 600 "$PENDING" 2>/dev/null || true; }
-
-now_s="$(date +%s)"
-started_at="$now_s"
-if [[ -s "$WARM" ]]; then
-  prev_id="$(jq -r '.worker_id // ""' "$WARM" 2>/dev/null || printf '')"
-  prev_started="$(jq -r '.started_at // 0' "$WARM" 2>/dev/null || printf '0')"
-  if [[ "$prev_id" == "$WORKER_ID" ]] && [[ "$prev_started" =~ ^[0-9]+$ ]] && (( prev_started > 0 )); then
-    started_at="$prev_started"
-  fi
-fi
-
-write_marker() {
-  local ts="$1"
-  printf '{"worker_id": "%s", "started_at": %s, "last_heartbeat": %s}' \
-    "$WORKER_ID" "$started_at" "$ts" > "$WARM.tmp.$$" && mv "$WARM.tmp.$$" "$WARM"
-  chmod 600 "$WARM" 2>/dev/null || true
-}
-
-remove_marker_if_mine() {
-  if [[ -s "$WARM" ]]; then
-    local cur; cur="$(jq -r '.worker_id // ""' "$WARM" 2>/dev/null || printf '')"
-    if [[ "$cur" == "$WORKER_ID" ]]; then rm -f "$WARM"; fi
-  fi
-}
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-claim_queued() {
-  local now="$1"
-  local claimed
-  claimed="$(python3 "$SCRIPT_DIR/queue_store.py" --queue-dir "$QUEUE_DIR" claim-pending --now "$now" --reclaim-secs 120 2>/dev/null)" || return 1
-  printf '%s\n' "$claimed"
-  return 0
-}
-
-write_marker "$now_s"
-call_start="$now_s"
-
-while true; do
-  now_s="$(date +%s)"
-  write_marker "$now_s"
-  if claimed="$(claim_queued "$now_s")"; then
-    remove_marker_if_mine
-    printf '%s\n' "$claimed"
-    exit 0
-  fi
-  if (( now_s - started_at >= TOTAL_SECS )); then
-    remove_marker_if_mine
-    exit 3
-  fi
-  if (( now_s - call_start >= IDLE_SECS )); then
-    remove_marker_if_mine
-    exit 2
-  fi
-  sleep 1
-done
+# Exit codes: 0 = batches printed, 2 = idle timeout, 3 = total budget spent, 4 = ownership lost.
+exec python3 "$SCRIPT_DIR/queue_store.py" --queue-dir "$QUEUE_DIR" wait-pending \
+  --worker-id "$WORKER_ID" --idle-secs "$IDLE_SECS" --total-secs "$TOTAL_SECS"

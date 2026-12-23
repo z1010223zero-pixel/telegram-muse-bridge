@@ -8,6 +8,7 @@ Muse swaps in the real token only on egress to api.telegram.org.
 import argparse
 import fcntl
 import html
+import http.client
 import json
 import mimetypes
 import os
@@ -219,9 +220,12 @@ def _is_parse_error(result_or_body):
     return "parse entities" in text or "can't find end of" in text
 
 
-def call(method, payload=None, retries=None):
+def call(method, payload=None, retries=None, defer_rate_limit=False):
     if retries is None:
         retries = 0 if method == "getUpdates" else MAX_RETRIES
+    # sendMessage has no server idempotency key. An uncertain HTTP outcome
+    # may already have delivered a message; never retry it inside transport.
+    ambiguous_send = method == "sendMessage"
     url = build_url(method)
     data = None
     headers = {}
@@ -244,6 +248,29 @@ def call(method, payload=None, retries=None):
                 body_json = json.loads(body_bytes.decode("utf-8", errors="replace"))
             except ValueError:
                 body_json = None
+            if exc.code == 429 and ambiguous_send:
+                # Validate Telegram's 429 shape first: malformed or mismatched
+                # bodies are ambiguous and must be recorded as UNKNOWN.
+                valid_429 = (
+                    isinstance(body_json, dict) and body_json.get("ok") is False
+                    and type(body_json.get("error_code")) is int and body_json["error_code"] == 429
+                    and isinstance(body_json.get("parameters", {}), dict)
+                )
+                if not valid_429:
+                    raise
+                params = body_json.get("parameters", {})
+                delay = params.get("retry_after")
+                if "retry_after" in params and (type(delay) is not int or delay <= 0):
+                    raise
+                if defer_rate_limit:
+                    # The reply queue owns backoff and the retry budget.
+                    return body_json
+                retry_after = delay if type(delay) is int else 1
+                if retry_after > MAX_RETRY_AFTER_SECS or attempt >= retries:
+                    return body_json
+                time.sleep(retry_after)
+                attempt += 1
+                continue
             if exc.code == 429 and attempt < retries:
                 retry_after = 1
                 if isinstance(body_json, dict):
@@ -253,6 +280,8 @@ def call(method, payload=None, retries=None):
                 time.sleep(min(max(retry_after, 1), MAX_RETRY_AFTER_SECS))
                 attempt += 1
                 continue
+            if exc.code >= 500 and ambiguous_send:
+                raise
             if exc.code >= 500 and attempt < retries:
                 time.sleep(2 ** attempt)
                 attempt += 1
@@ -261,16 +290,17 @@ def call(method, payload=None, retries=None):
                 return body_json
             raise
         except (urllib.error.URLError, TimeoutError, OSError):
-            if attempt < retries:
+            if not ambiguous_send and attempt < retries:
                 time.sleep(2 ** attempt)
                 attempt += 1
                 continue
             raise
 
 
-def _call_with_parse_fallback(method, payload):
+def _call_with_parse_fallback(method, payload, defer_rate_limit=False):
     wire_payload = {k: v for k, v in payload.items() if not k.startswith("_")}
-    result = call(method, wire_payload)
+    call_kw = {"defer_rate_limit": True} if defer_rate_limit else {}
+    result = call(method, wire_payload, **call_kw)
     if (
         isinstance(result, dict)
         and not result.get("ok")
@@ -281,14 +311,14 @@ def _call_with_parse_fallback(method, payload):
         fallback.pop("parse_mode", None)
         if "_plain_text" in payload:
             fallback["text"] = payload["_plain_text"]
-        result = call(method, fallback)
+        result = call(method, fallback, **call_kw)
         if isinstance(result, dict):
             result["parse_fallback"] = True
         return result
     return result
 
 
-def send_message_once(chat_id, payload, idempotency_key=None, force_retry=False):
+def send_message_once(chat_id, payload, idempotency_key=None, force_retry=False, defer_rate_limit=False):
     """One sendMessage call with SENT / FAILED / UNKNOWN ledger state tracking.
 
     If a previous send with the same key timed out (status == UNKNOWN), we refuse
@@ -316,8 +346,13 @@ def send_message_once(chat_id, payload, idempotency_key=None, force_retry=False)
                     "error": "previous send timed out with unknown delivery state; inspect before retrying",
                 }
     try:
-        result = _call_with_parse_fallback("sendMessage", payload)
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        result = _call_with_parse_fallback("sendMessage", payload, defer_rate_limit=defer_rate_limit)
+        if not isinstance(result, dict) or type(result.get("ok")) is not bool:
+            raise ValueError("invalid sendMessage response")
+        if result.get("ok") and (not isinstance(result.get("result"), dict)
+                                 or type(result["result"].get("message_id")) is not int):
+            raise ValueError("sendMessage success response missing message_id")
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException, ValueError) as exc:
         if idempotency_key:
             _ledger_record(chat_id, idempotency_key, [], status="UNKNOWN", error=str(exc)[:200])
         return {
@@ -326,6 +361,18 @@ def send_message_once(chat_id, payload, idempotency_key=None, force_retry=False)
             "status": "UNKNOWN",
             "error": str(exc)[:200],
         }
+    code = result.get("error_code")
+    params = result.get("parameters", {})
+    invalid_rate_limit = code == 429 and (
+        not isinstance(params, dict) or ("retry_after" in params and
+        (type(params["retry_after"]) is not int or params["retry_after"] <= 0)))
+    if not result.get("ok") and (result.get("ambiguous") or result.get("status") == "UNKNOWN"
+                                 or type(code) is not int or code == 408 or not 400 <= code < 500
+                                 or invalid_rate_limit):
+        if idempotency_key:
+            _ledger_record(chat_id, idempotency_key, [], status="UNKNOWN", error=str(result)[:200])
+        return {"ok": False, "status": "UNKNOWN", "ambiguous": True,
+                "error": str(result.get("description") or result)[:200]}
     if idempotency_key:
         if result.get("ok"):
             _ledger_record(chat_id, idempotency_key, [result["result"]["message_id"]], status="SENT")
@@ -503,6 +550,8 @@ def send_text(
     parse_mode=None,
     use_markdown=False,
     prefix="",
+    structured_failure=False,
+    defer_rate_limit=None,
 ):
     """Send a text message, auto-splitting overlong texts with full idempotency.
 
@@ -510,6 +559,8 @@ def send_text(
     sends never duplicate. Multi-chunk sends also record per-part keys so a
     retry after a mid-split failure skips already-sent chunks.
     """
+    if defer_rate_limit is None:
+        defer_rate_limit = structured_failure
     if idempotency_key:
         hit = _ledger_lookup(chat_id, idempotency_key)
         if hit is not None:
@@ -544,7 +595,7 @@ def send_text(
             parse_mode=parse_mode,
             use_markdown=use_markdown,
         )
-        return send_message_once(chat_id, payload, idempotency_key)
+        return send_message_once(chat_id, payload, idempotency_key, defer_rate_limit=defer_rate_limit)
 
     message_ids = []
     for idx, chunk in enumerate(chunks):
@@ -557,8 +608,12 @@ def send_text(
             parse_mode=parse_mode,
             use_markdown=use_markdown,
         )
-        result = send_message_once(chat_id, payload, part_key)
+        result = send_message_once(chat_id, payload, part_key, defer_rate_limit=defer_rate_limit)
         if not result.get("ok"):
+            if structured_failure:
+                # A frozen reply operation can safely resume previously sent
+                # chunks using their per-part keys only after explicit rejection.
+                return dict(result, failed_chunk=idx)
             raise RuntimeError(f"sendMessage chunk {idx} failed: {result}")
         if result.get("duplicate"):
             mid = result.get("message_id")

@@ -1,5 +1,27 @@
 # Telegram Muse Bridge Plus
 
+## Unreleased
+
+### English
+
+- **Mode 1 (in-VM Telegram) latency**:
+  - New `reply.py` does a direct reply in one step (duplicate check, send, state, metrics, ack and optional warm wait). The responder prompt previously needed about nine separate tool calls per reply.
+  - Wake payloads carry a bounded `context` per batch (`batch_context.py`: summary, todos, recent turns, group policy), so the worker no longer reads config and state files first.
+  - "typing..." and the 👀 reaction run in the background and no longer delay the wake. Work that is already queued skips the 25 s long poll.
+  - Messages that land while a worker is starting or answering are left for that worker. They used to wake a second worker and stay hidden from the first, which could stall them for minutes.
+  - `warm-wait.sh` notices new batches in about 0.2 s and no longer rewrites and fsyncs `pending.json` every second while idle.
+- **Mode 1 fixes**: a warm worker re-queued jobs still running after 120 s, so long tasks could be processed twice (now 600 s everywhere); a batch landing exactly as a warm worker timed out waited for the next poll; replies follow the user's language instead of always Chinese; `companions.stuck_hint` customises the "still working" hint; latency metrics are now actually recorded.
+
+### 中文
+
+- **Mode 1（VM 内 Telegram）延迟优化**：
+  - 新增 `reply.py`，一步完成查重、发送、状态记录、耗时指标、ack 与可选热等待（此前提示词每次回复约需九次工具调用）。
+  - 唤醒载荷为每个批次附带有上限的 `context`（`batch_context.py`），无需先读取配置与状态文件。
+  - “正在输入”与 👀 改为后台执行，不再拖慢唤醒；队列中已有任务时跳过 25 秒长轮询。
+  - worker 启动或回复期间到达的消息由该 worker 接手，不再另外唤醒第二个 worker（此前可能因此卡住数分钟）。
+  - `warm-wait.sh` 约 0.2 秒发现新批次，空闲时不再每秒重写并 fsync `pending.json`。
+- **Mode 1 修复**：热等待 worker 会把超过 120 秒仍在执行的任务重新入队导致重复处理（统一为 600 秒）；批次恰在热等待超时瞬间到达时需等下一轮；回复语言跟随用户；新增 `companions.stuck_hint`；延迟指标现已真正写入。
+
 ## v3.6.5 · 2026-12-19
 
 ### English

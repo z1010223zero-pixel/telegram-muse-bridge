@@ -43,7 +43,7 @@ Telegram ── long-poll getUpdates (.watch.lock 单消费者) ──> telegram
 - **空闲时段（无消息）**：**0 LLM Token**（纯 Bash/Python 长轮询，`silent` 退出不唤醒模型）。
 - **多 Bot 群聊无关消息（实测 100 条）**：**0 LLM Token**（`router.py` 直接写入 `ambient/<bot_id>/<chat_id>[-t<tid>].jsonl` 环形缓冲，不进入 `pending.json`）。
 - **持续 `typing` 与审批卡死提醒**：**0 LLM Token**（独立后台伴侣脚本直接轮询本地状态文件）。
-- **连续追问**：`warm-wait.sh` 1 秒热接单，省去重复冷启动系统提示词开销。
+- **连续追问**：`reply.py --then-wait` / `warm-wait.sh` 约 0.2 秒热接单，省去重复冷启动系统提示词开销。
 
 ---
 
@@ -72,9 +72,9 @@ Telegram ── long-poll getUpdates (.watch.lock 单消费者) ──> telegram
 
 | 故障现象 | 排查命令 | 恢复操作 |
 | :--- | :--- | :--- |
-| **消息卡在 `PROCESSING` 未回复** | `python3 ~/workspace/telegram-bridge/bin/queue_store.py inspect` | 超过 120s 自动进入 `RETRY`；如需立即重投执行 `release-batch.sh <batch_id>` |
+| **消息卡在 `PROCESSING` 未回复** | `python3 ~/workspace/telegram-bridge/bin/queue_store.py inspect` | 超过 600s 自动进入 `RETRY`；未发送的任务可立即重投：先确认当前 worker_id，再执行 `release-batch.sh --worker-id <worker_id> <batch_id>`。已尝试发送的任务必须消耗有限重试额度；永久拒绝（如 403）进入死信，429 遵守退避及 retry_after |
 | **出现死信任务（`DEAD_LETTER > 0`）** | `cat ~/workspace/telegram-bridge/queue/dead_letter.jsonl` | 排查 `last_error` 字段，人工确认后可重新入队或归档清理 |
-| **发送超时进入 `UNKNOWN` 态** | `cat ~/.cache/telegram-send-ledger.json` | 在 Telegram 肉眼确认消息是否已发出；未发出再带 `--force-retry` 重发，避免重复刷屏 |
+| **发送超时进入 `UNKNOWN` 态** | `cat ~/.cache/telegram-send-ledger.json` | 在 Telegram 人工核实是否已送达；确认后再执行 `python3 ~/workspace/telegram-bridge/bin/queue_store.py resolve-reply --batch-id <batch_id> --key <op_key> --outcome sent\|not-sent`（`sent` 会标记已完成以便 `ack-batch.sh` 结单；`not-sent` 会重新入队，若 ledger 中同 `key` 仍为 `UNKNOWN`，仅在确认未送达后清理该条 ledger 记录再重试） |
 | **维护期间需要临时停机** | `touch ~/workspace/telegram-bridge/queue/bridge.stop` | 轮询脚本立刻进入静默暂停；恢复只需 `rm ~/workspace/telegram-bridge/queue/bridge.stop` |
 | **未授权用户/群被拦截需放行** | `cat ~/workspace/telegram-bridge/queue/unknown_senders.json` | 仅在 Muse 主会话确认后，将用户 ID 加入 Hook `allowlist` 或将群 ID 加入 `config.json` 的 `security.allowed_group_ids` |
 
