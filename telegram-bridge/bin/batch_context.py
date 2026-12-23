@@ -66,7 +66,8 @@ def attach(batches, base_dir):
     config = _load(os.path.join(base_dir, "config.json"))
     # Keep internal send-journal data (including the frozen reply body) out
     # of the model's wake payload.
-    return [dict({k: v for k, v in b.items() if k != "reply_operations"},
+    return [dict({k: v for k, v in b.items() if k not in ("reply_operations", "manual_resolutions", "restore_decision")},
+                 manually_reconciled=bool(b.get("manual_resolutions")),
                  context=build(b, base_dir, config)) for b in batches]
 
 

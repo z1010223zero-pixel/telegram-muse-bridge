@@ -14,6 +14,7 @@ Backward compatible with legacy pending.json statuses ("queued" -> "PENDING",
 """
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 import sys
@@ -112,6 +113,7 @@ def _normalize_status(raw):
         "RETRY": "RETRY",
         "DONE": "DONE",
         "DEAD_LETTER": "DEAD_LETTER",
+        "RESTORING": "RESTORING",
     }
     return m.get(raw, "PENDING")
 
@@ -331,6 +333,8 @@ class StaleBatch(RuntimeError):
 
 
 def owns_batch(batch, worker_id):
+    if batch.get("status") == "RESTORING" or (batch.get("manual_resolutions") and not worker_id):
+        return False
     owner = batch.get("worker_id")
     # Legacy batches lack an owner, but a caller presenting an owner must
     # never mutate a different or already-released batch.
@@ -461,7 +465,8 @@ def wait_pending(queue_dir, worker_id, idle_secs, total_secs, reclaim_secs=DEFAU
 
 
 def public_batches(batches):
-    return [dict({k: v for k, v in b.items() if k != "reply_operations"},
+    return [dict({k: v for k, v in b.items() if k not in ("reply_operations", "manual_resolutions", "restore_decision")},
+                 manually_reconciled=bool(b.get("manual_resolutions")),
                  pending_reply_message_ids=sorted({i for op in b.get("reply_operations") or []
                                                    for i in op.get("message_ids", [])}))
             for b in batches]
@@ -503,7 +508,18 @@ def cmd_mark_processing(queue_dir, batch_ids, now):
     return 0
 
 
-def cmd_mark_done(queue_dir, batch_ids, now, worker_id=None):
+def _unconfirmed_manual_work(batch, message_ids, callback_ids):
+    if not batch.get("manual_resolutions"):
+        return False
+    covered = set(batch.get("reply_done_ids") or []) | set(batch.get("reply_skipped_ids") or []) | set(message_ids)
+    return (any(m["message_id"] not in covered for m in batch.get("messages", []))
+            or any(c["callback_id"] not in callback_ids for c in batch.get("callbacks", [])))
+
+
+def cmd_mark_done(queue_dir, batch_ids, now, worker_id=None, message_ids=(), callback_ids=()):
+    if (message_ids or callback_ids) and len(batch_ids) != 1:
+        print("explicit handled IDs require exactly one batch", file=sys.stderr)
+        return 1
     pending_path = os.path.join(queue_dir, "pending.json")
     done_path = os.path.join(queue_dir, "done.jsonl")
     id_set = set(batch_ids)
@@ -513,7 +529,8 @@ def cmd_mark_done(queue_dir, batch_ids, now, worker_id=None):
         finished = []
         blocked = []
         for b in items:
-            if b.get("batch_id") in id_set and (not owns_batch(b, worker_id) or b.get("reply_operations")):
+            if b.get("batch_id") in id_set and (not owns_batch(b, worker_id) or b.get("reply_operations")
+                                               or _unconfirmed_manual_work(b, message_ids, callback_ids)):
                 kept.append(b)
                 blocked.append(b.get("batch_id"))
             elif b.get("batch_id") in id_set:
@@ -523,6 +540,7 @@ def cmd_mark_done(queue_dir, batch_ids, now, worker_id=None):
                     "message_thread_id": b.get("message_thread_id"),
                     "status": "DONE",
                     "done_at": now,
+                    **({"manual_resolutions": b["manual_resolutions"]} if b.get("manual_resolutions") else {}),
                     "event_ids": sorted(_batch_event_ids(b)),
                 })
             else:
@@ -531,7 +549,7 @@ def cmd_mark_done(queue_dir, batch_ids, now, worker_id=None):
         if finished:
             _append_jsonl_fsync(done_path, finished, cap=DONE_HISTORY_CAP)
     if blocked:
-        print(f"ownership changed or unresolved reply operations in batches: {blocked}", file=sys.stderr)
+        print(f"ownership changed, unresolved reply, or unconfirmed messages/callbacks in batches: {blocked}", file=sys.stderr)
         return 1
     return 0
 
@@ -589,40 +607,137 @@ def cmd_mark_retry(queue_dir, batch_ids, now, reason, immediate, worker_id=None)
     return 0
 
 
-def cmd_resolve_reply(queue_dir, batch_id, op_key, outcome, now):
-    """Operator-only manual resolution for an unresolved reply operation."""
-    pending_path = os.path.join(queue_dir, "pending.json")
-    with queue_lock(queue_dir):
-        items = _load_pending(pending_path)
+def _read_resolution_queue(path):
+    """Fail closed instead of treating a damaged queue as empty."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            items = json.load(fh)
+    except FileNotFoundError:
+        return []
+    if not isinstance(items, list) or not all(isinstance(b, dict) for b in items):
+        raise ValueError("invalid pending queue")
+    return items
+
+
+def _resolution_candidate(queue_dir, batch_id, from_dead, items):
+    if not from_dead:
         batch = next((b for b in items if b.get("batch_id") == batch_id), None)
-        if batch is None:
-            print(f"batch not found: {batch_id}", file=sys.stderr)
-            return 1
-        operations = list(batch.get("reply_operations") or [])
-        op = next((o for o in operations if o.get("key") == op_key), None)
-        if op is None:
-            print(f"reply operation not found: {op_key}", file=sys.stderr)
-            return 1
-        batch["reply_operations"] = [o for o in operations if o.get("key") != op_key]
-        prev_owner = batch.get("worker_id")
-        if outcome == "sent":
-            done = set(batch.get("reply_done_ids") or [])
-            done.update(op.get("message_ids") or [])
-            batch["reply_done_ids"] = sorted(done)
-            batch["last_error"] = "manual_confirmed_sent"
-        else:
-            batch.pop("worker_id", None)
-            batch["woken_at"] = None
-            batch["status"] = "PENDING"
-            batch["next_retry_at"] = None
-            batch["last_error"] = "manual_confirmed_not_sent"
-        batch["resolved_at"] = now
-        _atomic_write_json(pending_path, items)
-        if prev_owner and outcome == "not-sent":
-            if not any(b.get("worker_id") == prev_owner and b.get("status") == "PROCESSING" for b in items):
-                _drop_marker_unlocked(os.path.join(queue_dir, "warm.json"), prev_owner)
-    print(json.dumps({"ok": True, "batch_id": batch_id, "key": op_key, "outcome": outcome}, ensure_ascii=False))
-    return 0
+        if not batch or batch.get("status") == "RESTORING":
+            raise ValueError("no live batch; for dead letters use --from-dead-letter")
+        return batch, None
+    candidate = None
+    with open(os.path.join(queue_dir, "dead_letter.jsonl"), encoding="utf-8") as fh:
+        for line in fh:
+            if line.strip():
+                record = json.loads(line)
+                if record.get("batch_id") == batch_id:
+                    candidate = record
+    if candidate is None:
+        raise ValueError("batch not in dead letters")
+    # Keep the source log immutable. Each distinct exhausted generation has
+    # its own receipt, which must outlive the bounded DONE ledger.
+    token = hashlib.sha256(json.dumps(candidate, sort_keys=True).encode()).hexdigest()
+    return candidate, token
+
+
+def _check_delivery_evidence(chat_id, keys):
+    """Check even expired on-disk evidence. Never edit or forget an old attempt."""
+    path = os.environ.get("TELEGRAM_SEND_LEDGER", os.path.expanduser("~/.cache/telegram-send-ledger.json"))
+    if not os.path.isdir(os.path.dirname(os.path.abspath(path))):
+        return
+    with open(path + ".lock", "a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH)
+        try:
+            with open(path, encoding="utf-8") as fh:
+                entries = json.load(fh)["entries"]
+        except FileNotFoundError:
+            return
+        if not isinstance(entries, list):
+            raise ValueError("invalid send ledger")
+        for entry in entries:
+            if str(entry["chat_id"]) != str(chat_id):
+                continue
+            key = entry["key"]
+            if any(key == k or key.startswith(k + ":part:") for k in keys):
+                if entry.get("status", "SENT") not in ("FAILED", "UNKNOWN"):
+                    raise ValueError("ledger records a delivery or invalid state; refusing whole-reply retry")
+
+
+def cmd_resolve_reply(queue_dir, batch_id, op_key, outcome, now, from_dead=False, confirm_none=False):
+    """Record a verified operator decision. This command never sends or ACKs."""
+    pending_path = os.path.join(queue_dir, "pending.json")
+    try:
+        if outcome == "not-sent" and not confirm_none:
+            raise ValueError("verify ALL chunks in Telegram, then pass --confirm-none-delivered")
+        # Locate the lock without holding queue_lock while acquiring chat lock.
+        with queue_lock(queue_dir):
+            source, token = _resolution_candidate(queue_dir, batch_id, from_dead, _read_resolution_queue(pending_path))
+            chat_id = str(int(source["chat_id"]))
+            snapshot = json.dumps(source, sort_keys=True)
+        lockdir = os.path.join(queue_dir, "keepers")
+        os.makedirs(lockdir, exist_ok=True)
+        with open(os.path.join(lockdir, f"reply_{chat_id}.lock"), "a+") as send_lock:
+            fcntl.flock(send_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with queue_lock(queue_dir):
+                items = _read_resolution_queue(pending_path)
+                batch, current_token = _resolution_candidate(queue_dir, batch_id, from_dead, items)
+                if token != current_token or json.dumps(batch, sort_keys=True) != snapshot:
+                    raise ValueError("batch generation, state or owner changed; inspect again")
+                live = next((b for b in items if b.get("batch_id") == batch_id), None)
+                decision = {"source": token, "key": op_key, "outcome": outcome}
+                receipt = os.path.join(queue_dir, "resolution-receipts", token + ".json") if token else None
+                staged = bool(token and live and live.get("status") == "RESTORING"
+                              and live.get("restore_decision") == decision)
+                if token and not staged and (live or os.path.exists(receipt)):
+                    raise ValueError("dead-letter generation already restored or another live batch exists")
+                if staged:
+                    batch = live
+                else:
+                    op = next((o for o in batch.get("reply_operations", []) if o.get("key") == op_key), None)
+                    if not op or op.get("status") not in ("sending", "unknown"):
+                        raise ValueError("operation not ambiguous or attempt key no longer current")
+                    if not op.get("message_ids") or not isinstance(op.get("text"), str):
+                        raise ValueError("incomplete frozen operation")
+                    prior = batch.setdefault("manual_resolutions", [])
+                    old_owner = batch.get("worker_id")
+                    if outcome == "sent":
+                        # Let reply.py record the original body, commit only the
+                        # covered IDs, and ACK only if the full batch is done.
+                        op.update(status="sent")
+                    else:
+                        _check_delivery_evidence(chat_id, [op_key]+[r["key"] for r in prior if r.get("outcome") == "not-sent"
+                                                and set(r.get("message_ids", [])) & set(op["message_ids"])])
+                        # New attempt namespace only after explicit confirmation.
+                        # Preserve original text, prefix, ordering and grouping.
+                        op.update(key="manual-reply:" + uuid.uuid4().hex, status="prepared")
+                    prior.append(dict(decision, at=now, owner=old_owner, message_ids=op["message_ids"],
+                                      prior_retry_count=batch.get("retry_count", 0), next_key=op["key"]))
+                    batch.pop("worker_id", None)
+                    batch.pop("dead_at", None)
+                    batch.update(status="PENDING", woken_at=None, next_retry_at=None, retry_count=0,
+                                 last_error="manual_confirmed_" + outcome, resolved_at=now)
+                    if token:
+                        # Publish a nonclaimable staged row BEFORE consuming the
+                        # archive receipt. Repeating this command repairs either
+                        # crash window without resurrecting already-finished work.
+                        batch.update(status="RESTORING", restore_decision=decision)
+                        items.append(batch)
+                        _atomic_write_json(pending_path, items)
+                    if old_owner and not any(b.get("worker_id") == old_owner and b.get("status") == "PROCESSING" for b in items):
+                        _drop_marker_unlocked(os.path.join(queue_dir, "warm.json"), old_owner)
+                if token:
+                    _atomic_write_json(receipt, dict(decision, at=now))
+                    batch.pop("restore_decision", None)
+                    batch["status"] = "PENDING"
+                _atomic_write_json(pending_path, items)
+        print(json.dumps({"ok": True, "status": "PENDING", "outcome": outcome,
+                          "batch_id": batch_id, "action": "worker will finish; do not manually ACK"}))
+        return 0
+    except BlockingIOError:
+        print("reply is actively sending; wait and verify delivery again", file=sys.stderr)
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        print(f"cannot reconcile: {exc}", file=sys.stderr)
+    return 1
 
 
 def cmd_inspect(queue_dir):
@@ -679,6 +794,8 @@ def main():
     p_done = sub.add_parser("mark-done")
     p_done.add_argument("--now", type=int, default=None)
     p_done.add_argument("--worker-id")
+    p_done.add_argument("--handled-message-id", type=int, action="append", default=[])
+    p_done.add_argument("--handled-callback-id", action="append", default=[])
     p_done.add_argument("batch_ids", nargs="+")
 
     p_ret = sub.add_parser("mark-retry")
@@ -691,6 +808,8 @@ def main():
     p_res = sub.add_parser("resolve-reply")
     p_res.add_argument("--batch-id", required=True)
     p_res.add_argument("--key", required=True)
+    p_res.add_argument("--from-dead-letter", action="store_true")
+    p_res.add_argument("--confirm-none-delivered", action="store_true")
     p_res.add_argument("--outcome", choices=["sent", "not-sent"], required=True)
     p_res.add_argument("--now", type=int, default=None)
 
@@ -720,11 +839,11 @@ def main():
     if args.cmd == "mark-processing":
         return cmd_mark_processing(args.queue_dir, args.batch_ids, now)
     if args.cmd == "mark-done":
-        return cmd_mark_done(args.queue_dir, args.batch_ids, now, args.worker_id)
+        return cmd_mark_done(args.queue_dir, args.batch_ids, now, args.worker_id, args.handled_message_id, args.handled_callback_id)
     if args.cmd == "mark-retry":
         return cmd_mark_retry(args.queue_dir, args.batch_ids, now, args.reason, args.immediate, args.worker_id)
     if args.cmd == "resolve-reply":
-        return cmd_resolve_reply(args.queue_dir, args.batch_id, args.key, args.outcome, now)
+        return cmd_resolve_reply(args.queue_dir, args.batch_id, args.key, args.outcome, now, args.from_dead_letter, args.confirm_none_delivered)
     if args.cmd == "inspect":
         return cmd_inspect(args.queue_dir)
     return 2
