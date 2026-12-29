@@ -289,7 +289,7 @@ Agent F 确认四项 P1：
 
 本分支已修复第 1 项：`TaskStore.note_callback()` 在写事务内按 `(account, approval_id)` 收敛，并新增并发、重复点击和冲突 verdict 回归测试。该修复不改变“合成聊天回执”性质，也不构成原生审批。
 
-其余风险和完整门禁见 `docs/MUSE_REMOTE_CONTROL_SECURITY_REVIEW.md`。
+其余风险和完整门禁见 `MUSE_REMOTE_CONTROL_SECURITY_REVIEW.md`。
 
 ## 9. 真实实验记录与剩余阻塞
 

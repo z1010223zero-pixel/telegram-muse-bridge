@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import asyncio
 import struct
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -15,7 +13,6 @@ GATEWAY_DIR = Path(__file__).resolve().parent.parent
 if str(GATEWAY_DIR) not in sys.path:
     sys.path.insert(0, str(GATEWAY_DIR))
 
-from muse_artifacts import ArtifactStore
 from muse_delivery import TaskStore
 from muse_native_approvals import (
     STATE_APPROVAL_CONFIRMED,

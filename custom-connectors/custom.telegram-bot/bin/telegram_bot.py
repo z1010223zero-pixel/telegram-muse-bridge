@@ -220,6 +220,24 @@ def _is_parse_error(result_or_body):
     return "parse entities" in text or "can't find end of" in text
 
 
+def _read_http_error_text(exc):
+    raw = exc.read()
+    if raw is None:
+        return ""
+    if isinstance(raw, (bytes, bytearray)):
+        return raw.decode("utf-8", errors="replace")
+    if isinstance(raw, str):
+        return raw
+    return str(raw)
+
+
+def _parse_http_error_json(exc):
+    try:
+        return json.loads(_read_http_error_text(exc))
+    except (ValueError, TypeError):
+        return None
+
+
 def call(method, payload=None, retries=None, defer_rate_limit=False):
     if retries is None:
         retries = 0 if method == "getUpdates" else MAX_RETRIES
@@ -242,12 +260,7 @@ def call(method, payload=None, retries=None, defer_rate_limit=False):
             ) as resp:
                 return read_json_response(resp)
         except urllib.error.HTTPError as exc:
-            body_bytes = exc.read()
-            body_json = None
-            try:
-                body_json = json.loads(body_bytes.decode("utf-8", errors="replace"))
-            except ValueError:
-                body_json = None
+            body_json = _parse_http_error_json(exc)
             if exc.code == 429 and ambiguous_send:
                 # Validate Telegram's 429 shape first: malformed or mismatched
                 # bodies are ambiguous and must be recorded as UNKNOWN.
@@ -409,7 +422,7 @@ def download_file(file_id, out_path):
             data = resp.read()
     except urllib.error.HTTPError as exc:
         raise RuntimeError(
-            f"file download failed: HTTP {exc.code} {exc.read()[:200]!r}"
+            f"file download failed: HTTP {exc.code} {_read_http_error_text(exc)[:200]!r}"
         )
     with open(out_path, "wb") as fh:
         fh.write(data)
@@ -665,12 +678,7 @@ def call_multipart(method, fields, file_field, file_path):
             ) as resp:
                 return read_json_response(resp)
         except urllib.error.HTTPError as exc:
-            body_bytes = exc.read()
-            body_json = None
-            try:
-                body_json = json.loads(body_bytes.decode("utf-8", errors="replace"))
-            except ValueError:
-                body_json = None
+            body_json = _parse_http_error_json(exc)
             if exc.code == 429 and attempt < MAX_RETRIES:
                 retry_after = int(
                     ((body_json or {}).get("parameters") or {}).get("retry_after") or 1

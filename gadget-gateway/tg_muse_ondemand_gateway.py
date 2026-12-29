@@ -23,7 +23,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
-import importlib.util
 import json
 import logging
 import os
@@ -31,16 +30,11 @@ import re
 import secrets
 import shutil
 import signal
-import ssl
 import stat
 import sys
 import tempfile
 import time
-import types
 import uuid
-import urllib.error
-import urllib.parse
-import urllib.request
 from collections import deque
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
@@ -56,7 +50,7 @@ from muse_delivery import (
     MediaAttachment,
     SubscriptionHub,
     StaleCallbackClaim,
-    approval_dedup_id,
+    approval_dedup_id,  # noqa: F401 (re-exported for gateway tests/callers)
     format_media_fallback_notice,
     submit_outcome,
     TaskStore,
@@ -137,24 +131,24 @@ except ImportError:  # pragma: no cover - optional until muse_scheduler is merge
 
 from tg_api import (
     DEFAULT_TELEGRAM_API_HOSTS,
-    INBOX_SAFE_NAME_RE,
-    JsonLogFormatter,
+    INBOX_SAFE_NAME_RE,  # noqa: F401 (re-exported for backward compatibility)
+    JsonLogFormatter,  # noqa: F401 (re-exported for backward compatibility)
     MAX_IMAGE_BYTES,
     TG_MAX_CHARS,
-    TelegramAPIError,
+    TelegramAPIError,  # noqa: F401 (re-exported for backward compatibility)
     TelegramClient,
-    TokenRedactingFilter,
+    TokenRedactingFilter,  # noqa: F401 (re-exported for backward compatibility)
     _FENCE_SPLIT_TEXT,
-    _HOST_LABEL_RE,
-    _IS_PARSE_ERROR,
+    _HOST_LABEL_RE,  # noqa: F401 (re-exported for backward compatibility)
+    _IS_PARSE_ERROR,  # noqa: F401 (re-exported for backward compatibility)
     _MD_TO_HTML,
-    _NoRedirectHandler,
-    _TG_BOT_TOKEN_RE,
-    _TG_BOT_URL_TOKEN_RE,
-    _ensure_dynamic_credentials_shim,
-    _load_telegram_bot_helpers,
+    _NoRedirectHandler,  # noqa: F401 (re-exported for backward compatibility)
+    _TG_BOT_TOKEN_RE,  # noqa: F401 (re-exported for backward compatibility)
+    _TG_BOT_URL_TOKEN_RE,  # noqa: F401 (re-exported for backward compatibility)
+    _ensure_dynamic_credentials_shim,  # noqa: F401 (re-exported for backward compatibility)
+    _load_telegram_bot_helpers,  # noqa: F401 (re-exported for backward compatibility)
     configure_logging,
-    encode_multipart,
+    encode_multipart,  # noqa: F401 (re-exported for backward compatibility)
     redact_secrets,
     render_telegram_chunk,
     sanitize_inbox_filename,

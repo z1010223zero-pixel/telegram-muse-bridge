@@ -59,19 +59,19 @@ Linux 完整回归已重新执行并通过：
 
 | 证据 | 源码位置 | 可支持的结论 |
 |---|---|---|
-| NDJSON 订阅接受任意 `type=event` 字典 | `research/muse-gadget-sdk/linux/src/musegadget/link_client.py:658-705` | 可观察未枚举事件，但网关当前会丢弃未知事件 |
-| `approvals.snapshot` 是订阅开场事件 | `research/muse-gadget-sdk/esp32/components/muse_apps/muse_apps_chat.c:41-49` | 服务端存在审批快照信号；生产字段和完整性未验证 |
-| 约 20 KB 审批快照夹具 | `research/muse-gadget-sdk/esp32/tests/apps_vm_chat_harness.c:139-156` | 仅证明解析器可处理大事件，不是生产 schema |
-| Muse Apps 跳过非状态/消息事件 | `research/muse-gadget-sdk/esp32/components/muse_apps/muse_apps_chat.c:841-858` | 官方应用示例未暴露审批操作 |
-| `needs_approval` 映射到审批 presence | `research/muse-gadget-sdk/esp32/components/muse/muse_state.h:123-136` | 可识别等待审批状态，不是审批请求 ID |
-| `needs_approval` 状态消费 | `research/muse-gadget-sdk/esp32/components/muse/muse_chat_session.cpp:2647-2677` | 固件只更新状态/界面，不提交决定 |
-| 传输层 `x-request-id` 为 UUID | `research/muse-gadget-sdk/linux/src/musegadget/link_client.py:498-513` | 不可当作审批请求 ID |
+| NDJSON 订阅接受任意 `type=event` 字典 | `muse-gadget-sdk/linux/src/musegadget/link_client.py:658-705` | 可观察未枚举事件，但网关当前会丢弃未知事件 |
+| `approvals.snapshot` 是订阅开场事件 | `muse-gadget-sdk/esp32/components/muse_apps/muse_apps_chat.c:41-49` | 服务端存在审批快照信号；生产字段和完整性未验证 |
+| 约 20 KB 审批快照夹具 | `muse-gadget-sdk/esp32/tests/apps_vm_chat_harness.c:139-156` | 仅证明解析器可处理大事件，不是生产 schema |
+| Muse Apps 跳过非状态/消息事件 | `muse-gadget-sdk/esp32/components/muse_apps/muse_apps_chat.c:841-858` | 官方应用示例未暴露审批操作 |
+| `needs_approval` 映射到审批 presence | `muse-gadget-sdk/esp32/components/muse/muse_state.h:123-136` | 可识别等待审批状态，不是审批请求 ID |
+| `needs_approval` 状态消费 | `muse-gadget-sdk/esp32/components/muse/muse_chat_session.cpp:2647-2677` | 固件只更新状态/界面，不提交决定 |
+| 传输层 `x-request-id` 为 UUID | `muse-gadget-sdk/linux/src/musegadget/link_client.py:498-513` | 不可当作审批请求 ID |
 | Telegram 回综合成普通消息 | `gadget-gateway/tg_muse_ondemand_gateway.py:1944-1969` | 现有按钮不是 Muse 原生审批 RPC |
 | 未知事件被丢弃 | `gadget-gateway/muse_delivery.py:206-254` | 当前网关不会自然获得审批卡片 |
 | 完成判定无审批/工件门禁 | `gadget-gateway/muse_delivery.py:367-385` | 原生审批实现前需增加独立门禁 |
-| 服务端浏览器与设备会话分离 | `research/muse-remote-control/muse-skills/win4r-MuseAI-Skills-e0ab053-20261216/home/hatch/docs/browser.md:3,33-51` | 云浏览器存在；live/takeover 是客户端能力 |
-| 浏览器任务、tab、screenshot 与 broker 字段 | `research/muse-remote-control/muse-skills/win4r-MuseAI-Skills-e0ab053-20261216/opt/hatch/skills/muse_db/references/schema.md:2651-2708` | 存在内部任务模型，生产归属语义未实测 |
-| SDK `file.read` / `file.write` 方向 | `research/muse-gadget-sdk/linux/src/musegadget/executor.py:15-20,61-104` | Muse 读写 gadget/VPS 文件，不是 VPS 拉取 VM 文件 |
+| 服务端浏览器与设备会话分离 | `MuseAI-Skills (snapshot e0ab053): home/hatch/docs/browser.md:3,33-51` | 云浏览器存在；live/takeover 是客户端能力 |
+| 浏览器任务、tab、screenshot 与 broker 字段 | `MuseAI-Skills (snapshot e0ab053): opt/hatch/skills/muse_db/references/schema.md:2651-2708` | 存在内部任务模型，生产归属语义未实测 |
+| SDK `file.read` / `file.write` 方向 | `muse-gadget-sdk/linux/src/musegadget/executor.py:15-20,61-104` | Muse 读写 gadget/VPS 文件，不是 VPS 拉取 VM 文件 |
 
 SDK 审计基线为 `d3a8b322a96c455b92a29b43051449f3c6aee52b`，目标仓库基线为 `e0ab053a8e745c50d7becd1e74fb95c4b2b563ee`；Muse4AI 审计基线为 `fad7dcbce9d5af77608593b43964b1a676999d48`；MuseAI-Skills 快照为 `089cae286446f478eebc7ac1a55e535a271f00fe`。
 
@@ -92,7 +92,7 @@ SDK 审计基线为 `d3a8b322a96c455b92a29b43051449f3c6aee52b`，目标仓库基
 
 - 使用独立 UUIDv5 侧会话；未修改生产配置、未重启 `tg-muse-gateway.service`、未调用 OCI API、未执行购买或审批决定。
 - 实验前 `musegadget@demo.service=inactive`；实验中使用现有 SDK-first/Web Wake 路径唤醒，结束后恢复 `inactive`。
-- 实验后 `tg-muse-gateway.service=active`，`/run/musegadget-duoji` 不存在，无 Web Wake Chrome 残留。
+- 实验后 `tg-muse-gateway.service=active`，`/run/musegadget-demo` 不存在，无 Web Wake Chrome 残留。
 - 原始审批快照含历史支付展示元数据，已替换为仅含字段结构的脱敏证据；未提交原始 payload。
 
 实测结果：

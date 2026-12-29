@@ -54,13 +54,12 @@ import threading
 import time
 import urllib.parse
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-from inbound_ledger import InboundLedger, INBOUND_STATUSES
-from channel_models import DeliveryStatus, InboundEventStatus, legacy_int_id
-from channel_store import backup_database
+from inbound_ledger import InboundLedger
+from channel_models import DeliveryStatus, legacy_int_id
 from muse_native_approvals import (
     ALLOWED_NATIVE_DECISIONS,
     ApprovalObserver,

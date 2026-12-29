@@ -4,7 +4,7 @@ This module parses ``approvals.snapshot`` events and ``needs_approval`` status
 signals observed on the Gadget SDK ``/chat/subscribe`` stream.
 
 Security boundaries (see ``docs/MUSE_APPROVAL_ARCHITECTURE.md`` and
-``docs/MUSE_REMOTE_CONTROL_SECURITY_REVIEW.md`` P2-5):
+``docs/archive/remote-control/MUSE_REMOTE_CONTROL_SECURITY_REVIEW.md`` P2-5):
 
 - **Read-only**: Never submits approve/deny decisions and never synthesizes
   chat text as native approvals.

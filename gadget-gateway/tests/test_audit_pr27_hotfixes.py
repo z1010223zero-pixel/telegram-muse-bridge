@@ -30,7 +30,7 @@ from muse_native_approvals import (
 )
 from muse_web_bridge import capture_browser_screenshot, submit_native_approval
 from muse_web_control import select_preview_candidates
-from runtime_lease import LEASE_BROWSER_SESSION, LeaseTimeoutError
+from runtime_lease import LeaseTimeoutError
 from tg_muse_ondemand_gateway import AccountConfig, AccountRuntime, Gateway, GatewayConfig
 
 

@@ -34,7 +34,6 @@ _REPO_ROOT = _GW_DIR.parent
 if str(_GW_DIR) not in sys.path:
     sys.path.insert(0, str(_GW_DIR))
 
-from channel_models import DeliveryStatus, InboundEventStatus  # noqa: E402
 from channel_store import backup_database  # noqa: E402
 import muse_delivery as ledger  # noqa: E402
 

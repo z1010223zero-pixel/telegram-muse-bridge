@@ -98,22 +98,29 @@ class TestPhase2Reliability(unittest.TestCase):
             self.assertEqual(call_count["n"], 1)
 
     def test_real_send_transport_does_not_retry_ambiguous_response(self):
+        import io
         import urllib.error
         from unittest.mock import patch
         tb = load_tb()
-        for failure in (TimeoutError("accepted then timeout"),
-                        urllib.error.HTTPError("https://mock.invalid", 503, "ambiguous", {}, None)):
-            with self.subTest(failure=type(failure).__name__), tempfile.TemporaryDirectory() as tmp:
+        def make_timeout():
+            return TimeoutError("accepted then timeout")
+        def make_http_503():
+            return urllib.error.HTTPError(
+                "https://mock.invalid",
+                503,
+                "ambiguous",
+                {},
+                io.BytesIO(b'{"ok":false,"error_code":503}'),
+            )
+        for label, factory in (("TimeoutError", make_timeout), ("HTTPError", make_http_503)):
+            with self.subTest(failure=label), tempfile.TemporaryDirectory() as tmp:
                 tb.LEDGER_PATH = os.path.join(tmp, "ledger.json")
                 attempts = []
                 class Opener:
                     def open(self, request, timeout):
                         attempts.append(request)
                         if len(attempts) == 1:
-                            if isinstance(failure, urllib.error.HTTPError):
-                                import io
-                                failure.fp = io.BytesIO(b'{"ok":false,"error_code":503}')
-                            raise failure
+                            raise factory()
                         raise AssertionError("sendMessage must not retry an ambiguous response")
                 with patch.object(tb.urllib.request, "build_opener", return_value=Opener()), patch.object(tb.time, "sleep"):
                     r = tb.send_text("123", "hello", idempotency_key="ambiguous")
@@ -122,6 +129,52 @@ class TestPhase2Reliability(unittest.TestCase):
                     r = tb.send_text("123", "hello", idempotency_key="ambiguous")
                     self.assertEqual(r["status"], "UNKNOWN")
                     self.assertEqual(len(attempts), 1)
+
+    def test_http_error_read_handles_str_none_and_bytes(self):
+        import urllib.error
+        from unittest.mock import patch
+
+        tb = load_tb()
+
+        class WeirdHTTPError(urllib.error.HTTPError):
+            def __init__(self, body):
+                super().__init__("https://mock.invalid", 400, "bad request", {}, None)
+                self._body = body
+
+            def read(self, amt=None):
+                return self._body
+
+        for label, body, expect_json in (
+            ("str_empty", "", False),
+            ("none", None, False),
+            ("bytes_json", b'{"ok":false,"error_code":400,"description":"bad"}', True),
+        ):
+            with self.subTest(body=label):
+                class Opener:
+                    def open(self, request, timeout):
+                        raise WeirdHTTPError(body)
+
+                with patch.object(tb.urllib.request, "build_opener", return_value=Opener()), patch.object(tb.time, "sleep"):
+                    if expect_json:
+                        res = tb.call("getMe", retries=0)
+                        self.assertEqual(res["error_code"], 400)
+                    else:
+                        with self.assertRaises(urllib.error.HTTPError):
+                            tb.call("getMe", retries=0)
+
+                    with tempfile.NamedTemporaryFile(delete=False) as tf:
+                        tf.write(b"data")
+                        fpath = tf.name
+                    try:
+                        if expect_json:
+                            res = tb.call_multipart("sendDocument", {"chat_id": "123"}, "document", fpath)
+                            self.assertEqual(res["error_code"], 400)
+                        else:
+                            with patch.object(tb, "MAX_RETRIES", 0):
+                                with self.assertRaises(urllib.error.HTTPError):
+                                    tb.call_multipart("sendDocument", {"chat_id": "123"}, "document", fpath)
+                    finally:
+                        os.unlink(fpath)
 
     def test_send_transport_defers_rate_limit_to_queue(self):
         import io

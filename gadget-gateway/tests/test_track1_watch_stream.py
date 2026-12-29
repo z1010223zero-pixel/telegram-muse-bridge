@@ -21,10 +21,8 @@ _GW_DIR = Path(__file__).resolve().parent.parent
 if str(_GW_DIR) not in sys.path:
     sys.path.insert(0, str(_GW_DIR))
 
-import muse_web_bridge
-import muse_web_control
 from muse_artifacts import ArtifactStore
-from muse_web_bridge import BrowserWatchSession, open_browser_watch_session
+from muse_web_bridge import open_browser_watch_session
 from muse_web_control import _build_parser, _dispatch, cmd_watch_browser
 from runtime_lease import LEASE_BROWSER_SESSION
 from tg_muse_ondemand_gateway import (
@@ -1436,7 +1434,7 @@ class GatewayWatchStreamingIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     async def close(self) -> None:
                         sess1_closed["v"] = True
                         active = gw.lease_store.list_active(account="duoji")
-                        lease_during_close.append(any(l.lease_kind == LEASE_BROWSER_SESSION for l in active))
+                        lease_during_close.append(any(item.lease_kind == LEASE_BROWSER_SESSION for item in active))
 
                 class SecondSession:
                     @property
@@ -1463,7 +1461,7 @@ class GatewayWatchStreamingIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     async def close(self) -> None:
                         sess2_closed["v"] = True
                         active = gw.lease_store.list_active(account="duoji")
-                        lease_during_close.append(any(l.lease_kind == LEASE_BROWSER_SESSION for l in active))
+                        lease_during_close.append(any(item.lease_kind == LEASE_BROWSER_SESSION for item in active))
 
                 async def fake_open(*_a, **_kw):
                     open_count["n"] += 1

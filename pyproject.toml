@@ -65,8 +65,10 @@ exclude = [
 ]
 
 [tool.ruff.lint]
-select = ["E", "F", "W", "I"]
-ignore = ["E501"]
+select = ["E", "F", "W"]
+# E402: 54 modules adjust sys.path before sibling imports in this zero-install hyphenated layout.
+# E501: line length is handled pragmatically without forced rewrapping.
+ignore = ["E501", "E402"]
 
 [tool.pytest.ini_options]
 pythonpath = ["gadget-gateway"]

@@ -29,7 +29,6 @@ import time
 import unittest
 import urllib.error
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 GATEWAY_DIR = Path(__file__).resolve().parent.parent

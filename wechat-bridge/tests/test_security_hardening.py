@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import _bootstrap  # noqa: F401
 
-import asyncio
 import copy
 import json
 import os
@@ -13,7 +12,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock
 
 import httpx
 
@@ -27,7 +26,6 @@ from wechat_bridge.security import CredentialStore, SecurityError, read_private_
 from wechat_bridge.service import WeChatService
 from wechat_bridge.service_config import WeChatAccountConfig, WeChatGatewayConfig, load_wechat_config
 from wechat_bridge.sessions import WeChatSessionStore
-from wechat_bridge.sync_store import SyncStore
 
 BASE = "https://ilinkai.weixin.qq.com"
 PUBLIC_DNS = [(2, 1, 6, "", ("93.184.216.34", 443))]

@@ -16,7 +16,6 @@ Uses a local HTTP/1.1 server to verify:
 
 from __future__ import annotations
 
-import asyncio
 import http.client
 import http.server
 import json

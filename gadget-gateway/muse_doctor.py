@@ -41,7 +41,6 @@ if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
 from channel_alerts import default_alert_db_path
-from muse_delivery import TaskStore
 from muse_web_bridge import DEFAULT_WORKER_PYTHON, _discover_extra_pythonpath
 from runtime_lease import ACTIVE_TURN_STATUSES, default_lease_db_path
 from tg_muse_ondemand_gateway import GatewayConfig, TelegramClient, load_config

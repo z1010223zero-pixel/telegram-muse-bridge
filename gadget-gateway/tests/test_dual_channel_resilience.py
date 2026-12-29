@@ -17,13 +17,11 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
-from contextlib import closing
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -32,7 +30,7 @@ _GW_DIR = _HERE.parent
 if str(_GW_DIR) not in sys.path:
     sys.path.insert(0, str(_GW_DIR))
 
-from channel_models import DeliveryStatus, InboundEventStatus  # noqa: E402
+from channel_models import DeliveryStatus  # noqa: E402
 import muse_delivery as ledger  # noqa: E402
 import tg_muse_ondemand_gateway as gw_mod  # noqa: E402
 
