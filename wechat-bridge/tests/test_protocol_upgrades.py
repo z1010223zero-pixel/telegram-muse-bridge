@@ -21,7 +21,7 @@ from wechat_bridge.burst import BurstMerger
 from wechat_bridge.context_store import ContextTokenStore
 from wechat_bridge.ilink_client import ILinkClient, ILinkClientConfig
 from wechat_bridge.login import LoginError, run_login
-from wechat_bridge.media import MediaError, WeChatMediaManager, _encrypt_aes_ecb
+from wechat_bridge.media import WeChatMediaManager, _encrypt_aes_ecb
 from wechat_bridge.models import (
     Credentials,
     ILinkMessage,

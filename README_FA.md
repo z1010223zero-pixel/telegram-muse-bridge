@@ -120,7 +120,7 @@ Help me connect Telegram using https://github.com/z1010223zero-pixel/telegram-mu
 | :--- | :--- |
 | `/status` | وضعیت بیداری/خواب، جلسهٔ فعال و شمارش معکوس خواب |
 | `/ping` | تست سرعت: تأخیر تلگرام و اتصال Muse، حالت و مدت روشن بودن (Muse را بیدار نمی‌کند) |
-| `/keepawake [on\|off\|default]` | حالت همیشه آنلاین |
+| `/keepawake [daemon\|on\|off\|default]` | حالت همیشه آنلاین (`daemon` پیشنهادی: فقط سرویس `musegadget` را فعال نگه می‌دارد، بدون Web Wake/Chromium پس‌زمینه) |
 | `/sleep` | قطع فوری اتصال Muse (در حالت همیشه آنلاین مجاز نیست) |
 | `/cancel` یا `/stop` | لغو پیگیری پاسخ در حال اجرا |
 | `/new` | ساخت یک گفتگوی جانبی جدا |
@@ -154,5 +154,11 @@ python3 gadget-gateway/muse_doctor.py health    --tg-config /etc/tg-muse-gateway
 <div dir="rtl">
 
 کدهای خروج: `0` یعنی سالم، `1` هشدار و `2` بحرانی.
+
+<div dir="rtl">
+
+> برای جدول کامل قابلیت‌ها، تنظیمات پیشرفته و مستندات عملیات، به نسخهٔ [انگلیسی (`README.md`)](README.md) یا [چینی ساده‌شده (`README_ZH.md`)](README_ZH.md) مراجعه کنید.
+
+</div>
 
 </div>

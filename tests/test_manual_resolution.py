@@ -99,7 +99,9 @@ class ManualResolution(fixtures.Base):
         p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              env=dict(self.env,BARRIER=str(self.base)))
         try:
-            p.stdin.write(b"hello"); p.stdin.close(); p.stdin = None
+            p.stdin.write(b"hello")
+            p.stdin.close()
+            p.stdin = None
             deadline = time.monotonic()+5
             while not (self.base/"active").exists() and time.monotonic()<deadline:
                 time.sleep(.01)

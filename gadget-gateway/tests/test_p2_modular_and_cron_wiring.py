@@ -15,7 +15,6 @@ import tempfile
 import unittest
 from dataclasses import dataclass
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 GATEWAY_DIR = Path(__file__).resolve().parent.parent

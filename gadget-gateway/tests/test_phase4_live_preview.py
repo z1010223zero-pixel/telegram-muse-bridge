@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
 import struct
 import sys
 import tempfile
@@ -263,7 +262,7 @@ class Phase4GatewayWatchTests(unittest.IsolatedAsyncioTestCase):
                     calls.append((task_id, if_none_match_sha256, include_task_lease))
                     active = gw.lease_store.list_active(account=account)
                     lease_active_during_capture.append(
-                        any(l.lease_kind == LEASE_BROWSER_SESSION for l in active)
+                        any(item.lease_kind == LEASE_BROWSER_SESSION for item in active)
                     )
                     idx = len(calls)
                     if idx == 1:

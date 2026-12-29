@@ -9,7 +9,7 @@ import logging
 import secrets
 from contextlib import suppress
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable, Mapping, TypeVar
+from typing import Any, Awaitable, Callable, Iterable, Mapping, TypeVar
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx

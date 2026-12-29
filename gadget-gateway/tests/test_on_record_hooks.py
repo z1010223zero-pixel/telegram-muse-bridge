@@ -138,13 +138,29 @@ class OnRecordHookTests(unittest.IsolatedAsyncioTestCase):
                     await gateway._fire_on_record_hook(rt, 1001, None, 8, "user", "hi")
                 self.assertTrue(child_pid_file.exists())
                 child_pid = int(child_pid_file.read_text())
-                # Give kernel a brief moment to reap the SIGKILLed grandchild
+                # Give kernel a brief moment to reap the SIGKILLed grandchild.
+                # In containers without a PID 1 reaper, zombies stay in /proc as state Z/X.
+                def _pid_is_alive(pid: int) -> bool:
+                    try:
+                        os.kill(pid, 0)
+                    except ProcessLookupError:
+                        return False
+                    except PermissionError:
+                        return True
+                    if sys.platform.startswith("linux"):
+                        try:
+                            stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+                            state = stat.rsplit(")", 1)[1].strip().split()[0]
+                            if state in {"Z", "X", "x"}:
+                                return False
+                        except (FileNotFoundError, ProcessLookupError, IndexError):
+                            return False
+                    return True
+
                 deadline = time.monotonic() + 2.0
                 alive = True
                 while time.monotonic() < deadline:
-                    try:
-                        os.kill(child_pid, 0)
-                    except ProcessLookupError:
+                    if not _pid_is_alive(child_pid):
                         alive = False
                         break
                     time.sleep(0.05)

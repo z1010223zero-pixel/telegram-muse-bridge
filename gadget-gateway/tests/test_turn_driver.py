@@ -20,7 +20,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import muse_delivery as ledger
 import muse_turn_driver as drv
-from muse_delivery import ChatSubscription, SubscriptionHub, TaskStore, TurnView
+from muse_delivery import ChatSubscription, TaskStore, TurnView
 
 
 def ev(name: str, payload: dict, seq: int | None = None) -> dict:

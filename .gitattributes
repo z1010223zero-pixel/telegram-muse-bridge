@@ -1,2 +1,2 @@
-gadget-gateway/CHANGELOG-v3.1.*.md export-ignore
-gadget-gateway/REVIEW-*.md export-ignore
+docs/archive/changelog-v3.1/CHANGELOG-v3.1.*.md export-ignore
+docs/archive/changelog-v3.1/REVIEW-*.md export-ignore

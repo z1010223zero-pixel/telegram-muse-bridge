@@ -7,7 +7,6 @@ first, then call :meth:`SyncStore.save` with the cursor returned by getUpdates.
 from __future__ import annotations
 
 import os
-from pathlib import Path
 
 from .security import _fsync_directory, atomic_write_json, ensure_private_directory, read_private_json
 

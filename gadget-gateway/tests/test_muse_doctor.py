@@ -9,7 +9,6 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -21,14 +20,12 @@ if str(_GW_DIR) not in sys.path:
 
 from muse_delivery import TaskStore
 from muse_doctor import (
-    EXIT_CRIT,
     EXIT_OK,
     EXIT_WARN,
     collect_stats,
     main,
     run_health,
     run_preflight,
-    run_smoke_test,
 )
 from runtime_lease import RuntimeLeaseStore, default_lease_db_path
 from tg_muse_ondemand_gateway import load_config

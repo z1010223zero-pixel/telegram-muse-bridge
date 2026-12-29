@@ -807,7 +807,13 @@ class ShowcaseAssetsAndReadmeTests(unittest.TestCase):
             self.assertIn("docs/assets/architecture-overview.png", content)
             self.assertIn("scripts/setup.py", content)
             self.assertIn("scripts/deploy.sh", content)
-            self.assertIn("v3.6.0", content)
+            self.assertIn(
+                "img.shields.io/github/v/release/z1010223zero-pixel/telegram-muse-bridge",
+                content,
+            )
+            h1_lines = [line for line in content.splitlines() if line.startswith("# ")]
+            self.assertTrue(h1_lines, f"Missing H1 heading in {readme_name}")
+            self.assertNotRegex(h1_lines[0], r"\bv3\.\d", f"H1 should not hardcode version in {readme_name}")
 
 
 if __name__ == "__main__":

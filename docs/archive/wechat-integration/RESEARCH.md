@@ -21,7 +21,7 @@
 | `wong2/weixin-agent-sdk` | `25ebdf2782991eef792e608f9effcb9cf524089b` | MIT | 官方插件社区衍生版，可作二手对照；不能替代官方核验 |
 | `SkywalkerSpace/weixin-ClawBot-API` | `44cfce6d160818653ae6cb4026cc4c73f8e5fb21` | 无 LICENSE | 旧 GET 二维码与 `1.0.2` 协议，不建议作为基础 |
 
-本地取证目录位于工作区父目录 `research/`，已排除在 Git 之外。
+上游源码核验基于公开仓库快照离线完成，未将第三方源码提交至本仓库。
 
 ## 官方协议源码确认
 

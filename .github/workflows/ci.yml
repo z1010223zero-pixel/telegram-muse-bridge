@@ -74,9 +74,15 @@ jobs:
         run: |
           bash -n hooks/telegram-bridge.template.sh
           bash -n scripts/deploy.sh
+          bash -n scripts/deploy_guard.sh
+          bash -n telegram-bridge/bin/*.sh
       - name: Lint shell scripts with shellcheck
         run: |
           shellcheck -S warning -e SC1090,SC2154 hooks/telegram-bridge.template.sh
-          shellcheck -S warning scripts/deploy.sh
+          shellcheck -S warning scripts/deploy.sh scripts/deploy_guard.sh telegram-bridge/bin/*.sh
+      - name: Install Ruff
+        run: python3 -m pip install "ruff>=0.8,<1.0"
+      - name: Lint Python with Ruff
+        run: ruff check .
       - name: Check Python syntax across all directories
         run: python3 -m compileall -q telegram-bridge gadget-gateway custom-connectors tests wechat-bridge scripts hooks

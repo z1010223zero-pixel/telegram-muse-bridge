@@ -591,7 +591,6 @@ class WeChatServiceTests(unittest.IsolatedAsyncioTestCase):
     async def test_restart_recovery_resets_wechat_processing_and_leaves_telegram_untouched(self):
         service = self.make_service()
         store = service.store
-        runtime = self.runtime
 
         def wechat_turn(name: str, status: str, submit_state: str) -> str:
             turn_id = store.create_channel_turn(

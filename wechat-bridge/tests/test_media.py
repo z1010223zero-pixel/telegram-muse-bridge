@@ -17,7 +17,6 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from wechat_bridge.ilink_client import ILinkClient, ILinkClientConfig
 from wechat_bridge.media import (
-    DEFAULT_CDN_BASE_URL,
     MediaError,
     WeChatMediaManager,
     _decrypt_aes_ecb,

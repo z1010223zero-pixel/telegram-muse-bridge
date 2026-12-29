@@ -16,8 +16,6 @@ if str(_GW_DIR) not in sys.path:
 from muse_artifacts import _safe_segment
 from muse_delivery import (
     STATE_APPROVAL_CONFIRMED,
-    STATE_APPROVAL_DENIED,
-    STATE_APPROVAL_SUBMITTING,
     STATE_APPROVAL_UNKNOWN,
     TaskStore,
 )
