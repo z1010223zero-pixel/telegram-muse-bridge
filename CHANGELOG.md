@@ -1,26 +1,52 @@
 # Telegram Muse Bridge Plus
 
-## Unreleased
+## v3.7.0 · 2026-12-31
 
 ### English
 
-- **Mode 1 (in-VM Telegram) latency**:
-  - New `reply.py` does a direct reply in one step (duplicate check, send, state, metrics, ack and optional warm wait). The responder prompt previously needed about nine separate tool calls per reply.
-  - Wake payloads carry a bounded `context` per batch (`batch_context.py`: summary, todos, recent turns, group policy), so the worker no longer reads config and state files first.
-  - "typing..." and the 👀 reaction run in the background and no longer delay the wake. Work that is already queued skips the 25 s long poll.
-  - Messages that land while a worker is starting or answering are left for that worker. They used to wake a second worker and stay hidden from the first, which could stall them for minutes.
-  - `warm-wait.sh` notices new batches in about 0.2 s and no longer rewrites and fsyncs `pending.json` every second while idle.
-- **Mode 1 fixes**: a warm worker re-queued jobs still running after 120 s, so long tasks could be processed twice (now 600 s everywhere); a batch landing exactly as a warm worker timed out waited for the next poll; replies follow the user's language instead of always Chinese; `companions.stuck_hint` customises the "still working" hint; latency metrics are now actually recorded.
+- **Mode 1 Fast Replies, Active-Worker Ownership & Durable Reconciliation (#70, #71, #72)** — with contributions from `@sinamp00`:
+  - Added `telegram-bridge/bin/reply.py` for one-step replies (duplicate check, send, state recording, latency metrics, ack, and optional warm wait) and `telegram-bridge/bin/batch_context.py` to attach bounded chat context to wake payloads.
+  - Made typing/👀 reactions non-blocking, skipped the 25 s long poll when work is already queued, kept `warm.json` active so follow-up messages stay with the running worker (with per-chat locking in `reply.py`), removed continuous polling, and updated `warm-wait.sh` to detect new batches in ~0.2 s without rewriting/fsyncing `pending.json` every second while idle.
+  - Unified queue requeue timeout to `600s` (was `120s` in warm worker vs `600s` in poller), followed the user's reply language, added `companions.stuck_hint`, and actually persisted latency metrics.
+  - Added durable reply progress with fenced ownership: direct CLI `sendMessage` callers retain inline `429` retries up to `MAX_RETRY_AFTER_SECS` while `structured_failure=True` defers rate limits to the reply queue; `wait-pending` returns exit code `4` on `ownership_lost` (distinct from idle exit `2`).
+  - Added operator-only `queue_store.py resolve-reply` CLI (including `--from-dead-letter` and immutable receipts under `queue/resolution-receipts/`) to reconcile manually confirmed `sent` / `not-sent` `UNKNOWN` operations, and fenced manual reconciliation / restored ambiguous dead letters (#72).
+- **Passive `daemon` Always-On Mode (#69)**:
+  - Added `keep_awake: "daemon"` (recommended always-on mode) to keep `musegadget` active and reconnect cloud-woken VMs without background Web Wake/Chromium, guarded by an auth-rejection circuit breaker. Updated `README.md`, `README_ZH.md`, and `README_FA.md`.
+- **Cloud Media Batching & Transient Web-Control Retries (#67, #68)**:
+  - Retried transient HTTP `502`/`503`/`504` errors on the same page during Web Control session fetch (`gadget-gateway/muse_web_control.py`, `_fetch_web_session_on_page`).
+  - Batched cloud media fetches into a single Chrome session and introduced retry capping (`max_total_retries`) plus configurable `max_cloud_media_per_turn` (default `6` in templates).
+- **Opt-In Non-Root Profile Socket Isolation (#66)**:
+  - Added `gadget-gateway/profile_transport.py` (systemd `Accept=yes` Unix socket transport for isolated Web workers), `scripts/render_isolation.py`, `docs/isolated-operations.md`, and `tests/test_profile_isolation.py`.
+- **Gateway Modularization, Idle Subscriptions, Recovery ACLs & Rollback Safety (#65)**:
+  - Extracted `gadget-gateway/approval_cards.py`, `gadget-gateway/inbound_ledger.py`, and `wechat-bridge/recovery.py`; added `cross_channel_admin_id` to `gadget-gateway/config.template.json` and hardened `tg-muse-gateway.service.template` (`ProtectSystem=full`, `ProtectKernelTunables`, `ProtectKernelModules`, `ProtectControlGroups`).
+  - Added `scripts/deploy_guard.sh` (`flock` deployment lock + rollback snapshots keeping `ROLLBACK_KEEP_COUNT=3`), `scripts/deploy_state.py` (on-disk revision/hash tracking), and `scripts/reconcile_gaps.py` (read-only gap inventory and offline repaired copy), along with `test_subscription_lifecycle.py` and `test_deploy_state.py`.
+  - Registered new modules (`approval_cards`, `inbound_ledger`, `profile_transport`) in `pyproject.toml`.
+- **CI, Tests & Documentation Hygiene (#73)**:
+  - Fixed edge-case tests, enabled `ruff check .` in `.github/workflows/ci.yml` (configured with `ignore = ["E501", "E402"]` in `pyproject.toml`), expanded `bash -n` and `shellcheck` to `scripts/deploy_guard.sh` and `telegram-bridge/bin/*.sh`.
+  - Archived historical v3.1 changelogs, remote-control reports, and WeChat integration reports under `docs/archive/` (`docs/archive/README.md`) and polished `README.md` / `README_ZH.md` (including the Contributors & Operations section).
 
 ### 中文
 
-- **Mode 1（VM 内 Telegram）延迟优化**：
-  - 新增 `reply.py`，一步完成查重、发送、状态记录、耗时指标、ack 与可选热等待（此前提示词每次回复约需九次工具调用）。
-  - 唤醒载荷为每个批次附带有上限的 `context`（`batch_context.py`），无需先读取配置与状态文件。
-  - “正在输入”与 👀 改为后台执行，不再拖慢唤醒；队列中已有任务时跳过 25 秒长轮询。
-  - worker 启动或回复期间到达的消息由该 worker 接手，不再另外唤醒第二个 worker（此前可能因此卡住数分钟）。
-  - `warm-wait.sh` 约 0.2 秒发现新批次，空闲时不再每秒重写并 fsync `pending.json`。
-- **Mode 1 修复**：热等待 worker 会把超过 120 秒仍在执行的任务重新入队导致重复处理（统一为 600 秒）；批次恰在热等待超时瞬间到达时需等下一轮；回复语言跟随用户；新增 `companions.stuck_hint`；延迟指标现已真正写入。
+- **Mode 1 极速回复、活跃 worker 归属保护与持久化人工核对（#70、#71、#72）** — 感谢外部贡献者 `@sinamp00`：
+  - 新增 `telegram-bridge/bin/reply.py`（一步完成查重、发送、状态记录、耗时指标、ack 与可选热等待）和 `telegram-bridge/bin/batch_context.py`（在唤醒载荷中附带有上限的会话上下文）。
+  - “正在输入”与 👀 改为后台非阻塞执行，队列已有任务时跳过 25 秒长轮询；`warm.json` 在 worker 启动与回复期间保持有效，后续追问由当前 worker 接手（配合 `reply.py` 按会话加锁），移除持续轮询模式；`warm-wait.sh` 约 0.2 秒发现新批次，空闲时不再每秒重写并 fsync `pending.json`。
+  - 统一重新入队超时为 `600s`（修复此前热等待 `120s` 与轮询 `600s` 不一致导致的重复执行）；回复语言跟随用户；新增 `companions.stuck_hint`；延迟指标真正写入。
+  - 引入持久化回复进度与 fenced 所有权保护：直接 CLI `sendMessage` 调用保留最高 `MAX_RETRY_AFTER_SECS` 的内联 `429` 重试，`structured_failure=True` 时交回队列退避；`wait-pending` 在 `ownership_lost` 时返回退出码 `4`（区别于空闲退出码 `2`）。
+  - 新增仅限运维使用的 `queue_store.py resolve-reply` CLI（支持 `--from-dead-letter` 与 `queue/resolution-receipts/` 永久恢复回执），用于人工核对 `UNKNOWN` 回复操作；在 #72 中进一步加固人工核对围栏并支持恢复歧义死信。
+- **被动 `daemon` 常驻在线模式（#69）**：
+  - 新增 `keep_awake: "daemon"`（推荐的常驻模式）：在不启用后台 Web Wake/Chromium 的前提下保持 `musegadget` 活跃并重连云端唤醒的 VM，内置鉴权拒绝熔断器。同步更新 `README.md`、`README_ZH.md`、`README_FA.md`。
+- **云端媒体合批拉取与 Web Control 瞬态错误重试（#67、#68）**：
+  - `gadget-gateway/muse_web_control.py`（`_fetch_web_session_on_page`）支持在会话拉取期间同页重试瞬态 HTTP `502`/`503`/`504`。
+  - 将云端媒体拉取合并进单次 Chrome 会话并增加重试上限（`max_total_retries`），配置模板新增 `max_cloud_media_per_turn`（默认 `6`）。
+- **可选非 root Profile Socket 隔离与渲染器（#66）**：
+  - 新增 `gadget-gateway/profile_transport.py`（支持 systemd `Accept=yes` Unix Socket 的隔离 worker 传输）、`scripts/render_isolation.py`、`docs/isolated-operations.md` 及 `tests/test_profile_isolation.py`。
+- **网关模块化、空闲订阅加固、恢复 ACL 与部署回滚（#65）**：
+  - 拆分出 `gadget-gateway/approval_cards.py`、`gadget-gateway/inbound_ledger.py` 与 `wechat-bridge/recovery.py`；配置模板新增 `cross_channel_admin_id`；加固 `tg-muse-gateway.service.template`（`ProtectSystem=full`、`ProtectKernelTunables`、`ProtectKernelModules`、`ProtectControlGroups`）。
+  - 新增 `scripts/deploy_guard.sh`（`flock` 部署互斥锁与默认保留 3 份 `.rollback.*` 快照）、`scripts/deploy_state.py`（记录落盘版本与哈希）与 `scripts/reconcile_gaps.py`（只读清点订阅缺口并生成离线修复副本），配套新增 `test_subscription_lifecycle.py`、`test_deploy_state.py`。
+  - 在 `pyproject.toml` 注册新增模块（`approval_cards`、`inbound_ledger`、`profile_transport`）。
+- **CI、测试与文档整理（#73）**：
+  - 修复边界测试；在 `.github/workflows/ci.yml` 启用 `ruff check .`（`pyproject.toml` 中配置忽略 `E501`、`E402`），并将 `bash -n` 与 `shellcheck` 扩展到 `scripts/deploy_guard.sh` 和 `telegram-bridge/bin/*.sh`。
+  - 将 v3.1 变更日志、远程控制报告及微信集成报告归档至 `docs/archive/`（含索引 `docs/archive/README.md`），润色 `README.md` / `README_ZH.md` 并补齐贡献者与运维入口说明。
 
 ## v3.6.5 · 2026-12-19
 
